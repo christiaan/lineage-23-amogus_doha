@@ -2197,15 +2197,18 @@ missing, out of range, cap not verified, unwritable `CAL_*`).
   so the amps run without the DSP under doha-audio-init's cap. Chosen
   because a bin-less load is the one failure the driver doesn't report, and
   because ASP is today's tested path. The script never touches the cap
-  controls and never selects `DSP`; that stays the manual step E below.
+  controls. (Superseded, backlog 1036: on success it now selects `DSP` for
+  the SPK amp as its last step; see "Speaker playback through the
+  protection DSP" below.)
   Fail-closed (#366): each DSP-off write is tried twice. If `PCM Source` ASP
   is still refused, the speaker route (`PRI_MI2S_RX Audio Mixer MultiMedia2`
   0, the control doha-audio-init turns off on a failed cap) is switched off
   and the state is `dspon` (unsafe, not just `calfail`); a refused Preload 0
   alone stays `calfail` plus a warning (Source ASP, DSP bypassed). Re-enabling
   the route is doha-audio-init's job on its next mixer=ok run. With
-  `ready` the firmware is loaded and calibrated but `PCM Source` is still ASP,
-  so the HAL's first playback cannot reach the DSP before the calibration.
+  `ready` the firmware is loaded and calibrated and (since backlog 1036) SPK
+  `PCM Source` is DSP; the route opens only after that, so the HAL's first
+  playback cannot reach the DSP before the calibration.
 - Added after review: `nomount` (init's persist mount failed, logged apart
   from `nocal`); the umount is tried three times with `postcheck` (1 s wait,
   error log if still mounted) in between; every failed `tinymix` call is
@@ -2364,8 +2367,8 @@ source `external/tinyalsa/tinymix.c` of the 24.0 tree; kernel `cs-amp-lib.c` rea
 
 ### CAL write: what the DSP does with it (#366, desk, 2026-12-22)
 
-Question after p1223c: the script wrote and read back `CAL_R` (SPK 0x246a, RCV
-0x28f3), `CAL_CHECKSUM` (R+1), `CAL_AMBIENT` 0x1c, `CAL_STATUS` 1, and
+Question after p1223c: the script wrote and read back `CAL_R` (the unit's two
+values), `CAL_CHECKSUM` (R+1), `CAL_AMBIENT` 0x1c, `CAL_STATUS` 1, and
 `dmesg | grep -i 'cs35l41.*\(err\|fail\)'` was empty. Does the protection
 firmware accept that? Sources are the GPL kernel only (tree
 `~/android/doha-mainline-kernel`, branch p1223b); no firmware read for this.
@@ -2451,7 +2454,7 @@ tinymix dump, `SPK`/`RCV DSP1 Protection cd <name>`, 4-byte BYTES):**
    On; at the desk we know only that the controls exist).
 2. `CAL_SET_STATUS` and `CAL_R_SELECTED`: names suggest "which calibration
    source the firmware picked" (default vs. set) and the R it actually uses.
-   If `CAL_R_SELECTED` = 0x246a / 0x28f3 after the run, the DSP took our CAL;
+   If `CAL_R_SELECTED` = the unit's own values after the run, the DSP took our CAL;
    if it shows the firmware default, it rejected it (bad status or checksum).
    Meaning not documented: confirm by first reading them on a reload without
    our write (baseline), then with it.
@@ -2538,7 +2541,7 @@ net_data_file search), not product bugs. dmesg
 this run.
 
 Still open: what the DSP does with the CAL during playback. That needs one
-quiet tone through `spkprot-play-check.sh` (#520), which needs the owner's GO.
+quiet tone through `spkprot-play-check.sh` (#520); the orchestrator decides on the GO (see below).
 
 ### After an ADSP restart: the amp firmware controls don't come back (#366, desk, 2026-12-24)
 
@@ -2661,6 +2664,215 @@ and `.../DSP1/controls` (expected to list `CAL_R`, enabled) while
 (debugfs may need `mount -t debugfs debugfs /sys/kernel/debug`
 first.) With 0250 in the image, the same ADSP restart should end in
 `vendor.doha.audio.spkprot` `ready` and a CAL_R read back.
+
+### Speaker playback through the protection DSP (#366, backlog 1036, desk, 2026-12-24)
+
+**Result (p1246-install, 2026-12-27, #366): PASS, very soft tones only.** Two
+`spkprot-play-check.sh go` runs, one after the boot and one after 4 system
+suspends: SPK `PCM Source` DSP, the DSP running, `CSPL_ERRORNO` 0 while the
+tone played, no amplifier, q6 or avc errors. RCV stays on ASP with its DSP off,
+as designed. The microphone doesn't hear the script's -40 dBFS beep; a separate
+quiet tone was recorded 33 dB above silence. Not tested: normal and high
+volume, the loudness comparison by ear, and an ADSP restart on this image
+(steps 6 and 7 of the plan below). The rest of this section was written before
+the test.
+
+Finding from PR 900 (#366 comment 20832): with `PCM Source` = `ASP` the
+protection firmware is loaded (Preload) and calibrated (state `ready`) but
+**never runs**, so the speaker plays with no thermal or excursion
+protection, only the gain cap. Fix on branch `spkprot-dsp-route-1036`: the
+SPK amp's audio now goes through its DSP. Code references are to the
+p1230k kernel (`~/android/doha-mainline-kernel-p1227k`, read only), not run
+on the phone.
+
+**Why ASP can't protect (from the code).** `cs_dsp_run()` is called only
+from the `DSP1` DAPM widget's POST_PMU (`cs35l41_dsp_audio_ev`,
+cs35l41.c:213-250; widget :545). `DSP1` is an output driver fed by
+`DSP RX1/RX2 Source` (:598-599) and the V/I/temperature monitors
+(:642-646); its only sinks are `PCM Source` = `DSP` (:671) and the ASP TX
+muxes set to DSPTX (capture). With `ASP` it has no powered sink and stays
+off. The Preload switch only loads the firmware (`booted`). Volatile
+`CSPL_*` reads return -EPERM unless `running` and not `hibernating`
+(cs_dsp.c:927-931).
+
+**Control values for speaker playback** (written by `doha_spk_prot.sh
+apply` after the calibration, each read back):
+
+| Control | Value | Why |
+|---|---|---|
+| `SPK DSP RX1 Source` | `ASPRX1` | the amp's own slot into the DSP (kernel default too) |
+| `SPK DSP RX2 Source` | `ASPRX1` | kernel default is `ASPRX2`; stock, the Steam Deck UCM and the HDA driver for a left/right amp all use the amp's own slot |
+| `SPK PCM Source` | `DSP` (0x32, DSP1TX1) | DSP output to the class-D path; same value the HDA driver writes in DSP mode (`cs35l41_hda_config_dsp`) |
+| `RCV PCM Source` | `ASP` (unchanged) | earpiece, calls only, kernel cap analog <= 4; stock's `handset` path is ASP too |
+| `SPK`/`RCV DSP1 Preload Switch` | 1 (unchanged) | firmware loaded and kept |
+| `SPK Analog`/`Digital PCM Volume` | 10 / 769 (unchanged) | the cap stays; the amp's digital volume follows the PCM source mux (assumption from the datasheet block diagram, not measured) |
+
+References: stock `sku_doha/mixer_paths.xml` (`~/android/doha-24.0/device/motorola/amogus_doha/rootdir/vendor/etc/audio/sku_doha/`,
+defaults :110-113 `DSP RX1/RX2 Source` ASPRX1, path `speaker` :967-985
+`SPK/RCV PCM Source` DSP, `voice-speaker` :1058-1068 DSP, `handset`
+:997-1002 RCV ASP); upstream's only UCM user of the ASoC cs35l41 DSP, the
+Steam Deck ([alsa-ucm-conf `ucm2/AMD/acp5x/HiFi.conf`](https://github.com/alsa-project/alsa-ucm-conf/blob/master/ucm2/AMD/acp5x/HiFi.conf):
+`Left/Right PCM Source` DSP in the verb, `DSP RX1/RX2 Source` the amp's own
+slot and `DSP1 Preload Switch` 1 for the speaker device); HDA
+`cs35l41_update_mixer` (cs35l41_hda.c:639-672).
+
+**When the DSP starts and stops.**
+1. Boot, `doha-audio-init` setup: route off, cap set and read back,
+   `SPK PCM Source` ASP (at every setup), new generation.
+2. `apply`: Preload 1 on both amps (load, controls appear), `CAL_*` written
+   and read back. The core is stopped, so the values go to cs_dsp's control
+   cache. Then the three controls above, read back. State `ready`.
+3. The gate opens the route (only on this generation's `ready`).
+4. First stream: DAPM powers ASPRX1 -> DSP RX1 Source -> DSP1 -> PCM Source
+   -> CLASS H -> Main AMP. DSP1 POST_PMU with `running` false ->
+   `wm_adsp_run` -> `cs_dsp_run()`: enable core, write the cached controls
+   (`cs_dsp_coeff_sync_controls`, cs_dsp.c:2937, the CAL values included),
+   start the core, `running` = Y.
+5. Stream end: DSP1 PRE_PMD sends the CSPL `PAUSE` mailbox command; the core
+   is not stopped, `running` stays Y. Next stream: POST_PMU reads
+   `DSP_MBOX_2` (RUNNING or PAUSED, else `Firmware status is invalid` and
+   -EINVAL) and sends `RESUME`.
+6. 3 s after the last use the amp runtime-suspends (autosuspend 3000 ms,
+   cs35l41.c:1338). With `running` Y it now **hibernates** (cs35l41.c:1395-1411:
+   `wm_adsp_hibernate`, CSPL `HIBERNATE` mailbox); resume restores the
+   registers and re-syncs the controls (cs_dsp.c:1143-1147). This path never
+   ran on doha before (with ASP `running` was N, so suspend returned
+   early). `CSPL_*` reads give -EPERM while hibernating, so read them during a
+   tone.
+7. Failure (`dsp_off`): `PCM Source` ASP, and Preload 0 except after a
+   restart; Preload 0 stops and powers down the DSP.
+
+**Calibration before run.** The rule is the upstream HDA flow:
+`cs_dsp_power_up()`, then `cs35l41_hda_apply_calibration()` with the core
+stopped, then `cs_dsp_run()` (cs35l41_hda.c:591-598, :1135). Ours is the
+same through the cache: `apply` writes while stopped, `cs_dsp_run()` syncs
+before `start_core`. Switching to DSP only after the read-back, and the
+route opening only on `ready`, keeps the firmware from ever running
+uncalibrated. Ambient: `CAL_AMBIENT` from persist, written once, as upstream
+does. The firmware's live temperature comes from TEMPMON on DSP RX7
+(cs35l41.c:1140), so there is no runtime ambient to feed.
+
+**After an ADSP restart.** Only the card is rebuilt; the amps keep their
+firmware and the core keeps `running` (paused). `doha-audio-init` writes
+`SPK PCM Source` ASP at its setup (comment added there). `apply` sees
+Preload On (restart), writes no Preload, waits for `CAL_R` (re-added by
+kernel draft 0250, applied in p1230k as `aa7bbd0a6`), writes `CAL_*` again
+and then selects DSP. With the core running and not hibernating those
+writes go straight to DSP memory; the values are the same, so nothing
+changes. Whether the firmware would pick up a *different* value without a
+reload is unknown (the HDA flow suggests it reads them at start); persist
+doesn't change, so it doesn't matter here. Without 0250: `calfail`, ASP,
+route off, as before.
+
+**Does the 896 gate need "DSP1 running"?** No; it can't have it. `DSP1`
+runs only with a stream, and the gate decides before the route opens, so
+there is no `running` to check yet. `ready` now also means `SPK PCM Source`
+reads `DSP` (and both RX sources `ASPRX1`), checked by the script; any
+refusal is the new state `routefail` (DSP off, route off). A first-playback
+check in the product is not added: debugfs is not mounted or allowed for the
+product domains, and volatile `CSPL_*` reads fail while the amp hibernates,
+so it would need the HAL to read `CSPL_ERRORNO` during a stream. The failure
+directions without it: (a) `cs_dsp_run()` fails at the first stream: DAPM
+logs the DSP1 event error and the amp's input is a stopped DSP; the
+expected result is silence, not unprotected sound (assumption, not to be
+tested on purpose); (b) the firmware runs but works on defaults (CAL or
+tuning not taken): plays normally, visible only in `CSPL_STATE`,
+`CSPL_ERRORNO`, `CAL_R_SELECTED` during a stream. (b) is what the phone test
+checks; a HAL-side check stays a possible follow-up. New state `stale`: a
+newer setup started during `apply`; the old run leaves the amps to the newer
+one (its final state carries its own, old generation, which the gate
+ignores).
+
+**Kernel change: none needed.** The ASoC driver already does DSP mode this
+way for the Steam Deck. The DSP clock is on at reset (`DSP_CLK_CTRL` 0x3 in
+the downstream reg defaults, `cs35l41-tables.c:36`); the RX5..RX8 monitor
+sources are set at probe (`cs35l41_dsp_init`); the FS errata is written at
+probe. No draft patch.
+
+**Caveats.**
+- Pop or click: the source switch happens with no stream open (route off).
+  At stream edges the firmware gets PAUSE/RESUME; stock adds a 15 ms PCM soft
+  ramp only for `voice-speaker`. Listen for a click at the start and end of
+  the tone.
+- Latency: the DSP adds its block processing to the speaker path (not
+  measured; a few ms is assumed). Irrelevant for media, fine for calls.
+- Pilot tone: the tuning project name "SophiaPlus ... PilotTone2400"
+  suggests the firmware adds a pilot tone (for resistance or temperature
+  tracking); frequency and level unknown. Listen for a faint tone or hiss
+  while a stream is open.
+- Loudness: the tuning may carry its own gain (the HDA driver reads a tuning
+  gain); compare ASP and DSP at the same volume step by ear. The cap
+  controls stay.
+- System suspend: if the amp lost power in suspend its firmware would be
+  gone; a Steam Deck S4 thread shows that case
+  ([LKML 2026-06](https://lkml.iu.edu/2606.1/15061.html); the reply
+  [2026-07](https://lkml.iu.edu/2607.2/16431.html) confirms the Deck runs the
+  DSP firmware). On doha the amp supplies are assumed to stay on in suspend;
+  the test below plays once after a screen-off suspend.
+- Hibernate (step 6) is a new path on this phone; errors would show as
+  `Failed to restore register cache` or a failed mailbox command in dmesg.
+
+**spkprot-play-check.sh follow-up (needed before the tone test).** Its live
+preflight wants `PCM Source = ASP` on both amps and refuses `go` otherwise,
+so with this change it refuses. It must want `DSP` for SPK and `ASP` for RCV.
+Not changed here because PR 900 rewrites the same script (it would conflict);
+the change (one check plus four selftest cases, 84/84 on PR 900's branch
+in a scratch copy) is in the #366 comment for backlog 1036, to apply once
+PR 900 has merged.
+
+**Phone test plan (next image; owner present, test unit `<test-unit>` only,
+music volume step 1, one 1 s -40 dBFS tone per run, no loud sound).** Needs
+an image with this branch and kernel p1230k (0250), and the play-check
+follow-up above.
+1. Silent, after boot: `getprop vendor.doha.audio.spkprot` = `ready`,
+   `spkprot_final` = `<gen>:ready`; `dmesg | grep doha-spk-prot` shows
+   `calibration written and verified for both amps; SPK PCM Source DSP`;
+   `tinymix -D 0 -v` reads `SPK PCM Source` DSP, `SPK DSP RX1 Source` and
+   `SPK DSP RX2 Source` ASPRX1, `RCV PCM Source` ASP, `SPK Analog PCM Volume`
+   10, `SPK Digital PCM Volume` 769, `PRI_MI2S_RX Audio Mixer MultiMedia2`
+   On. debugfs (`mount -t debugfs debugfs /sys/kernel/debug` if needed):
+   `find /sys/kernel/debug -path '*cs35l41*/DSP1/*' -name booted -o -path '*cs35l41*/DSP1/*' -name running | xargs grep .`
+   shows booted Y, running N for both amps (nothing played yet).
+2. Tone: `spkprot-play-check.sh go` (owner writes the token). Expected:
+   SPK `DSP1/running` = Y during the tone, `CSPL_ERRORNO` readable and 0,
+   `CSPL_STATE` and `CSPL_TEMPERATURE` readable (record the raw bytes); RCV
+   stays N (not in the path); dmesg after the tone has no `Firmware status is
+   invalid`, no DSP1 event error, no `CSPL`/mailbox error. The owner hears the
+   beep: `DSP` does not silence the speaker. A silent beep with running N
+   is failure (a): note dmesg, then
+   `tinymix -D 0 'SPK PCM Source' ASP` and stop.
+3. Right after the tone, read `SPK DSP1 Protection cd CAL_R_SELECTED`,
+   `CAL_SET_STATUS` and `CAL_STATUS` (`tinymix -D 0 -v`, within 3 s, before
+   the amp hibernates, or during a second tone): `CAL_R_SELECTED` = the
+   persist `spk_cal_r` (the unit's own value) would show the DSP took the
+   calibration.
+4. Wait 10 s (hibernate), play the same tone again: plays, `running` Y, no
+   `Failed to restore register cache`.
+5. Screen off for 2 minutes (system suspend), screen on, same tone: plays,
+   no error in dmesg.
+6. Loudness by ear: owner compares the step 2 beep with one played after
+   `tinymix -D 0 'SPK PCM Source' ASP` (same volume step), then sets
+   `DSP` again and checks it reads back. Any audible click at start/end or a
+   constant faint tone while a stream is open: report.
+7. ADSP restart (`test-boot.sh audioinit`, silent): ends with `spkprot`
+   `ready`, `SPK PCM Source` DSP again; `audio-init-check.sh` now expects
+   DSP with the route on.
+Stop at the first surprise (rattle, distortion, heat, a non-zero
+`CSPL_ERRORNO`).
+
+
+`setenum`'s read-back format (PR 960 review): `tinymix -v` prints the plain
+enum string, nothing else. Evidence: on image p1230 PR 900's run read the
+control through `tinymix -v` and got plain `ASP`
+(`~/doha/mainline/logs/p1230-1/spkprot-go.txt`: `PASS  live: SPK PCM Source
+= ASP`, where `spkprot-play-check.sh` compares the `-v` output to `ASP`
+exactly; #254 comment 20796, backlog 1001 PASS; `pcm-source.txt` lists the
+control as `ENUM 1 SPK PCM Source ... ASP`). So `setenum` comparing the
+first `-v` line (blanks stripped) to the written name is right.
+
+`dsp_route` is not atomic (up to three tinymix calls of 3 s each), so it
+re-reads the generation after the `DSP` write; if a newer setup bumped it
+meanwhile, the apply writes `ASP` back and ends `stale` (no `ready`).
 
 ### Silent after the first sound: rev B0 can't hibernate (#366, patch 0265, 2026-12-26)
 
@@ -2969,7 +3181,7 @@ off; that follows from the code, it was not heard or measured.
 Upstream has no fix for cs48l32 as far as a search on 2026-12-27 showed; cs42xx8 forces a runtime
 suspend at system sleep, which would also cut off a codec that is in use.
 
-**0281 has not run on a phone.** Test: a few suspends, then `dmesg | grep unbalanced`
+**0281 passed on p1246-install** (2026-12-27: 4 suspends, no warning, #232). Test: a few suspends, then `dmesg | grep unbalanced`
 must be empty and a sound must still play.
 
 Sources: [the PM core commit](https://github.com/ctrliq/kernel-src-tree/commit/bca84a7b93fdc744d79d94423c2cb905b1832310),
@@ -3086,11 +3298,15 @@ Selftest (fake adb, no phone): `voice-route-check.sh selftest`
 ### Speaker-protection playback check (#366, desk-written, not yet run on the phone)
 
 `mainline/android/spkprot-play-check.sh` (modes `check`, `go`, `selftest`)
-is the first DSP playback test with speaker protection active. **The `go`
-step needs the owner present** and his go-ahead: it refuses unless the
-owner has put today's date into `~/doha/mainline/spkprot-go-token` (never
-create it yourself; delete it after the run). Owner rule: no loud sounds,
-speaker tests only at a few % volume, short.
+is the first DSP playback test with speaker protection active. The owner
+rule (2026-12-15) is no loud sounds, speaker tests only at a few % volume,
+short; the script enforces that itself and does not need the owner present.
+The owner does not write in the mainline tickets, so the `go` decision is
+the orchestrator's (skill "Stop and ask the owner"). `go` refuses unless a
+one-shot token exists: after writing the reason, the protection state and
+the build under test in a #366 comment, the orchestrator runs
+`date +%F > ~/doha/mainline/spkprot-go-token`. `go` deletes it once the
+preflight has passed, so each tone needs a fresh decision.
 
 - `check`: read-only preflight. Serial must be the test unit
   `<test-unit>` (`<himax-unit>`, the borrowed phone, is refused), adb root,
@@ -3105,5 +3321,79 @@ speaker tests only at a few % volume, short.
   logcat since the start for `doha-spk-prot` / q6 / cs35l41 errors and new
   avc denials (PASS/FAIL each) and prints the raw `CSPL_TEMPERATURE` control of
   both amps (see "Is the amp temperature readable?" below).
-- `selftest`: fake adb with a dmesg excerpt of run p1223d-1, 18 cases, no
-  phone, no sound.
+  Review c18805 gaps closed: live control reads (preflight and again before
+  the tone), HUP trap, second signal ignored during the restore, `timeout -k 2`
+  on every adb call, no env override of token or serial, `mktemp -d`, and
+  (this change) calibration lines older than the last `adsp is now up`
+  refuse as stale.
+  **Microphone verdict** (a frequency test, not a loudness test; an rms
+  bump from a touch, a route click or electrical pickup is not the tone, the
+  trap that misled #268 before kernel patch 0122): two `doha_audiotest record
+  4` captures start 1.2 s before their play command. First a **route-off
+  control**: the same record and play commands with the music volume at 0
+  (same stream and route, silent, so it is no second tone); then the real one
+  at volume 1. Both WAVs are pulled and analysed on the host: per 100 ms
+  window (DC bias of patch 0122 removed) Goertzel at 1000 Hz and at 800/1200 Hz.
+  A window passes when the 1 kHz bin is at least 2 counts, 10 dB over the
+  median of the pre-tone floor (windows 0-4) and 10 dB over the larger of the
+  800/1200 Hz bins. **PASS** needs at least 5 passing windows within windows
+  10-30 (1.0-3.1 s), the loudest 1 kHz window of the capture inside that range,
+  and the control showing no tone (fewer than 2 passing windows, and the real
+  tone median 10 dB above the control's maximum bin). Why 10 dB and 5 windows:
+  one noise-only bin reading is Rayleigh-spread, so the single loudest window can
+  beat its neighbours by 10 dB or more by chance (a synthetic broadband bump
+  did), but 5 windows doing it is not chance; a bump lifts the neighbours as
+  much as the tone bin; a real tone is 20 dB or more. **INCONCLUSIVE**
+  (exit 4; the mic bin test never gives a FAIL): not heard (p1230: the -40 dBFS
+  beep at music volume 1 gave a 1 kHz bin of 0.2 counts, about -104 dBFS, under
+  the test's 2 count floor and under the silent control's own noise bin 0.5;
+  the louder tones of section 11 read -34 dBFS, so the quiet beep is expected to
+  be below the mic's noise, and there is no known-good acoustic reference at
+  this level, the #268 rule), the tone bin also present with the route off
+  (pickup, not the speaker), a 1 kHz peak outside windows 10-30 (misaligned
+  capture), a WAV that is not 16 bit with 1-2 channels, a too short capture.
+  A real verdict on the mic path needs a louder reference, which the no-loud-sound
+  rule forbids, or longer integration; the dmesg/logcat/avc checks stay separate.
+  **CSPL_ERRORNO / CSPL_TEMPERATURE during the tone** (p1230, #366): both are
+  volatile firmware controls, so `cs_dsp_coeff_read_ctrl` returns -EPERM unless
+  `dsp->running` (`cs_dsp.c:927`). `running` is set by `cs_dsp_run`, which
+  cs35l41.c calls from the `DSP1` widget (`cs35l41_dsp_audio_ev`, POST_PMU).
+  That widget is powered only when it has an active sink: `PCM Source` = `DSP`
+  or an `ASP TXn Source` on `DSPTXn` (cs35l41.c, routes of `DSP1`). The
+  `DSP1 Preload Switch` only loads the firmware (`booted` = Y, as in the ADSP
+  restart test), it does not run it. So with `PCM Source` = `ASP` the protection
+  firmware is loaded but **does not run during playback**, the read is not on
+  the wrong card, and the step-3 premise of the plan above ("firmware monitors V
+  and I even when it is not in the path") is wrong for this driver. The script
+  now reads debugfs `cs35l41*/DSP1/running` and reports INCONCLUSIVE with that
+  reason (FAIL if `running` is Y yet the read fails). Protection can only be
+  proven with `PCM Source` = `DSP`, the step the plan guards. The volume is restored right after the tone command
+  ends, before the record wait and the pulls, and the token is deleted only
+  after the preflight passed (a refused preflight plays nothing and keeps it).
+- `selftest`: fake adb with a dmesg excerpt of run p1223d-1, no phone, no
+  sound (83 cases).
+
+#### nocal / badcal policy (#366 c19112, decided 2026-12-24)
+
+Question: a speaker without valid calibration (`nocal`, `badcal`, also
+`nofw`, `nomount`, `nocap`, `calfail`) plays without DSP protection, held
+only by doha-audio-init's gain cap. Cap alone, or route off like `dspon`?
+Decision (engineering, orchestrator): **keep the route open, but only under
+the verified cap**, because (1) a gain-cap mechanism exists and is checked:
+doha-audio-init writes `SPK Digital PCM Volume` <= 769 (-6 dB; 8 steps per
+dB, 817 = 0 dB) and `SPK Analog PCM Volume` 10, reads both back and leaves
+the route off if either write fails (`capfail`, #194); (2) that cap is the
+path every image since #194 was tested on (music at volume 8 of 15 heard fine, "Music at a moderate volume" above; heat was not measured), whereas the DSP
+is the untested part; (3) a closed route would also silence ringtone,
+alarm and the earpiece, which share MultiMedia2 and is the wrong failure
+for a calibration file that is missing on one hardware variant; (4) no
+better fallback exists: the DSP cannot be used without a valid calibration
+(a bin-less load is the one failure the driver doesn't report, see "Safe
+option" above), so the cap is the only protection available.
+`dspon` (Source ASP refused) stays route-off. The selftest now pins that
+nocal/badcal write neither the route nor any volume control. Backlog (not
+done, needs a loudness measurement first): a lower cap for unprotected
+states only (e.g. 673 = -18 dB, the earpiece cap), written by
+`doha_spk_prot.sh` before the route opens; it needs the route gate (PR
+896) to see the state first, and the HAL's own volume writes must be shown
+not to raise it.

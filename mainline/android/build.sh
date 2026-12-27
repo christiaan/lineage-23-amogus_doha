@@ -354,6 +354,7 @@ do_sync() {
 		rm -f "$pout/bin/doha_timeout.sh" "$pout/bin/doha_return.sh" \
 			"$pout/bin/doha-adbwifi.sh" "$pout/bin/doha-usb-dmesg.sh" \
 			"$pout/bin/doha_slot.sh" "$pout/bin/doha_slot_count.sh" \
+			"$pout/bin/doha_usb_unbind_test.sh" \
 			"$pout/bin/doha_bootlog.sh" \
 			"$pout/etc/init/doha-test.rc"
 	fi

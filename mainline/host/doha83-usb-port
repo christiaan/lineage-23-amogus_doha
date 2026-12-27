@@ -1,0 +1,98 @@
+#!/bin/sh
+# doha83-usb-port: recover a wedged host USB port, or read the USB part of
+# the kernel log, without general root. Installed root-owned in
+# /usr/local/sbin and allowed for one user via /etc/sudoers.d/doha83-usb-port.
+#   doha83-usb-port log            last 60 USB lines of the kernel log
+#   doha83-usb-port reset BUS PORT disable and re-enable root-hub port
+#                                (e.g. "reset 1 3" for port 1-3)
+#   doha83-usb-port off BUS PORT   switch the phone's port off, like pulling the
+#                                cable; only while the phone is on that port
+#   doha83-usb-port on BUS PORT    switch it on again
+#   doha83-usb-port status BUS PORT
+# A USB 2 port and its USB 3 partner ("peer") share one connector and its 5 V,
+# so off and on switch both. Many boards keep the 5 V on anyway: check on the
+# phone that it stops charging. On the build PC it doesn't (2026-12-27).
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+B=/sys/bus/usb/devices
+
+# true if the device on port $1-$2 is the phone: Motorola's vendor id, or
+# Google's (used by the mainline image and fastboot) with the phone's name
+is_phone() {
+	v="$(cat "$B/$1-$2/idVendor" 2>/dev/null || echo none)"
+	case "$v" in
+	22b8) return 0;;
+	18d1) case "$(cat "$B/$1-$2/product" 2>/dev/null)" in *"moto g(8) plus"*) return 0;; esac;;
+	esac
+	return 1
+}
+# checks BUS PORT and sets d (the port's directory) and peer (or empty)
+port_args() {
+	bus="${1:-}"; port="${2:-}"
+	case "$bus" in ''|*[!0-9]*) echo "bad bus" >&2; exit 2;; esac
+	case "$port" in ''|*[!0-9]*) echo "bad port" >&2; exit 2;; esac
+	d="$B/$bus-0:1.0/usb$bus-port$port"
+	[ -e "$d/disable" ] || { echo "no such port: $d" >&2; exit 1; }
+	peer=""
+	[ ! -e "$d/peer/disable" ] || peer="$d/peer"
+}
+case "${1:-}" in
+log)
+	dmesg --ctime | grep -i -E 'usb|xhci' | tail -n 60
+	;;
+reset)
+	bus="${2:-}"; port="${3:-}"
+	case "$bus" in ''|*[!0-9]*) echo "bad bus" >&2; exit 2;; esac
+	case "$port" in ''|*[!0-9]*) echo "bad port" >&2; exit 2;; esac
+	p="/sys/bus/usb/devices/$bus-0:1.0/usb$bus-port$port/disable"
+	[ -w "$p" ] || { echo "no such port: $p" >&2; exit 1; }
+	# Only a port that is empty, wedged, or holds the phone (Motorola,
+	# 22b8): never knock out a mouse or keyboard.
+	st="$(cat "${p%/disable}/state" 2>/dev/null || echo unknown)"
+	if [ "$st" = configured ]; then
+		is_phone "$bus" "$port" || { echo "port $bus-$port holds vendor $v, not the phone: refused" >&2; exit 3; }
+	fi
+	echo 1 > "$p"; sleep 2; echo 0 > "$p"
+	echo "port $bus-$port reset"
+	;;
+off)
+	port_args "${2:-}" "${3:-}"
+	is_phone "$bus" "$port" || { echo "the phone isn't on port $bus-$port: refused" >&2; exit 3; }
+	if [ -n "$peer" ]; then
+		[ "$(cat "$peer/state")" != configured ] || { echo "the USB 3 half of port $bus-$port is in use: refused" >&2; exit 3; }
+		echo 1 > "$peer/disable"
+	fi
+	echo 1 > "$d/disable"
+	echo "port $bus-$port off"
+	;;
+on)
+	port_args "${2:-}" "${3:-}"
+	echo 0 > "$d/disable"
+	[ -z "$peer" ] || echo 0 > "$peer/disable"
+	echo "port $bus-$port on"
+	;;
+status)
+	port_args "${2:-}" "${3:-}"
+	echo "port $bus-$port: disable $(cat "$d/disable"), $(cat "$d/state")"
+	[ -z "$peer" ] || echo "USB 3 partner: disable $(cat "$peer/disable"), $(cat "$peer/state")"
+	;;
+controller)
+	bus="${2:-}"; port="${3:-}"
+	case "$bus" in ''|*[!0-9]*) echo "bad bus" >&2; exit 2;; esac
+	case "$port" in ''|*[!0-9]*) echo "bad port" >&2; exit 2;; esac
+	pd="/sys/bus/usb/devices/$bus-0:1.0/usb$bus-port$port"
+	[ -e "$pd/state" ] || { echo "no such port: $pd" >&2; exit 1; }
+	st="$(cat "$pd/state")"
+	[ "$st" = configured ] && { echo "port $bus-$port works ($st): refused" >&2; exit 3; }
+	pci="$(basename "$(dirname "$(readlink -f "/sys/bus/usb/devices/usb$bus")")")"
+	case "$pci" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].[0-7]) ;;
+		*) echo "bus $bus is not on a PCI controller ($pci)" >&2; exit 1;; esac
+	drv=/sys/bus/pci/drivers/xhci_hcd
+	[ -e "$drv/$pci" ] || { echo "$pci is not bound to xhci_hcd" >&2; exit 1; }
+	echo "$pci" > "$drv/unbind"; sleep 2; echo "$pci" > "$drv/bind"
+	echo "controller $pci (bus $bus) rebound"
+	;;
+*)
+	echo "usage: doha83-usb-port log | reset|off|on|status|controller BUS PORT" >&2; exit 2
+	;;
+esac

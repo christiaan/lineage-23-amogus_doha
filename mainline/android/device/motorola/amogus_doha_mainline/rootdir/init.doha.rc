@@ -168,7 +168,35 @@ on init
 # A distinct idProduct per mode makes hosts re-enumerate instead of reusing
 # the previous mode's driver binding. adb must stay in every mode: each
 # combination is "<mode>,adb" and starts adbd.
+# "none" is the HAL's teardown step (tearDownGadget), and every mode switch
+# goes through it. AOSP's own "none" action (init.usb.configfs.rc) writes
+# UDC "none", which fails with EBUSY on mainline while bound, so the gadget
+# stayed bound with its functions removed. Unbind first (#254, draft, in no
+# image). `stop` first so a doha_usb_bind loop still waiting for ep3 cannot
+# rebind behind the unbind (it would exit anyway, but only after its next
+# config check). The unbind runs in the doha_usb_unbind service, not in an
+# `exec` here (review c18755): exec stops init's whole action queue, every
+# property trigger included, until the child is reaped, with no timeout, so a
+# UDC write stuck in the kernel would also have stopped doha_usb_wd's
+# restore. The service waits at most 5 s for the unbind and then reports
+# vendor.doha.usb.unbind=done; only that runs the rest of the none step
+# below (idProduct, sys.usb.config=none, which starts AOSP's action), so the
+# unbind still comes before AOSP's `write UDC none`. An unbind still stuck
+# after 5 s holds configfs's gi->lock, which AOSP's UDC write and link
+# removal also take: the service then reports "hung" and sys.usb.config is
+# left alone, so init is never put to sleep on that lock (USB stays down
+# until a reboot). The next mode's own action binds again (AOSP's
+# adb/rndis/midi, doha_usb_bind or the ncm actions), so adb comes back with
+# the following config; nothing here sets a mode. The unbind pulls the gadget
+# while adbd still holds its ffs endpoints (the p1215 wedge scenario):
+# untested, must pass test step 4 before merge.
 on property:vendor.usb.config=none
+    stop doha_usb_bind
+    start doha_usb_unbind
+
+# The rest of the none step, once doha_usb_unbind reports the unbind done.
+# The script reports it only while vendor.usb.config is still none.
+on property:vendor.doha.usb.unbind=done
     write /config/usb_gadget/g1/idProduct 0x4ee7
     setprop sys.usb.config none
 
@@ -277,6 +305,15 @@ on property:sys.usb.ffs.ready=1 && property:sys.usb.config=ncm,adb && property:s
 # CAP_DAC_OVERRIDE, which the doha_usb_bind domain doesn't have (#231).
 # User root because the UDC file is root's.
 service doha_usb_bind /vendor/bin/doha_usb_bind.sh
+    user root
+    group root shell mtp
+    oneshot
+    disabled
+
+# The bounded UDC unbind of the vendor.usb.config=none action (#254, c18755):
+# the same script and domain as doha_usb_bind (file_contexts labels it
+# doha_usb_bind_exec), so the same user and groups for the gadget files.
+service doha_usb_unbind /vendor/bin/doha_usb_bind.sh unbind-bounded
     user root
     group root shell mtp
     oneshot

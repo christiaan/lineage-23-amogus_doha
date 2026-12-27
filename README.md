@@ -18,21 +18,22 @@ SIMs and their networks are placeholders too (`DataSIM`, `othersim`,
 
 ## Where things stand (2026-12-27)
 
-The newest image that ran on a phone is our p1245-install. It is installed on
+The newest image that ran on a phone is our p1247-install. It is installed on
 slot B of the Tianma/FocalTech unit, without the bring-up timer of the test
-images, next to LineageOS 24.0 on slot A, and is in normal use. Two caveats
-about this copy:
+images, next to LineageOS 24.0 on slot A, and is in normal use since today.
+This copy is the code that image was built from, with three exceptions:
 
-- It is a little newer than that image. Not run on a phone yet: kernel patch
-  0281 (the audio codec after system sleep) and "Wake screen for
-  notifications" being on by default.
-- Our images also carry a few unfinished branches that aren't in the public
-  code: HEVC decoding, the routing for speaker protection, and work on USB
-  unbind. An image built from this copy doesn't have those.
+- the camera sensor drivers are missing (see the cameras below);
+- names, serials and network codes are placeholders;
+- the image's kernel also has two unfinished drivers that aren't here, for the
+  fingerprint sensor's power and interrupt and for the SAR sensor. Nothing uses
+  them yet.
+
+We didn't build an image from this copy itself.
 
 Reached on that unit (the image name says where it was seen):
 
-- **Kernel:** Linux 7.4 with 264 patches (261 in this copy in
+- **Kernel:** Linux 7.4 with 265 patches (262 of them in this copy, in
   `mainline/patches/`; 0158, 0196 and 0204 are private, see the cameras
   below): interconnect, DSI panels, SPI touch (FocalTech and Himax), PMI632
   charger, remoteprocs (ADSP, CDSP, modem), Wi-Fi fixes, CPU idle and deep
@@ -71,12 +72,20 @@ Reached on that unit (the image name says where it was seen):
   without its change to the private header; 0205 and 0206 (the 1080p60
   sensor mode) are of no use without it. The scripts in `mainline/camera/`
   need those drivers too.
-- **Video:** H.264 encoding and H.264 and VP9 decoding through Venus
-  (p1221u, p1230, `VIDEO.md`).
+- **Video:** H.264 encoding and H.264, VP9 and HEVC decoding through Venus
+  (p1221u, p1230, p1231a, `VIDEO.md`). The HEVC picture itself wasn't compared
+  on Android.
 - **GNSS:** first fix 39 s after the start, at a window (combo-1214d). Not
   tested outdoors with SELinux enforcing.
-- **Hotspot** comes up on 2.4 and 5 GHz (p1245-install); no client joined in
-  that test.
+- **Speaker protection:** the amplifier's protection firmware is in the sound
+  path and runs without errors while a sound plays, also after sleep
+  (p1246-install). Only tried with very soft tones.
+- **HX83112A (Himax) panel and touch** work on the `<himax-unit>` in the
+  kernel-only test boot from RAM (2026-12-27, `HIMAX-TEST-PLAN.md`): 50 touches
+  over the whole screen, one finger. Not tried there: several fingers, screen
+  off and on, sleep, brightness, and Android.
+- **Hotspot** comes up on 2.4 and 5 GHz (p1245-install); no client has joined
+  it yet.
 - Notification LED (p74a), Bluetooth through suspend (p331g), recovery from a
   crash of the audio DSP (40 forced crashes on p1221j).
 
@@ -87,7 +96,7 @@ of one charger was tried), adaptive brightness (available, not tried), the
 vibration motor (it runs, heard by the microphone, but no person has felt it
 yet), NFC (the chip answers; we have no result for reading a tag), the
 charging picture with the phone switched off, SIM swaps while running,
-microSD.
+microSD, and "Wake screen for notifications", which is on by default now.
 
 **Know before you use it:**
 
@@ -118,9 +127,10 @@ microSD.
   charging unattended, and leave `wall_charge` (1.5 A) off.
   `qcom_pmi632_charger.allow_control=0` on the kernel command line turns
   charging off (`PMI632-CHARGER.md`). The battery level is a software estimate.
-- **The loudspeaker has no working protection.** The amplifier's protection
-  isn't in the sound path in this copy, only a cap on its gain, which is why
-  it plays quieter than the regular ROM. Don't raise the gains: that can
+- **Be careful with the loudspeaker.** Its protection firmware runs now, but
+  we only checked that with very soft tones on one unit, not at normal or high
+  volume. Without a valid calibration for the amplifier the sound plays with
+  no protection, only a cap on the gain. Don't raise the gains: that can
   destroy the speaker (`AUDIO.md`).
 - **Mobile data can cost money.** It is off after a wipe and then simply
   follows the switch in Settings, for any SIM you put in, with roaming on once
@@ -156,14 +166,14 @@ Open (rough order of the work):
 - Incoming VoLTE, VoLTE on SIMs without a carrier profile, emergency calls
 - What a user still misses compared with the regular LineageOS build:
   `LINEAGE-PARITY.md` lists it row by row
-- Speaker protection and volume, headphone jack with a real headset, haptics,
-  NFC
+- Speaker protection at normal volume, headphone jack with a real headset,
+  haptics, NFC
 - Rear camera: autofocus, colours, more than 20 fps; the other rear cameras
   (desk study in `REAR-CAMERAS.md`)
-- HEVC decoding, Vulkan, second SIM, Bluetooth headset calls
+- Vulkan, second SIM, Bluetooth headset calls
 - Fingerprint and hardware KeyMint (needs the TrustZone path)
-- **HX83112A (Himax) panel and touch: written, but never tested on Android**,
-  because our only Himax phone is a borrowed daily-use phone
+- **Android on a unit with the HX83112A (Himax) panel: never tested**, because
+  our only Himax phone is a borrowed daily-use phone
 - Packaging and updates (plan in `PACKAGING.md`)
 
 The newest phone results are in the list above; some docs still say "not run
@@ -334,8 +344,7 @@ after a failed boot).
   services) is at github.com/christiaan/qcom-open-daemons, pinned commit
   `0ddbb85e2729841581f5952d97d26a1f8e9e7207` on its `main` branch
 - `mainline/tests/run-host-tests.sh`: runs the host selftests of the scripts,
-  without a phone. Known failures: `container-build-selftest` (two
-  checks of `doha_bootlog.sh`), the coverage check for `volte-probe.sh` and
+  without a phone. Known failures: the coverage check for `volte-probe.sh` and
   `deepsleep-check.sh` (the runner doesn't list them; they pass on their own)
   and, only in this copy, `smoke-test-serial-selftest`, which tests a script
   that isn't in this repository

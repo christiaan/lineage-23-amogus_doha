@@ -31,8 +31,10 @@
 #    state ok, which starts `apply` (doha_spk_prot.rc); apply reports
 #    "<gen>:<state>" in spkprot_final. This loop opens the route ONLY on
 #    "<current gen>:ready" (the calibration written and read back on both
-#    amps). Every other final state (nofw, nomount, nocal, badcal, calfail,
-#    nocap, nocard, dspon, anything unknown) keeps it off until the next
+#    amps, then the SPK amp's PCM Source switched from the ASP written here
+#    to its protection DSP, #366 backlog 1036). Every other final state
+#    (nofw, nomount, nocal, badcal, calfail, routefail, stale, nocap,
+#    nocard, dspon, anything unknown) keeps it off until the next
 #    setup, and so does every timeout: the first version opened it on those
 #    too ("amps bypassed under the gain cap"), and p1228 (#254 c20507)
 #    showed calfail after an ADSP restart with the route on anyway. A phone
@@ -250,6 +252,10 @@ setup() {
 		mix "ASP2TX1 Input 1" ASP1RX1 || fail=1
 		mix "ASP2TX2 Input 1" ASP1RX2 || fail=1
 		aspfail=0
+		# ASP at every setup (also after an ADSP restart, when the amp
+		# may still read DSP from before): the protection DSP goes back
+		# into the path only through doha_spk_prot.sh, after it has
+		# written this generation's calibration (#366, backlog 1036).
 		mix "SPK PCM Source" ASP || { fail=1; aspfail=1; }
 		if [ "$aspfail" = 1 ]; then
 			# The amp's source is not set: don't open the route (#366).
@@ -303,7 +309,8 @@ route_gate() {
 	case $f in
 	"$gen:ready") log "speaker protection state ready (generation $gen)" ;;
 	"$gen":*)
-		# nofw nomount nocal badcal calfail nocap nocard dspon, or unknown:
+		# nofw nomount nocal badcal calfail routefail stale nocap nocard
+		# dspon, or unknown:
 		# protection not verified
 		s=${f#*:}
 		log "ERROR: speaker protection state $s, not ready: speaker route stays off"

@@ -1,6 +1,41 @@
 # HX83112A panel and touch on the Himax unit: review and test plan
 
-Ticket #237 (part of #87). Written 2026-12-22 with no phone and no build.
+Ticket #237 (part of #87). Written 2026-12-22 with no phone and no build; first
+run on 2026-12-27, see the next section.
+
+## First run on the Himax unit (2026-12-27, image `himax-237a`)
+
+Log: `~/doha/mainline/logs/himax-237a-1227/`. Nothing was written; the phone
+went back to its own OS by itself on the same slot.
+
+- **Panel: works.** The selector chose DS from `/chosen/mmi,panel_name
+  "ds_hx83112a_fhd_vid"`, and the owner saw the console text. The script's
+  `panel_probe` FAIL comes from `Failed to read power mode: -61`: the
+  read-back of DCS 0x0A got an invalid response (`msm_dsi_host_cmd_rx:Invalid
+  response cmd`). It doesn't stop the panel; cause not looked into.
+- **Touch: no events.** The controller was found (IC ID matched) and both
+  firmware CRCs matched, but the interrupts (about one every 1.5 s, without a
+  finger) carried only zeros. After five of those the driver reloads the
+  firmware, every 8 s: `controller stopped reporting, reloading`.
+- **Second run the same day** (image `himax-237c`, log `himax-237c-1227/`),
+  no finger on the screen: clearing the firmware's mode words (sorting,
+  gesture, USB) changed nothing, so that patch was dropped. The controller
+  reads state 0x05 (active) and the right firmware version, resolution and
+  channel counts, and still sends an all-zero event every 1.52 s.
+- **Cause:** the driver wrote 0 to the flash reload word `0x10007f00`.
+  That is downstream's function for controllers with flash. For zero flash
+  controllers `himax_ic_incell_core.c` replaces it with `hx_dis_rload_0f()`,
+  which writes `0x9aa9` (don't reload). The 4.14 log of this same phone reads
+  that value back (`data[0]=0xA9,data[1]=0x9A`,
+  `~/doha/logs/smoke-fix22-23/dmesg.txt`). Patch 0282 writes `0x9aa9`.
+- **Third run: touch works** (image `himax-237d` = 0282 plus a test-only
+  logging commit, kernel branch `himax-diag-237`; log `himax-237d-1227/`).
+  50 touches down and 50 up in the first two minutes, x 0-1079 and y 0-2279,
+  events about every 10 ms, no all-zero event, checksum error or firmware
+  reload.
+- **Not tried:** more than one finger, blank/unblank and suspend, brightness,
+  and Android itself. The unit is a daily-use phone, so only RAM-only images
+  run on it.
 
 ## State of the code (read from kernel branch `qg-risk-302`)
 
@@ -191,8 +226,15 @@ Run it on each image before the loan; it makes no phone call.
    FW_DSP=0 FW_MODEM=0 NAME=himax-237a mainline/build.sh all
    FW_DSP=0 FW_MODEM=0 NAME=himax-237b \
      CMDLINE_EXTRA="msm.separate_gpu_kms=1 doha.panel=ds doha.blanktest" \
-     mainline/build.sh bootimg
+     sh -c 'mainline/build.sh initramfs && mainline/build.sh bootimg'
    ```
+   (`bootimg` alone fails: each NAME has its own ramdisk.) Built 2026-12-27 from
+   kernel branch p1246k in its own out dir (`KOUT=~/android/doha-mainline-kernel-out-himax237`);
+   both pass `himax-check.sh --inspect`. Log: `~/doha/mainline/logs/himax237/`.
+   Image a was rehearsed that day on the test unit (Tianma): the selector read
+   `mmi,panel_name` (so its input exists on a mainline boot), the touch driver
+   bound, and it rebooted by itself after 180 s into the active slot. Image b
+   was not run there: it would send the DS init commands to the wrong panel.
    `a` has no override (tests the selector's own inputs), `b` forces DS.
    `FW_DSP=0 FW_MODEM=0` leaves out the DSP and modem firmware (not needed
    for display and touch, fewer things started on a borrowed phone);
@@ -219,7 +261,7 @@ Run it on each image before the loan; it makes no phone call.
 | T | Command / action | Capture | Pass | Fail / abort |
 |---|---|---|---|---|
 | 0:00 | Start the capture before booting: `mainline/acm-capture.sh ~/doha/mainline/logs/hw/himax237a-acm.txt 240 &` | log file | script waits for `/dev/ttyACM0` | - |
-| 0:00 | Phone in fastboot: `fastboot getvar unlocked; fastboot getvar current-slot` (both read-only) | record the answers | `unlocked: yes`; note the slot (A or B), it must be the same after the test | locked: stop, return the phone, nothing was run |
+| 0:00 | Phone in fastboot: `fastboot getvar securestate; fastboot getvar current-slot` (both read-only; this loader has no `unlocked`) | record the answers | `securestate: flashing_unlocked`; note the slot (A or B), it must be the same after the test | locked: stop, return the phone, nothing was run |
 | 0:30 | `fastboot boot ~/doha/mainline/himax-237a.img` | the fastboot output | `Booting OKAY` | `FAILED`: `fastboot reboot` (back on /e/), report. Do not retry with other options |
 | 0:35-0:45 | watch the phone and the ACM log | first dmesg | ACM port appears, log starts with kernel boot, init prints `report in 20` | no ACM and a black screen after 60 s: not a failure of the plan, read pstore later |
 | ~0:45 | ACM log: `grep doha-variant` | the line | `doha-variant: DS HX83112A panel and touchscreen, from /chosen/mmi,panel_name "..."` (or `msm_drm.dsi_display0`) | `unknown panel ... keeping the DT default Tianma`: **variant selector failed**. Do not wait: abort run a (below), then run b |

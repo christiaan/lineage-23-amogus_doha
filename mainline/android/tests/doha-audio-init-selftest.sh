@@ -301,7 +301,7 @@ clr; STOP_AT=2 run
 doha_expect gate_ready_opens "$(cat "$t/ctl/$ROUTE")" On
 doha_expect gate_ready_opens_once "$(grep -c "^${RW}1" "$t/mix")" 1
 doha_expect gate_ready_after_amp_path "$([ "$(grep -n "^${RW}1" "$t/mix" | cut -d: -f1)" -gt "$(grep -n '^W SPK PCM Source' "$t/mix" | cut -d: -f1)" ] && echo yes)" yes
-for st in nofw nomount nocal badcal calfail nocap nocard dspon bogus; do
+for st in nofw nomount nocal badcal calfail routefail stale nocap nocard dspon bogus; do
 	clr; P_SPK=$st STOP_AT=8 run
 	doha_expect "gate_${st}_stays_off" "$(cat "$t/ctl/$ROUTE")" Off
 	doha_expect "gate_${st}_never_written_on" "$(grep -c "^${RW}1" "$t/mix")" 0
@@ -385,9 +385,14 @@ doha_expect gen_set_before_ok "$(grep -n '^vendor.doha.audio.spkprot_gen \|^vend
 echo 'rm -f "$TD"/ctl/*CAL_*' > "$t/ev_dropcal.sh"
 clr; P_SPK=real STOP_AT=4 run
 doha_expect int_boot_ready "$(lastprop spkprot_final)|$(cat "$t/ctl/$ROUTE")" "vendor.doha.audio.spkprot_final 1:ready|On"
+doha_expect int_boot_final_source_dsp "$(cat "$t/ctl/SPK PCM Source")" DSP
+doha_expect int_boot_asp_before_dsp "$([ "$(grep -n '^W SPK PCM Source = ASP' "$t/mix" | tail -n 1 | cut -d: -f1)" -lt "$(grep -n '^W SPK PCM Source = DSP' "$t/mix" | head -n 1 | cut -d: -f1)" ] && echo yes)" yes
 clr; P_SPK=real EVENTS="2:dropcal 2:rereg" STOP_AT=8 run
 doha_expect int_restart_calfail "$(lastprop spkprot_final)|$(cat "$t/ctl/$ROUTE")" "vendor.doha.audio.spkprot_final 2:calfail|Off"
 doha_expect int_restart_preload_kept "$(cat "$t/ctl/SPK DSP1 Preload Switch")|$(grep -c 'Preload Switch = 0' "$t/mix")" "1|0"
 doha_expect int_restart_route_never_reopened "$(grep -c "^${RW}1" "$t/mix")" 1
+# ADSP restart with the CAL_* controls still there (firmware kept)
+clr; P_SPK=real EVENTS="2:rereg" STOP_AT=8 run
+doha_expect int_restart_cal_ready_again "$(lastprop spkprot_final)|$(cat "$t/ctl/$ROUTE")|$(cat "$t/ctl/SPK PCM Source")" "vendor.doha.audio.spkprot_final 2:ready|On|DSP"
 
 doha_summary "doha-audio-init.sh selftest"

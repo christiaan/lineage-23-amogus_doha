@@ -79,11 +79,12 @@ Logs: `~/doha/mainline/logs/v223a-run1`, `-run2`.
   `sc7180-venus` fallback wants the same five (`core`, `iface`, `bus` plus
   `vcodec0_core`, `vcodec0_bus` in `venus/core.c` `sc7180_res`). Nothing to
   wire, no work needed.
-- Only H.264 and VP9 run in Android (VP9 works on p1230). HEVC decodes bit-exact in `v4l2-ctl` (#254 comment 20507)
-  but stalls through Codec2 (no frames, see "HEVC through Codec2 stalls"; fix in PR 952), and apps don't fall back to
-  software when the hardware decoder is listed. So the product ships **VP9 only**: `ro.vendor.v4l2_codec2.decoder.supported.vp9`
-  is true, `.hevc` is false and `c2.v4l2.hevc.decoder` is commented out in `media_codecs_c2.xml`. Re-enable both once
-  PR 952's 0005 passes HEVC 720p/1080p with a seek on an image.
+- H.264, HEVC and VP9 run in Android. HEVC was off from p1230 (it stalled through Codec2, see "HEVC through
+  Codec2 stalls") and is back on with PR 952's 0005: on p1231a, 2026-12-24, 7 plays each of HEVC and VP9 at 720p and
+  1080p in Glimpse, also right after each other, used the hardware decoders without a stall or an error
+  (#238 comment 21122). The picture itself wasn't compared there; `v4l2-ctl` decodes bit-exact. If HEVC fails on a
+  later image, set `ro.vendor.v4l2_codec2.decoder.supported.hevc` to false and take `c2.v4l2.hevc.decoder` out of
+  `media_codecs_c2.xml`: apps don't fall back to software when the hardware decoder is listed.
 
 ## Codec2 hardware decode (#238)
 Base: `external/v4l2_codec2` from the Android tree, H.264 decode first.
@@ -364,7 +365,7 @@ Phone checks for the next session (desk step only, not run yet):
        c0fe6d282f5b4da3b7bd9c44278eb68e91f01996bf83ce6d5a9404cd75a53a8d  clip.hevc
 
    Registration check first: `dumpsys media.player` (or `media_codecs`
-   list) must show `c2.v4l2.vp9.decoder` under `video/x-vnd.on2.vp9` (and, only once HEVC is re-enabled, `c2.v4l2.hevc.decoder` under `video/hevc`)
+   list) must show `c2.v4l2.vp9.decoder` under `video/x-vnd.on2.vp9` (and `c2.v4l2.hevc.decoder` under `video/hevc`)
    next to the
    `c2.android.*` ones (a hardware one is listed first); if absent, check
    `getprop ro.vendor.v4l2_codec2.decoder.supported.vp9` is `true` and the
@@ -551,7 +552,7 @@ mainline tree's Soong ninja); not built into an image, not run.
 If candidate 2 turns out true instead, 0005 does not help and HEVC needs
 a firmware-side answer; ship VP9 only (below).
 
-### PR 937: ship VP9 only until this passes
+### PR 937: ship VP9 only until this passes (over: HEVC is on since p1231a, see "Left")
 Apps do not fall back to software when a hardware decoder stalls
 ("Switch back to software decode" above), and on p1228 HEVC played in
 software (`c2.android.hevc.decoder`). So PR 937 should keep

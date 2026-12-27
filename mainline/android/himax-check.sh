@@ -17,7 +17,7 @@
 # i.e. its own OS. The script inspects the image before any phone call and
 # refuses it unless it is that kind of image (see inspect_image).
 #
-# On the phone it runs only: `fastboot devices`, `fastboot getvar unlocked`,
+# On the phone it runs only: `fastboot devices`, `fastboot getvar unlocked` (or `securestate`),
 # `getvar current-slot`, `getvar product`, `fastboot boot IMAGE` (RAM only),
 # `adb devices`, and, if the phone is on its own OS with adb authorised and
 # the owner types y, `adb reboot bootloader` (reboot reason only). The
@@ -306,7 +306,11 @@ hc_run() {
 			sleep "$HC_POLL"
 		done
 	fi
-	unl=$(getvar unlocked); slot=$(getvar current-slot); prod=$(getvar product)
+	# Motorola's loader has no "unlocked" variable; it says securestate:
+	# flashing_unlocked (checked on the test unit, 2026-12-27)
+	unl=$(getvar unlocked)
+	[ -n "$unl" ] || case $(getvar securestate) in flashing_unlocked) unl=yes ;; esac
+	slot=$(getvar current-slot); prod=$(getvar product)
 	say "unlocked: ${unl:-?}  current-slot: ${slot:-?}  product: ${prod:-?}"
 	printf 'unlocked=%s current-slot=%s product=%s\n' "$unl" "$slot" "$prod" > "$RUNDIR/fastboot.txt"
 	if [ "$unl" != yes ]; then

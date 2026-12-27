@@ -18,6 +18,9 @@ vendor.doha.slotb_mark    u:object_r:vendor_doha_slotb_prop:s0 exact string
 ro.vendor.hw.fps_id    u:object_r:vendor_doha_fps_ro_prop:s0 exact string
 vendor.doha.sensors.registry    u:object_r:vendor_doha_sensors_prop:s0 exact string
 vendor.doha.sensors.prep        u:object_r:vendor_doha_sensors_prop:s0 exact string
+vendor.doha.usb.unbind    u:object_r:vendor_doha_usb_prop:s0 exact string
+vendor.doha.usb_ub.args    u:object_r:vendor_doha_usb_prop:s0 exact string
+vendor.doha.usb_ub.state   u:object_r:vendor_doha_usb_prop:s0 exact string
 persist.vendor.radio.open.    u:object_r:vendor_radio_open_prop:s0
 vendor.wlan.    u:object_r:vendor_wlan_version_prop:s0
 vendor.minigbm.    u:object_r:vendor_graphics_prop:s0

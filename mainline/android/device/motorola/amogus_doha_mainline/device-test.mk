@@ -15,6 +15,7 @@ PRODUCT_COPY_FILES += \
     $(DOHA_TEST_PATH)/rootdir/test/doha_slot.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_slot.sh \
     $(DOHA_TEST_PATH)/rootdir/test/doha_slot_count.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_slot_count.sh \
     $(DOHA_TEST_PATH)/rootdir/test/doha_cycles.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_cycles.sh \
+    $(DOHA_TEST_PATH)/rootdir/test/doha_usb_unbind_test.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_usb_unbind_test.sh \
     $(DOHA_TEST_PATH)/rootdir/test/doha-adbwifi.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha-adbwifi.sh \
     $(DOHA_TEST_PATH)/rootdir/test/doha-usb-dmesg.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha-usb-dmesg.sh \
     $(DOHA_TEST_PATH)/rootdir/test/doha_bootlog.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_bootlog.sh \

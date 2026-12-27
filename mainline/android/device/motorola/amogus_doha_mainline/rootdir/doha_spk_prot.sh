@@ -22,14 +22,36 @@
 #          CAL_AMBIENT, CAL_R, CAL_STATUS=1, CAL_CHECKSUM=CAL_R+1 (each a
 #          big-endian 32-bit word, see setword), in the
 #          order cs_amp_write_cal_coeffs() uses, each read back.
+#          Last, and only when all of that held: the SPK amp's protection
+#          DSP goes into the playback path (dsp_route: "SPK DSP RX1/RX2
+#          Source" ASPRX1, then "SPK PCM Source" DSP, each read back).
+#
+# Why DSP in the path (#366, backlog 1036): with PCM Source ASP the
+# firmware is loaded and calibrated but never runs. cs_dsp_run() is called
+# only from the cs35l41 "DSP1" DAPM widget, which powers up only when it
+# has a sink, i.e. PCM Source DSP (cs35l41.c audio map); the Preload
+# Switch only loads it. So with ASP the speaker plays with no thermal or
+# excursion protection at all, only doha-audio-init's gain cap. Stock does
+# the same switch (vendor mixer_paths.xml "speaker": SPK/RCV PCM Source
+# DSP, DSP RX1/RX2 Source ASPRX1), and so does upstream's Steam Deck UCM
+# (alsa-ucm-conf ucm2/AMD/acp5x/HiFi.conf).
+# Order matters: CAL_* are written while the core is stopped, so they sit
+# in cs_dsp's control cache; the first stream through the route powers
+# DSP1, and cs_dsp_run() writes the cache to the DSP (cs_dsp_coeff_sync_
+# controls) before it starts the core. Switching to DSP after the CAL
+# read-back, and doha-audio-init opening the route only on this run's
+# "ready", is what guarantees the firmware never runs uncalibrated.
+# The RCV amp (earpiece) stays on ASP: it plays only in calls, at the
+# kernel's earpiece cap (analog <= 4), as stock's "handset" path does.
 #
 # Fallback, the safe option, on any refusal or failed write: both
 # "DSP1 Preload Switch" off and "PCM Source" ASP, i.e. the amps run
-# without their DSP exactly as doha-audio-init left them, under its gain
-# cap. The cap is never touched or raised here, and this never selects
-# PCM Source DSP: that is a manual step with the owner present
-# (AUDIO.md, "Verify on the phone"). The DSP is not in the playback path
-# before then, so the calibration needs no ordering against the audio HAL.
+# without their DSP exactly as doha-audio-init left them, and the state is
+# not ready, so doha-audio-init keeps the speaker route off. The gain cap
+# is never touched or raised here. If the DSP doesn't start at the first
+# stream (cs_dsp_run fails), the amp's input is a stopped DSP: the
+# expected result is silence, not unprotected sound (not tested on
+# purpose).
 #
 # Calibration source: persist's factory/audio/{spk,rcv}_{cal_r,ambient}
 # (decimal text, no newline), mounted READ ONLY by init at
@@ -51,9 +73,13 @@
 # The write is only accepted if it reads back (a missing or different
 # value refuses, see setword).
 # State: vendor.doha.audio.spkprot = running (apply started) | nofw | nocard | nocap | nomount |
-# nocal | badcal | calfail | dspon | ready. dspon: a failed apply's
+# nocal | badcal | calfail | routefail | stale | dspon | ready. dspon: a failed apply's
 # DSP-off could not set PCM Source ASP even on retry, so the speaker route
-# was switched off (unsafe, not just failed).
+# was switched off (unsafe, not just failed). routefail: calibration fine,
+# but the SPK DSP routing was refused or read back wrong. stale: a newer
+# setup started while this apply ran; the newer apply decides, this one
+# leaves the amps alone (its final state carries its own, old generation).
+# ready: calibrated on both amps AND SPK PCM Source reads DSP.
 # Test overrides: DOHA_SPK_FW_DIR, DOHA_SPK_CAL_DIR, DOHA_SPK_CARD,
 # DOHA_SPK_MIXER_STATE, DOHA_SPK_MNT, DOHA_SPK_MOUNTS, DOHA_SPK_KMSG (all
 # unset on the phone), TINYMIX.
@@ -341,6 +367,40 @@ setword() { # control value
 	[ "$v" = "$w" ] || { loge "'$1' reads 0x$v after writing $2 (0x$w) (tinymix write exit $rc)"; return 1; }
 }
 
+# setenum control value: write an enum control and read it back (tinymix
+# -v prints the current enum string only).
+setenum() {
+	local v
+	mix "$1" "$2" || return 1
+	v=$(tmx -D "$card" -v "$1" 2> /dev/null | head -n 1 | tr -d ' \r')
+	[ "$v" = "$2" ] && return 0
+	loge "'$1' reads '${v:-nothing}' after writing $2"
+	return 1
+}
+# dsp_route: the SPK amp's protection DSP into the playback path. Called only
+# after both amps' CAL_* are written and read back. DSP RX1 and RX2 both take
+# the amp's own slot (ASPRX1), as stock's mixer_paths and the HDA driver's
+# cs35l41_hda_set_mixer for a left/right amp do; the kernel default RX2 =
+# ASPRX2 would also power the second RX slot. rc 2: the generation moved on
+# (a newer setup wrote PCM Source ASP and owns the amps now).
+dsp_route() {
+	if [ "$(getprop vendor.doha.audio.spkprot_gen)" != "$GEN" ]; then
+		loge "setup generation changed during apply (was ${GEN:-unset}): SPK PCM Source not switched to DSP, the newer apply decides"
+		return 2
+	fi
+	setenum "SPK DSP RX1 Source" ASPRX1 && setenum "SPK DSP RX2 Source" ASPRX1 &&
+		setenum "SPK PCM Source" DSP || return 1
+	# The three tinymix calls can take seconds (3 s timeout each): a newer
+	# setup may have bumped the generation and written ASP meanwhile. Re-read
+	# after the DSP write and take it back, so the newer apply's ASP stands.
+	if [ "$(getprop vendor.doha.audio.spkprot_gen)" != "$GEN" ]; then
+		loge "setup generation changed while switching to DSP (was ${GEN:-unset}): SPK PCM Source put back on ASP, the newer apply decides"
+		mix2 "SPK PCM Source" ASP || loge "ERROR: SPK PCM Source could not be put back on ASP"
+		return 2
+	fi
+	return 0
+}
+
 write_cal() { # P amp: the four CAL_* in cs_amp_write_cal_coeffs() order, each read back
 	local p=$1 a=$2 r t pre="$1 DSP1 Protection cd"
 	eval "r=\$r_$a t=\$t_$a"
@@ -391,9 +451,17 @@ apply)
 	read_cal spk && read_cal rcv || { dsp_off; exit 1; }
 	if preload SPK && preload RCV && wait_cal SPK && wait_cal RCV &&
 		write_cal SPK spk && write_cal RCV rcv; then
-		# Still PCM Source ASP: selecting DSP is manual.
-		logi "calibration written and verified for both amps (PCM Source unchanged)"
-		state ready
+		dsp_route
+		case $? in
+		0)
+			logi "calibration written and verified for both amps; SPK PCM Source DSP (protection in the playback path), RCV ASP"
+			state ready ;;
+		2)
+			state stale; exit 1 ;;
+		*)
+			loge "ERROR: SPK protection DSP not put in the playback path; DSP off, speaker route stays off"
+			state routefail; dsp_off; exit 1 ;;
+		esac
 	else
 		[ "$RESTART" = 1 ] && loge "restart: CAL_* not usable with the firmware kept (kernel draft 0250 missing?); calfail, Preload left On"
 		state calfail; dsp_off; exit 1

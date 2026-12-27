@@ -20,6 +20,12 @@ cat > "$T/bin/getprop" <<'X'
 #!/bin/sh
 # T_GEN_BUMP=1: the generation reads as 99 from its second read on (a new
 # setup started while this apply runs)
+# T_GEN_BUMP_AFTER_DSP=1: it reads 99 once SPK PCM Source holds DSP (a new
+# setup started during the apply's tinymix calls, after its first gen check)
+if [ "$1" = vendor.doha.audio.spkprot_gen ] && [ -n "$T_GEN_BUMP_AFTER_DSP" ] &&
+	[ "$(cat "$T_DIR/ctl/SPK PCM Source" 2>/dev/null)" = DSP ]; then
+	echo 99; exit 0
+fi
 if [ "$1" = vendor.doha.audio.spkprot_gen ] && [ -n "$T_GEN_BUMP" ]; then
 	echo x >> "$T_DIR/genreads"
 	[ "$(wc -l < "$T_DIR/genreads")" -ge 2 ] && { echo 99; exit 0; }
@@ -73,6 +79,8 @@ case "$c" in *CAL_*)
 	exit 2 ;;
 esac
 echo "$c = $1" >> "$T_DIR/writes"
+# T_DSP_STUCK=1: the write to DSP is "accepted" but the control keeps ASP
+[ "${T_DSP_STUCK:-0}" = 1 ] && [ "$c" = "SPK PCM Source" ] && [ "$1" = DSP ] && exit 0
 echo "$1" > "$T_DIR/ctl/$c"
 # Preload on = the firmware loads and cs_dsp creates the amp's CAL_* controls
 # with the firmware's defaults (p1223b RCV: CAL_AMBIENT 00 00 00 17)
@@ -103,22 +111,37 @@ reset() {
 	printf 5432 > "$T/cal/spk_cal_r"; printf 23 > "$T/cal/spk_ambient"
 	printf 6001 > "$T/cal/rcv_cal_r"; printf 24 > "$T/cal/rcv_ambient"
 	rm -f "$T/genreads"; unset T_GEN_BUMP
-	unset T_PRE_FAIL T_PRE_EMPTY T_FAIL_CAL T_FAIL_ALL T_CAL_DELAY T_CAL_STUCK
+	unset T_PRE_FAIL T_PRE_EMPTY T_FAIL_CAL T_FAIL_ALL T_CAL_DELAY T_CAL_STUCK T_DSP_STUCK
 	echo "/dev/x /mnt/x ext4 ro 0 0" > "$T/mounts"
 }
 prop() { cat "$T/prop.vendor.doha.audio.spkprot" 2> /dev/null; }
 wrote() { grep -qx "$1" "$T/writes" 2> /dev/null; }
 nowrite() { ! grep -q "$1" "$T/writes" 2> /dev/null; }
 # Gain-cap invariant (owner rule: nothing loud): this script must never touch
-# a gain control or select the DSP as PCM source. Every write in $T/writes
-# must be on the allow-list (DSP preload switch, PCM Source = ASP, CAL_*
-# words). Checked after every run(); capviol counts the runs that broke it.
+# a gain control. Every write in $T/writes must be on the allow-list (DSP
+# preload switch, PCM Source = ASP, CAL_* words, and for the SPK amp only
+# its DSP RX sources = ASPRX1 and PCM Source = DSP). Checked after every
+# run(); capviol counts the runs that broke it.
+# DSP invariant (#366, backlog 1036): "SPK PCM Source = DSP" only after
+# CAL_CHECKSUM of BOTH amps and both SPK DSP RX sources were written since
+# the previous DSP write (each switch needs its own fresh calibration), never
+# "RCV PCM Source = DSP" (not on the allow-list), and a run that does not end
+# in ready never leaves DSP as the last SPK PCM Source write.
 capviol=0 nrun=0
 capinv() {
 	nrun=$((nrun + 1))
 	[ -e "$T/writes" ] || return 0
-	if grep -vE '^(PRI_MI2S_RX Audio Mixer MultiMedia2 = 0|(SPK|RCV) (DSP1 Preload Switch = [01]|PCM Source = ASP|DSP1 Protection cd CAL_(AMBIENT|R|STATUS|CHECKSUM) = [0-9]+))$' "$T/writes" > "$T/viol"; then
+	if grep -vE '^(PRI_MI2S_RX Audio Mixer MultiMedia2 = 0|(SPK|RCV) (DSP1 Preload Switch = [01]|PCM Source = ASP|DSP1 Protection cd CAL_(AMBIENT|R|STATUS|CHECKSUM) = [0-9]+)|SPK DSP RX[12] Source = ASPRX1|SPK PCM Source = DSP)$' "$T/writes" > "$T/viol"; then
 		capviol=$((capviol + 1)); echo "FAIL: cap invariant broken by run $nrun: $(head -n 3 "$T/viol" | tr '\n' '|')"
+	fi
+	if ! awk '/^SPK DSP1 Protection cd CAL_CHECKSUM/ { s = 1 } /^RCV DSP1 Protection cd CAL_CHECKSUM/ { r = 1 }
+		/^SPK DSP RX1 Source/ { if (s && r) x1 = 1 } /^SPK DSP RX2 Source/ { if (s && r) x2 = 1 }
+		/^SPK PCM Source = DSP$/ { if (!(s && r && x1 && x2)) bad = 1; s = r = x1 = x2 = 0 }
+		END { exit bad }' "$T/writes"; then
+		capviol=$((capviol + 1)); echo "FAIL: DSP invariant broken by run $nrun: PCM Source DSP without fresh CAL_* on both amps and the RX sources"
+	fi
+	if [ "$(prop)" != ready ] && [ "$(grep '^SPK PCM Source' "$T/writes" | tail -n 1)" = "SPK PCM Source = DSP" ]; then
+		capviol=$((capviol + 1)); echo "FAIL: DSP invariant broken by run $nrun: state $(prop), SPK PCM Source left DSP"
 	fi
 }
 run() { local rc; DOHA_SPK_MIXER_STATE=${MIX:-ok} sh "$S" "$@" > /dev/null 2>&1; rc=$?; capinv; return $rc; }
@@ -147,13 +170,21 @@ expect "apply valid: all four CAL_* per amp" wrote "SPK DSP1 Protection cd CAL_R
 expect "apply valid: checksum is CAL_R+1" wrote "RCV DSP1 Protection cd CAL_CHECKSUM = 6002"
 expect "apply valid: order ambient,R,status,checksum" test "$(grep -n 'SPK DSP1 Protection cd' "$T/writes" | sed 's/.*cd \(CAL_[A-Z]*\).*/\1/' | tr '\n' ' ')" = "CAL_AMBIENT CAL_R CAL_STATUS CAL_CHECKSUM "
 expect "apply valid: preload before CAL" test "$(grep -n 'SPK DSP1 Preload' "$T/writes" | head -1 | cut -d: -f1)" = 1
-expect "apply valid: PCM Source never set to DSP" nowrite 'PCM Source = DSP'
+expect "apply valid: SPK PCM Source set to DSP" wrote "SPK PCM Source = DSP"
+expect "apply valid: SPK PCM Source DSP is the last write, after every CAL_*" test "$(tail -n 1 "$T/writes")" = "SPK PCM Source = DSP" -a "$(grep -n CAL_ "$T/writes" | tail -n 1 | cut -d: -f1)" -lt "$(grep -n 'PCM Source = DSP' "$T/writes" | cut -d: -f1)"
+expect "apply valid: DSP RX1 and RX2 take the amp's own slot (ASPRX1)" test "$(grep -c '^SPK DSP RX[12] Source = ASPRX1$' "$T/writes")" = 2
+expect "apply valid: RCV (earpiece) stays off the DSP" nowrite 'RCV PCM Source\|RCV DSP RX'
+expect "apply valid: control reads DSP afterwards" test "$(cat "$T/ctl/SPK PCM Source")" = DSP
+expect "apply valid: success line names the DSP route" grep -q 'calibration written and verified for both amps; SPK PCM Source DSP' "$T/log"
 expect "apply valid: no cap control touched" nowrite 'Volume'
 
 reset; printf 5432 > "$T/cal/spk_cal_checksum"
 run apply; expect "apply bad checksum: refused (badcal)" test "$(prop)" = badcal
 expect "apply bad checksum: no CAL_ written" nowrite CAL_
 expect "apply bad checksum: DSP forced off" wrote "SPK PCM Source = ASP"
+# #366 nocal/badcal policy (AUDIO.md): no calibration = DSP bypassed, route left as
+# doha-audio-init has it (open, under its verified gain cap); never opened or raised here
+expect "apply bad checksum: route and gain controls untouched" nowrite 'MultiMedia2\|Volume'
 
 # generation stamp (#366): the gate accepts only "<current gen>:ready"
 fin() { cat "$T/prop.vendor.doha.audio.spkprot_final" 2> /dev/null; }
@@ -163,8 +194,17 @@ expect "apply valid: running is not a final state" test "$(grep -c running "$T/h
 reset; echo 7 > "$T/prop.vendor.doha.audio.spkprot_gen"; rm "$T/cal/rcv_ambient"
 run apply; expect "apply refused: final state carries the generation" test "$(fin)" = 7:nocal
 reset; echo 7 > "$T/prop.vendor.doha.audio.spkprot_gen"; echo pending > "$T/prop.vendor.doha.audio.spkprot"; export T_GEN_BUMP=1
-run apply; expect "apply of an older generation: final stamped with its own gen" test "$(fin)" = 7:ready
+run apply; expect "apply of an older generation: final stamped with its own gen (stale)" test "$(fin)" = 7:stale
 expect "apply of an older generation: plain spkprot left alone (no stale ready)" test "$(prop)" = pending
+expect "apply of an older generation: DSP not selected, amps left to the newer apply" nowrite 'PCM Source'
+unset T_GEN_BUMP
+# a newer setup bumps the generation after the first check, while the DSP write is under way
+reset; echo 7 > "$T/prop.vendor.doha.audio.spkprot_gen"; echo pending > "$T/prop.vendor.doha.audio.spkprot"; export T_GEN_BUMP_AFTER_DSP=1
+run apply; expect "gen bumped during the DSP write: final stale, not ready" test "$(fin)" = 7:stale
+expect "gen bumped during the DSP write: no stale ready in plain spkprot" test "$(prop)" != ready
+expect "gen bumped during the DSP write: SPK PCM Source put back on ASP" test "$(cat "$T/ctl/SPK PCM Source")" = ASP
+expect "gen bumped during the DSP write: last PCM Source write is ASP" test "$(grep 'PCM Source' "$T/writes" | tail -n 1)" = "SPK PCM Source = ASP"
+unset T_GEN_BUMP_AFTER_DSP
 reset; printf 5433 > "$T/cal/spk_cal_checksum"
 run apply; expect "apply matching checksum file: ready" test "$(prop)" = ready
 
@@ -172,6 +212,7 @@ reset; rm "$T/cal/rcv_ambient"
 run apply; expect "apply missing file: refused (nocal)" test "$(prop)" = nocal
 expect "apply missing file: running, then the final state" test "$(tr '\n' ' ' < "$T/hist.vendor.doha.audio.spkprot")" = "running nocal "
 expect "apply missing file: nothing written for the good amp" nowrite CAL_
+expect "apply missing file: route and gain controls untouched" nowrite 'MultiMedia2\|Volume'
 expect "apply missing file: preload never on" nowrite 'Preload Switch = 1'
 
 reset; rm -r "$T/cal"
@@ -260,7 +301,7 @@ expect "script never writes under the calibration dir" test -z "$(grep -nE '>>?[
 # --- #366/#87 backlog 510: the gain cap and fail-closed, pinned ---
 # (1) Cap invariant: every run above went through run(), so no gain control,
 # no PCM Source DSP, nothing but preload/ASP/CAL_* was ever written.
-expect "cap invariant held in all $nrun runs (only Preload, PCM Source ASP, CAL_* written)" test "$capviol" = 0
+expect "cap and DSP invariants held in all $nrun runs (only Preload, PCM Source, SPK DSP RX, CAL_* written; DSP only after fresh CAL)" test "$capviol" = 0
 # Preload is the one thing that switches the amp's DSP on; it needs mixer=ok.
 # Every mixer value except exactly ok refuses before any write.
 for m in capfail error ok2 OK; do
@@ -422,6 +463,24 @@ reset
 TINYMIX=$T/bin/tinymix-odd T_HANG='CAL_R [0-9 ]*$' DOHA_SPK_TMX_SECS=1 run apply; rc=$?
 expect "CAL_R write hangs: calfail, no CAL_STATUS, DSP off" test "$rc" = 1 -a "$(prop)" = calfail -a "$(grep -c CAL_STATUS "$T/writes")" = 0 -a "$(grep 'SPK DSP1 Preload' "$T/writes" | tail -1)" = "SPK DSP1 Preload Switch = 0"
 unset TINYMIX; export TINYMIX="$T/bin/tinymix"
+
+# (8) The DSP route (#366, backlog 1036): refused or not taken -> routefail,
+# DSP off, never ready; after an ADSP restart the route is set again.
+reset; T_FAIL_ONLY='SPK DSP RX2 Source' run apply; rc=$?
+expect "DSP RX2 Source refused: exit 1, routefail" test "$rc" = 1 -a "$(prop)" = routefail -a "$(fin)" = ":routefail"
+expect "DSP RX2 Source refused: PCM Source never DSP" nowrite 'PCM Source = DSP'
+expect "DSP RX2 Source refused: DSP off (Source ASP, Preload 0)" test "$(grep -c 'PCM Source = ASP' "$T/writes")" = 2 -a "$(grep 'SPK DSP1 Preload' "$T/writes" | tail -1)" = "SPK DSP1 Preload Switch = 0"
+reset; TINYMIX=$T/bin/tinymix-offfail T_OFFFAIL='PCM Source DSP$' run apply; rc=$?
+expect "PCM Source DSP refused: exit 1, routefail, logged" test "$rc" = 1 -a "$(prop)" = routefail && grep -q "not put in the playback path" "$T/log"
+reset; echo ASP > "$T/ctl/SPK PCM Source"; T_DSP_STUCK=1 run apply; rc=$?   # doha-audio-init set ASP
+expect "PCM Source DSP not taken (reads ASP): exit 1, routefail" test "$rc" = 1 -a "$(prop)" = routefail
+expect "PCM Source DSP not taken: read-back logged" grep -q "'SPK PCM Source' reads 'ASP' after writing DSP" "$T/log"
+expect "PCM Source DSP not taken: last SPK PCM Source write ASP" test "$(grep 'SPK PCM Source' "$T/writes" | tail -1)" = "SPK PCM Source = ASP"
+reset; run apply; echo ASP > "$T/ctl/SPK PCM Source"; rm -f "$T/writes" "$T/rawwrites"; run apply   # ADSP restart: doha-audio-init's setup wrote ASP
+expect "restart after ready: DSP selected again, ready" test "$(prop)" = ready -a "$(cat "$T/ctl/SPK PCM Source")" = DSP
+expect "restart after ready: calibration written before the DSP switch" test "$(grep -n CAL_CHECKSUM "$T/writes" | tail -1 | cut -d: -f1)" -lt "$(grep -n 'PCM Source = DSP' "$T/writes" | cut -d: -f1)"
+reset; rm "$T/cal/spk_cal_r"; echo DSP > "$T/ctl/SPK PCM Source"; echo 1 > "$T/ctl/SPK DSP1 Preload Switch"; run apply
+expect "restart, DSP left selected, calibration gone: nocal and SPK back to ASP" test "$(prop)" = nocal -a "$(cat "$T/ctl/SPK PCM Source")" = ASP
 
 # #366/#256: Android's sh does 32-bit signed arithmetic, so CAL_* words are
 # compared as 8-hex-digit strings, never as numbers. The host shell is

@@ -22,7 +22,10 @@ echo "$*" >> "$t/log.fastboot"
 case $1 in
 devices) [ -e "$t/fb_present" ] && printf '%s\tfastboot\n' "$(cat "$t/serial")"; exit 0 ;;
 getvar) case $2 in
-	unlocked) echo "unlocked: $(cat "$t/unlocked" 2>/dev/null || echo yes)" >&2 ;;
+	# like the real loader (2026-12-27): no "unlocked", but a securestate;
+	# with $t/unlocked it answers "unlocked" as other loaders do
+	unlocked) if [ -e "$t/unlocked" ]; then echo "unlocked: $(cat "$t/unlocked")" >&2; else echo "(bootloader) unlocked: not found" >&2; fi ;;
+	securestate) echo "securestate: $(cat "$t/securestate" 2>/dev/null || echo flashing_unlocked)" >&2 ;;
 	current-slot) echo "current-slot: a" >&2 ;;
 	product) echo "product: doha" >&2 ;;
 	esac; echo "Finished. Total time: 0.001s" >&2; exit 0 ;;
@@ -155,7 +158,7 @@ hc() {
 	TXT=$(cat "$T/logs/r$RUNN/check.txt" 2> /dev/null)
 }
 reset_phone() { # fastboot-present?
-	rm -f "$T/log.fastboot" "$T/log.adb" "$T/fb_present" "$T/adb_present" "$T/unlocked" "$T/bootfail"
+	rm -f "$T/log.fastboot" "$T/log.adb" "$T/fb_present" "$T/adb_present" "$T/unlocked" "$T/securestate" "$T/bootfail"
 	echo "$S" > "$T/serial"
 	[ "${1:-1}" = 1 ] && touch "$T/fb_present"
 	: > "$T/log.fastboot"; : > "$T/log.adb"
@@ -193,7 +196,7 @@ done
 
 # ---- phone runs ------------------------------------------------------------------------
 allowed_calls() { # every fake call is one of the allowed shapes
-	! grep -v -E "^(devices|-s $S getvar (unlocked|current-slot|product)|-s $S boot $T/img/[a-z0-9-]+\.img)$" "$T/log.fastboot" | grep -q . &&
+	! grep -v -E "^(devices|-s $S getvar (unlocked|securestate|current-slot|product)|-s $S boot $T/img/[a-z0-9-]+\.img)$" "$T/log.fastboot" | grep -q . &&
 	! grep -v -E "^(devices|-s $S reboot bootloader)$" "$T/log.adb" | grep -q .
 }
 reset_phone
@@ -229,6 +232,12 @@ check "doha.panel=ds image, override not seen: selector FAIL" "$(has "$TXT" "^FA
 reset_phone; echo no > "$T/unlocked"
 HC_ENV="DOHA_SERIAL=$S" hc 'boot\n' "$FIX/good-acm.txt" --i-have-the-owners-ok --run r$((RUNN + 1)) "$T/img/good.img"
 check "locked boot loader: exit 4, no boot call" "$([ $RC = 4 ] && ! grep -q ' boot ' "$T/log.fastboot"; echo $?)"
+
+for v in flashing_locked oem_locked; do
+	reset_phone; echo $v > "$T/securestate"
+	HC_ENV="DOHA_SERIAL=$S" hc 'boot\n' "$FIX/good-acm.txt" --i-have-the-owners-ok --run r$((RUNN + 1)) "$T/img/good.img"
+	check "securestate $v: exit 4, no boot call" "$([ $RC = 4 ] && ! grep -q ' boot ' "$T/log.fastboot"; echo $?)"
+done
 
 reset_phone 0; touch "$T/adb_present"
 HC_ENV="DOHA_SERIAL=$S" hc 'y\nboot\ny\n' "$FIX/good-acm.txt" --i-have-the-owners-ok --run r$((RUNN + 1)) "$T/img/good.img"

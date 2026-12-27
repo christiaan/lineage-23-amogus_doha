@@ -7,7 +7,8 @@ v7.4). The protocol code is ported from the downstream drivers that
 run on our LineageOS builds. **The FT8719 driver works on hardware**
 (test unit, Tianma): touches in the test init (boot 6, `BOOT6.md`) and in
 Android 17 (#176, `ANDROID-USERSPACE.md` section 15, owner check). The
-HX83112A driver has not run on a phone yet.
+HX83112A driver works since patch 0282, in a RAM-only test image on
+2026-12-27 (HIMAX-TEST-PLAN.md); not run under Android.
 
 **In tree since boot 4** (`BOOT4.md`, 2026-12-01), built in (`=y`):
 

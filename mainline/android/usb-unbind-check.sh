@@ -32,20 +32,30 @@
 # answer it is left to fire. NOTE: init must process the service's setprop
 # while 729's exec is stuck: not proven here, check on the phone.
 #
-# USB adb drops while the phone is in mtp (no adb function). So the host does not
-# drive the switch: it pushes /data/local/tmp/udc-unbind.sh and starts it
-# detached (setsid). The phone-side script sets mtp, waits, sets mtp,adb back,
-# and logs each step's rc and the UDC/functions/dwc3 state to
-# /data/local/tmp/udc-unbind/log.txt. It has no fallback of its own: the
-# watchdog is it. Every svc call there is `timeout -k 2`, as is every adb call
-# on the host.
-# PASS needs proof the switch happened after the test start: the log's start
-# time is not older than the host's, both step rcs are 0, the mid state shows the
-# switch (UDC not configured or no adb among the functions), the dwc3 dmesg
-# count grew, and after the switch back the UDC is configured with adb. A wrong
-# step rc, a mid state without a switch, or a stale log is a FAIL; a dwc3 count
-# that did not grow (or an unreadable one) is INCONCLUSIVE.
-# The host polls up to DOHA_UNBIND_WAIT s (60) for the "done" line, once, never
+# USB adb drops while the phone is in mtp (no adb function), and the switch makes
+# init restart adbd and kill its cgroup, so the host cannot drive it and an adb
+# child (setsid or not) dies mid-run (INCONCLUSIVE in p1226-r2). The phone side is
+# the test-only init service doha_usb_unbind_test (rootdir/test/doha-test.rc,
+# script rootdir/test/doha_usb_unbind_test.sh, installed in keyed builds only; an
+# image without it is refused). The host sets vendor.doha.usb_ub.args
+# "<hold>,<timeout>", clears vendor.doha.usb_ub.state and the log, and starts it
+# with `setprop ctl.start doha_usb_unbind_test`. The service sets mtp, waits, sets
+# adb-only back (blank setFunctions; "mtp,adb" is not settable, p1229-1), and logs each step's rc and the UDC/functions/dwc3 state to
+# /data/local/tmp/udc-unbind/log.txt, every step line to /dev/kmsg
+# ("doha_unbind_test: ...", the same ring as 729's own "doha_usb_bind: unbind done
+# (rc N)"), and ends with vendor.doha.usb_ub.state=done (fail: refused its
+# arguments). It has no restore of its own: the watchdog is it. Every svc call
+# there is `timeout -k 2`, as is every adb call on the host.
+# PASS needs: state done; the log's start time not older than the host's; both step
+# rcs 0; the mid state shows the switch (UDC not configured or no adb among the
+# functions); 729's unbind line (rc 0) in dmesg between the "step mtp begin" and
+# "step mtp,adb begin" markers; the dwc3 dmesg count grew; and after the switch back
+# the UDC is configured with adb. A wrong state or step rc, a mid state without a
+# switch, a failed unbind line or a stale log is a FAIL; a dwc3 count that did not
+# grow (or an unreadable one), or no markers in dmesg (ring wrapped), is
+# INCONCLUSIVE. A service that never ran (state empty and no log while adb
+# answers) is INCONCLUSIVE "service not started", not FAIL.
+# The host polls up to DOHA_UNBIND_WAIT s (60) for state done, once, never
 # retrying; no return: exit 5 with the host-port hint (the host port may wedge).
 # INT/TERM/HUP: a second signal is ignored while the cleanup runs. Before the
 # switch started the service is cancelled; after, it is left to restore (or
@@ -59,6 +69,9 @@ set -u
 . "$(dirname "$0")/lib/doha-test.sh"
 MIN_LEFT=${MIN_LEFT:-900}
 MAINLINE_DEV=amogus_doha_mainline
+UBSVC=/vendor/bin/doha_usb_unbind_test.sh UBP=vendor.doha.usb_ub UBN=doha_usb_unbind_test
+PHONE_SH=$(dirname "$0")/device/motorola/amogus_doha_mainline/rootdir/test/doha_usb_unbind_test.sh
+FORCE=
 WAIT=${DOHA_UNBIND_WAIT:-60}
 HOLD=${HOLD:-8}
 RDIR=/data/local/tmp/udc-unbind
@@ -100,63 +113,8 @@ usb_guard() {
 	export ANDROID_SERIAL=$DOHA_S
 }
 
-# The phone-side script, pushed by `run`: udc-unbind.sh <hold_s> <svc_timeout_s> <dir>
-phone_script() {
-	cat <<'PHONE'
-#!/system/bin/sh
-# udc-unbind.sh <hold_s> <timeout_s> <dir>: mtp, wait, back to mtp,adb; log only.
-# Nothing here puts adb back: the init service doha_usb_wd (heartbeat after every step) is the restore.
-hold=${1:-8}; tmo=${2:-20}; d=${3:-/data/local/tmp/udc-unbind}; l=$d/log.txt; n=0
-# the phone shell is 32-bit (#256): refuse a hold or timeout over 8 digits (or not a number, or timeout 0) before USB goes off
-ok() { case $1 in ''|*[!0-9]*|?????????*|0?*) return 1 ;; esac; }
-if ! ok "$hold" || ! ok "$tmo" || [ "$tmo" -lt 1 ]; then mkdir -p $d; echo "refused hold=$hold tmo=$tmo: hold 0..99999999, tmo 1..99999999" > $l; echo done >> $l; exit 2; fi
-hb() { n=$((n + 1)); setprop vendor.doha.usb_wd.hb "p$n-$(date +%s)"; }
-ft=$tmo; [ "$ft" -gt 5 ] && ft=5
-# bounded: svc getFunctions can print nothing or block on a mainline image (p1225-r1), so it gets at most 5 s,
-# then sys.usb.state, sys.usb.config and the configfs function links stand in. A value counts only if it is a
-# comma list of known function names (the host's usb_valid, plus the init names ffsmtp / ffsptp): an error
-# text such as "nosuchservice" is not one.
-valid() {
-	v=$1
-	case $v in ''|,*|*,|*,,*) return 1 ;; esac
-	while [ -n "$v" ]; do
-		x=${v%%,*}
-		case $x in none|adb|mtp|ptp|rndis|ncm|midi|uvc|accessory|audio_source|ffsmtp|ffsptp) ;; *) return 1 ;; esac
-		case $v in *,*) v=${v#*,} ;; *) v= ;; esac
-	done
-}
-# cfs: the function links of the gadget config as a getFunctions-style list: ffs.adb -> adb, mtp.gs0 -> mtp
-# (other links: the part before the dot), adb last. The dir is overridable for the host selftest only.
-cfs() {
-	c= a=
-	for x in ${CFG:-/config/usb_gadget/g1/configs/b.1}/*; do
-		[ -L "$x" ] || continue
-		x=${x##*/}
-		case $x in ffs.*) x=${x#ffs.} ;; *) x=${x%%.*} ;; esac
-		if [ "$x" = adb ]; then a=adb; else c=$c${c:+,}$x; fi
-	done
-	echo "$c${c:+${a:+,}}$a"
-}
-fn() {
-	o=$(timeout -k 1 $ft svc usb getFunctions 2>&1 | tr -d '\r\n ')
-	if valid "$o"; then echo "$o"; return; fi
-	for src in "getprop sys.usb.state" "getprop sys.usb.config" cfs; do
-		o=$($src 2>/dev/null | tr -d '\r\n ')
-		if valid "$o"; then echo "$o"; return; fi
-	done
-	echo
-}
-st() { echo "$1 udc=$(cat /sys/class/udc/*/state 2>/dev/null | head -1) funcs=$(fn) dwc3=$(dmesg | grep -c dwc3)" >> $l; }
-hasadb() { fn | grep -q adb; }
-mkdir -p $d; echo "start t=$(date +%s)" > $l; hb; st before; hb
-timeout -k 2 $tmo svc usb setFunctions mtp; echo "step mtp rc=$?" >> $l; hb
-sleep $hold; st mid; hb
-timeout -k 2 $tmo svc usb setFunctions mtp,adb; echo "step mtp,adb rc=$?" >> $l; hb
-i=0; while [ $i -lt 5 ] && ! hasadb; do sleep 3; hb; i=$((i + 1)); done
-sleep 3; st final; hb
-echo done >> $l
-PHONE
-}
+# The phone-side script: the repo file the init service runs (selftest and syntax lint cover it)
+phone_script() { cat "$PHONE_SH"; }
 
 # field <file> <line-prefix> <key>: value of key=... on the last line starting with prefix
 field() { awk -v p="$2" -v k="$3" '$1 == p { for (i = 2; i <= NF; i++) if (index($i, k "=") == 1) v = substr($i, length(k) + 2) } END { print v }' "$1"; }
@@ -223,7 +181,7 @@ usb_sig() {
 }
 
 run() {
-	local tag=$1 force=${2:-} d left out part end hostt vd udc funcs dev kern pr vr w
+	local tag=$1 force=${2:-} d cnt state dm fin left out part end hostt vd udc funcs dev kern pr vr w
 	case $tag in ''|*/*|.*) echo "bad runname '$tag'" >&2; return 2 ;; esac
 	if [ "$(doha_sh id -u)" != 0 ]; then
 		echo "REFUSED: adb is not root (uid $(doha_sh id -u)); run 'adb root' first, this script does not"; return 2
@@ -247,10 +205,15 @@ run() {
 	if [ "$w" != yes ]; then
 		echo "REFUSED: image lacks $WDSVC (the init service doha_usb_wd of PR 777, the only restore this script uses; no setsid fallback); flash an image with 777 and 729, no USB switch done"; return 2
 	fi
+	w=$(doha_sh_out "if [ -e $UBSVC ]; then echo yes; else echo no; fi") || w=
+	if [ "$w" != yes ]; then
+		echo "REFUSED: image lacks $UBSVC (the test-only init service $UBN, in keyed test builds only); flash a keyed test build of this tree, no USB switch done"; return 2
+	fi
 	vd=$(doha_sh 'cat /vendor/etc/init/*.rc /vendor/etc/init/hw/*.rc 2>/dev/null | grep -c "doha_usb_bind.sh unbind"')
 	if ! [ "${vd:-0}" -ge 1 ] 2>/dev/null && [ "$force" != --force-old-path ]; then
 		echo "REFUSED: image lacks PR 729 unbind trigger (no 'doha_usb_bind.sh unbind' in /vendor/etc/init or init/hw); flash the 729 image, or --force-old-path to test the old path"; return 2
 	fi
+	FORCE=$force
 	d=$DOHA_LOGS/$tag/usb-unbind; mkdir -p "$d"
 	{
 		echo "-- bring-up timer $left s left"
@@ -280,54 +243,69 @@ run() {
 		wd_cancel > /dev/null 2>&1; return 2
 	fi
 	echo "-- watchdog survived an adbd restart"
-	phone_script > "$d/udc-unbind.sh"
-	doha_adb push "$d/udc-unbind.sh" /data/local/tmp/udc-unbind.sh > /dev/null || { echo "push of the phone script failed, no USB switch done" >&2; wd_cancel > /dev/null 2>&1; return 1; }
 	hostt=$(doha_sh_out 'date +%s') || hostt=
 	case $hostt in ''|*[!0-9]*) echo "REFUSED: cannot read the phone's clock, no USB switch done"; wd_cancel > /dev/null 2>&1; return 2 ;; esac
 	wd_hb
 	PHONE_STARTED=1
-	doha_sh "rm -rf $RDIR; mkdir -p $RDIR; setsid sh /data/local/tmp/udc-unbind.sh $HOLD $PHONE_TMO $RDIR < /dev/null > /dev/null 2>&1 &" > /dev/null
-	echo "phone-side switch started (mtp, ${HOLD} s, mtp,adb); waiting up to $WAIT s for adb and the done line"
-	end=$(( $(date +%s) + WAIT )); out= part=
+	# the init service runs the phone side (own cgroup: it survives the adbd restart of the switch)
+	doha_sh_out "setprop $UBP.state '' && setprop $UBP.args $HOLD,$PHONE_TMO && rm -rf $RDIR && setprop ctl.start $UBN" > /dev/null
+	echo "init service $UBN started (mtp, ${HOLD} s, mtp,adb); waiting up to $WAIT s for adb and state done"
+	end=$(( $(date +%s) + WAIT )); out= part= cnt=0 state= polls_left=1
+	while [ $polls_left = 1 ]; do
+	polls_left=0
 	while [ "$(date +%s)" -lt "$end" ]; do
-		if out=$(AT=5 doha_sh_out "cat $RDIR/log.txt" 2> /dev/null); then
+		if out=$(AT=5 doha_sh_out "echo state=\$(getprop $UBP.state); cat $RDIR/log.txt 2>/dev/null" 2> /dev/null); then
+			state=$(printf '%s\n' "$out" | sed -n 's/^state=//p' | head -n 1)
+			out=$(printf '%s\n' "$out" | sed '1d')
 			[ -n "$out" ] && part=$out
-			case $out in *"
-done"|done) break ;; esac
+			[ -z "$state$out" ] && cnt=$((cnt + 1)) || cnt=0
+			# adb answers, yet the service left no state and no log: it never ran
+			[ $cnt -ge 3 ] && break
+			case $state in done|fail) break ;; esac
 		fi
 		out=; sleep "${DOHA_POLL:-2}"
 	done
-	if [ -z "$out" ]; then
-		if [ -n "$part" ]; then
-			printf '%s\n' "$part" > "$d/log.txt"
-			# The phone script is a setsid child of the adb shell, so it lives in adbd's cgroup, and a real function
-			# switch restarts adbd: init may kill the script mid-run (docs/mainline/USB.md). No init service runs it:
-			# PR 777's doha_usb_wd only restores, and `svc usb setFunctions` is a framework command a vendor-domain
-			# service cannot run. So a log that ends early with no script left, and a UDC that is configured again
-			# with adb in the functions, is not a failure of the port: it proves nothing either way.
-			fin=$(AT=5 doha_sh_out "cat /sys/class/udc/*/state; f=\$(timeout -k 1 5 svc usb getFunctions 2>/dev/null | tr -d '\r\n '); [ -n \"\$f\" ] || f=\$(getprop sys.usb.state); echo \"\$f\"; if pgrep -f '[u]dc-unbind.sh' > /dev/null; then echo running; else echo gone; fi" 2> /dev/null) || fin=
-			if [ "$(printf '%s\n' "$fin" | sed -n 1p)" = configured ] && [ "$(printf '%s\n' "$fin" | sed -n 3p)" = gone ] && printf '%s\n' "$fin" | sed -n 2p | grep -q adb; then
-				echo "INCONCLUSIVE phone script killed by adbd restart (log: $d/log.txt, last line: $(printf '%s\n' "$part" | tail -n 1)); no script left on the phone, UDC configured with '$(printf '%s\n' "$fin" | sed -n 2p)': adb is back, but the switch is not proven by this log"
-				wd_cancel || echo "note: could not cancel the watchdog (it restores adb again, harmless)"
-				return 3
-			fi
-			echo "FAIL phone script did not finish within $WAIT s although adb answers (log: $d/log.txt, last line: $(printf '%s\n' "$part" | tail -n 1)); a step probably hung. The watchdog doha_usb_wd is left armed and restores adb after $WD_SECS s without a heartbeat"
+	if [ $cnt -ge 3 ]; then
+		# a slow ctl.start may still run the service (USB then switches): look for up to DOHA_LATE_WAIT s
+		# before giving up, and keep the watchdog armed if it did start
+		lend=$(( $(date +%s) + ${DOHA_LATE_WAIT:-10} )) late=
+		while [ "$(date +%s)" -lt "$lend" ]; do
+			late=$(AT=5 doha_sh_out "echo svc=\$(getprop init.svc.$UBN) state=\$(getprop $UBP.state)" 2> /dev/null) || late=
+			case $late in *svc=running*|*svc=restarting*|*state=?*) break ;; esac
+			late=; sleep "${DOHA_POLL:-2}"
+		done
+		if [ -n "$late" ]; then
+			echo "-- service $UBN started late ($late): watchdog doha_usb_wd stays armed, continuing with the normal wait"
+			cnt=0; polls_left=1
+		fi
+	fi
+	done
+	if [ $cnt -ge 3 ]; then
+		echo "INCONCLUSIVE service not started: adb answers but $UBP.state is empty and there is no log after ctl.start $UBN (is it in this image's doha-test.rc? init.svc.$UBN: $(doha_sh_out "getprop init.svc.$UBN")); nothing was switched"
+		wd_cancel || echo "note: could not cancel the watchdog (it restores adb again, harmless)"
+		return 3
+	fi
+	case $state in done|fail) ;; *)
+		[ -n "$part" ] && printf '%s\n' "$part" > "$d/log.txt"
+		if [ -n "$part" ] && AT=5 doha_sh_out true > /dev/null 2>&1; then
+			echo "FAIL phone script did not finish within $WAIT s although adb answers (state '${state:-?}', log: $d/log.txt, last line: $(printf '%s\n' "$part" | tail -n 1)); a step probably hung. The watchdog doha_usb_wd is left armed and restores adb after $WD_SECS s without a heartbeat (dmesg | grep doha_usb_wd); the bring-up timer is the last net"
 			return 1
 		fi
 		echo "FAIL phone did not come back within $WAIT s (no retry). Host port may be wedged: sudo -n /usr/local/sbin/doha83-usb-port reset <bus> (or replug), read pstore; the watchdog doha_usb_wd (left armed) and the bring-up timer finish the return"
-		return 5
-	fi
+		return 5 ;;
+	esac
 	printf '%s\n' "$out" > "$d/log.txt"
 	doha_sh_out 'cat /sys/class/udc/*/state; f=$(timeout -k 1 5 svc usb getFunctions 2>/dev/null | tr -d "\r\n "); [ -n "$f" ] || f=$(getprop sys.usb.state); [ -n "$f" ] || f=$(getprop sys.usb.config); echo "$f"' > "$d/after.txt" 2>&1 || {
 		echo "FAIL adb answered the log but not the final state read; the watchdog doha_usb_wd is left armed (restores adb after $WD_SECS s)"; return 5; }
-	verdict "$d" "$hostt" | tee "$d/verdict.txt"; vr=${PIPESTATUS[0]}
+	doha_sh_out "dmesg | grep -e 'doha_unbind_test: step mtp' -e 'doha_usb_bind: .*unbind'" > "$d/dmesg.txt" 2>&1 || : > "$d/dmesg.txt"
+	verdict "$d" "$hostt" "$state" | tee "$d/verdict.txt"; vr=${PIPESTATUS[0]}
 	wd_cancel || echo "note: could not cancel the watchdog (it restores adb again, harmless)"
 	return "$vr"
 }
 
 # verdict <dir> <host start epoch on the phone>: prints the checks, returns 0 pass, 1 fail, 3 inconclusive
 verdict() {
-	local d=$1 hostt=$2 fail=0 inc=0 sw st rc1 rc2 mu mf bd md fd udc funcs
+	local d=$1 hostt=$2 state=${3:-} um fail=0 inc=0 sw st rc1 rc2 mu mf bd md fd udc funcs
 	st=$(sed -n 's/^start t=//p' "$d/log.txt" | head -n 1)
 	rc1=$(stepc "$d/log.txt" mtp); rc2=$(stepc "$d/log.txt" mtp,adb)
 	mu=$(field "$d/log.txt" mid udc); mf=$(field "$d/log.txt" mid funcs)
@@ -337,6 +315,7 @@ verdict() {
 	echo "mid:    $(grep '^mid' "$d/log.txt")"
 	echo "final:  $(grep '^final' "$d/log.txt")"
 	echo "steps: mtp rc=${rc1:-?}, mtp,adb rc=${rc2:-?}  dwc3 dmesg lines: ${bd:-?} -> ${md:-?} -> ${fd:-?}  log start t=${st:-?} (host start $hostt)"
+	if [ "$state" = done ]; then echo "PASS $UBP.state done"; else echo "FAIL $UBP.state '${state:-empty}', want done"; fail=1; fi
 	case $st in ''|*[!0-9]*) echo "FAIL log has no start time: not from this run"; fail=1 ;;
 	*) if [ "$st" -ge "$hostt" ]; then echo "PASS log is from this run (start $st >= $hostt)"; else echo "FAIL log start $st is older than this run ($hostt): stale log, no proof of a switch"; fail=1; fi ;; esac
 	if [ "$rc1" = 0 ]; then echo "PASS step mtp rc=0"; else echo "FAIL step mtp rc='${rc1:-missing}', want 0"; fail=1; fi
@@ -351,6 +330,19 @@ verdict() {
 		elif [ -z "$mf" ] && [ "$mu" = configured ]; then echo "INCONCLUSIVE mid state has no funcs (svc getFunctions failed or timed out) and udc still configured: cannot tell whether the switch happened"; inc=1
 		else echo "FAIL mid state shows no switch (udc '$mu' configured, funcs '$mf' still has adb)"; fail=1; fi
 	fi
+	# 729's unbind line between the two step markers, in dmesg's own order (the last pair counts)
+	um=$(awk '/doha_unbind_test: step mtp begin/ { p = 1; u = ""; next }
+		/doha_unbind_test: step mtp,adb begin/ && p == 1 { p = 2; r = u; next }
+		/doha_usb_bind: unbind done \(rc 0\)/ && p == 1 { u = "yes"; next }
+		/doha_usb_bind: .*unbind/ && p == 1 { u = "failed" }
+		END { if (p == 2) print (r == "" ? "no" : r); else print "nomark" }' "$d/dmesg.txt" 2> /dev/null)
+	case $um in
+	yes) echo "PASS 729's unbind line (rc 0) is in dmesg between the step markers" ;;
+	failed) echo "FAIL dmesg has a failed unbind line between the step markers (doha_usb_bind: UDC unbind FAILED or rc != 0)"; fail=1 ;;
+	no) if [ "$FORCE" = --force-old-path ]; then echo "INCONCLUSIVE no unbind line between the step markers (--force-old-path: the old path has none)"; inc=1
+		else echo "FAIL no 'doha_usb_bind: unbind done (rc 0)' line in dmesg between the step markers: 729's unbind did not run on the none step"; fail=1; fi ;;
+	*) echo "INCONCLUSIVE the step markers are not both in dmesg (ring wrapped or unreadable)"; inc=1 ;;
+	esac
 	case $bd$fd in *[!0-9]*|'') echo "INCONCLUSIVE dwc3 dmesg counts unreadable ('$bd' -> '$fd')"; inc=1 ;;
 	*) if [ "$fd" -gt "$bd" ]; then echo "PASS dwc3 dmesg lines grew ($bd -> $fd)"; else echo "INCONCLUSIVE dwc3 dmesg lines did not grow ($bd -> $fd; the ring may have wrapped, or no switch)"; inc=1; fi ;; esac
 	if [ "$udc" = configured ]; then echo "PASS UDC state configured after the switch back"; else echo "FAIL UDC state '$udc' after the switch back, want configured"; fail=1; fi
@@ -364,12 +356,13 @@ selftest() {
 	local t rc pid i j n0 t0 el; t=$(mktemp -d) || return 1
 	DOHA_PASS=0 DOHA_FAIL=0
 	mkdir -p "$t/bin" "$t/logs"
+	export DOHA_UB_KMSG=$t/kmsg # the phone script's /dev/kmsg, never the host's
 	cat > "$t/bin/adb" <<'FAKE'
 #!/bin/bash
 # fake adb. Files in $FAKE_DIR: uid, cmdline, uptime, rcn (count of 729 rc lines),
 # dev, kern, tsvc (init.svc.doha_timeout), tstop, wdsvc (touch: image has doha_usb_wd.sh),
-# wdnostart, wddies (watchdog dies with the adbd restart), slowrestart / slowcat (sleep),
-# mode (back noswitch rc124 nodwc stale slow never hung), state (udc state after the switch).
+# ubsvc (touch: image has doha_usb_unbind_test.sh), dm (dmesg: ok nomark fail late none), wdnostart, wddies (watchdog dies with the adbd restart), slowrestart / slowcat (sleep),
+# mode (back noswitch rc124 nodwc stale slow never hung notstarted statefail), state (udc state after the switch).
 echo "adb $*" >> "$FAKE_DIR/calls"
 [ "$1" = devices ] && { printf 'List of devices attached\nTESTUNIT01\tdevice\n'; exit 0; }
 [ "$1" = -s ] && shift 2
@@ -401,12 +394,28 @@ case $c in
 "dmesg | grep 'doha_usb_wd:' | tail -n 20") echo "doha_usb_wd: log" ;;
 "setprop ctl.restart adbd") echo restart >> "$FAKE_DIR/probe"; [ -e "$FAKE_DIR/adbgone" ] && echo $(( $(date +%s) + $(cat "$FAKE_DIR/adbgone") )) > "$FAKE_DIR/offuntil"; [ -e "$FAKE_DIR/slowrestart" ] && sleep 4; [ -e "$FAKE_DIR/wddies" ] && echo dead > "$FAKE_DIR/wdstate" ;;
 "date +%s") date +%s ;;
-*"setsid sh"*) : > "$FAKE_DIR/started"; echo "$c" >> "$FAKE_DIR/launch"; date +%s > "$FAKE_DIR/launcht" ;;
-"cat /data/local/tmp/udc-unbind/log.txt")
+"if [ -e /vendor/bin/doha_usb_unbind_test.sh ]; then echo yes; else echo no; fi") if [ -e "$FAKE_DIR/ubsvc" ]; then echo yes; else echo no; fi ;;
+"getprop init.svc.doha_usb_unbind_test") echo stopped ;;
+"echo svc=\$(getprop init.svc.doha_usb_unbind_test) state=\$(getprop vendor.doha.usb_ub.state)")
+	if [ "$(cat "$FAKE_DIR/mode")" = latestart ] && [ -e "$FAKE_DIR/late1" ]; then : > "$FAKE_DIR/lateseen"; echo "svc=running state="; else : > "$FAKE_DIR/late1"; echo "svc=stopped state="; fi ;;
+"setprop vendor.doha.usb_ub.state '' && "*) : > "$FAKE_DIR/started"; echo "$c" >> "$FAKE_DIR/launch"; date +%s > "$FAKE_DIR/launcht" ;;
+*"doha_unbind_test: step mtp"*)
+	m=$(cat "$FAKE_DIR/dm" 2>/dev/null || echo ok)
+	[ "$m" = nomark ] && exit 0
+	echo "[  1.0] doha_unbind_test: step mtp begin"
+	[ "$m" = ok ] && echo "[  1.1] doha_usb_bind: unbind done (rc 0) after 3 x 100 ms"
+	[ "$m" = fail ] && echo "[  1.1] doha_usb_bind: UDC unbind FAILED: UDC still reads 4e00000.usb"
+	echo "[  9.0] doha_unbind_test: step mtp,adb begin"
+	[ "$m" = late ] && echo "[  9.1] doha_usb_bind: unbind done (rc 0) after 3 x 100 ms" ;;
+"echo state=\$(getprop vendor.doha.usb_ub.state); cat /data/local/tmp/udc-unbind/log.txt 2>/dev/null"|"cat /data/local/tmp/udc-unbind/log.txt")
 	n=$(cat "$FAKE_DIR/polls" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$FAKE_DIR/polls"
 	[ -e "$FAKE_DIR/slowcat" ] && sleep 1.5
 	m=$(cat "$FAKE_DIR/mode")
 	[ "$m" = never ] && { echo "error: device offline" >&2; exit 1; }
+	sl=1; case $c in "cat "*) sl=0 ;; esac
+	[ "$m" = latestart ] && { [ -e "$FAKE_DIR/lateseen" ] && m=ok || m=notstarted; }
+	[ "$m" = notstarted ] && { [ $sl = 1 ] && echo "state="; [ $eot = 1 ] && echo DOHA_EOT; exit 0; }
+	if [ $sl = 1 ]; then case $m in hung) echo state=running ;; statefail) echo state=fail ;; *) echo state=done ;; esac; fi
 	[ "$m" = slow ] && [ $n -lt 4 ] && { echo "error: closed" >&2; exit 1; }
 	t=$(cat "$FAKE_DIR/launcht"); [ "$m" = stale ] && t=1
 	b=10 mi=12 f=14 mu=not-attached mf=mtp r1=0
@@ -415,10 +424,8 @@ case $c in
 	[ "$m" = nofuncs ] && { mf=; mu=configured; }
 	[ "$m" = nofuncs2 ] && mf=
 	[ "$m" = rc124 ] && r1=124
-	if [ "$m" = killed ]; then printf 'start t=%s\nbefore udc=configured funcs=mtp,adb dwc3=10\n' "$t"
-	elif [ "$m" = hung ]; then printf 'start t=%s\nbefore udc=configured funcs=mtp,adb dwc3=10\nstep mtp rc=124\n' "$t"
+	if [ "$m" = hung ]; then printf 'start t=%s\nbefore udc=configured funcs=mtp,adb dwc3=10\nstep mtp rc=124\n' "$t"
 	else printf 'start t=%s\nbefore udc=configured funcs=mtp,adb dwc3=%s\nstep mtp rc=%s\nmid udc=%s funcs=%s dwc3=%s\nstep mtp,adb rc=0\nfinal udc=%s funcs=mtp,adb dwc3=%s\ndone\n' "$t" $b $r1 "$mu" "$mf" $mi "$(cat "$FAKE_DIR/state")" $f; fi ;;
-*pgrep*) cat "$FAKE_DIR/state"; echo "mtp,adb"; if [ "$(cat "$FAKE_DIR/mode")" = killed ]; then echo gone; else echo running; fi ;;
 "cat /sys/class/udc/*/state; f="*) cat "$FAKE_DIR/state"; echo "mtp,adb" ;;
 *) : ;;
 esac
@@ -427,15 +434,15 @@ exit 0
 FAKE
 	chmod +x "$t/bin/adb"
 	scene() { # mode uid timeout uptime rcn state
-		rm -f "${t:?}"/{polls,started,launch,pushed,probe,wdstate,arm,armlog,started_wd,hbs,cancels,wdnostart,wddies,slowrestart,slowcat,slowcancel,hungret,cancelstart,tstop,launcht,adbgone,offuntil}; : > "$t/calls"
-		echo amogus_doha_mainline > "$t/dev"; echo 7.1.0-doha > "$t/kern"; echo running > "$t/tsvc"; : > "$t/wdsvc"
+		rm -f "${t:?}"/{dm,polls,late1,lateseen,started,launch,pushed,probe,wdstate,arm,armlog,started_wd,hbs,cancels,wdnostart,wddies,slowrestart,slowcat,slowcancel,hungret,cancelstart,tstop,launcht,adbgone,offuntil}; : > "$t/calls"
+		echo amogus_doha_mainline > "$t/dev"; echo 7.1.0-doha > "$t/kern"; echo running > "$t/tsvc"; : > "$t/wdsvc"; : > "$t/ubsvc"
 		echo "$1" > "$t/mode"; echo "$2" > "$t/uid"; echo "$4 100.0" > "$t/uptime"; echo "$5" > "$t/rcn"; echo "$6" > "$t/state"
 		if [ "$3" = none ]; then echo "console=ttyMSM0 quiet" > "$t/cmdline"; else echo "console=ttyMSM0 androidboot.doha.timeout=$3 quiet" > "$t/cmdline"; fi
 	}
 	bgrun() { # name: background run, $pid is the script itself
-		( exec env FAKE_DIR=$t PATH="$t/bin:$PATH" DOHA_LOGS="$t/logs" DOHA_POLL=0.2 DOHA_UNBIND_WAIT=30 DOHA_ROOT_SLEEP=0 DOHA_PROBE_SLEEP=0 USB_WD_SECS=7 bash "$0" run "$1" > "$t/out" 2>&1 ) & pid=$!
+		( exec env FAKE_DIR=$t PATH="$t/bin:$PATH" DOHA_LOGS="$t/logs" DOHA_POLL=0.2 DOHA_LATE_WAIT=2 DOHA_UNBIND_WAIT=30 DOHA_ROOT_SLEEP=0 DOHA_PROBE_SLEEP=0 USB_WD_SECS=7 bash "$0" run "$1" > "$t/out" 2>&1 ) & pid=$!
 	}
-	genv() { FAKE_DIR=$t PATH="$t/bin:$PATH" DOHA_LOGS="$t/logs" DOHA_POLL=0.2 DOHA_UNBIND_WAIT=${W:-3} DOHA_ROOT_SLEEP=0 DOHA_PROBE_SLEEP=0 USB_WD_SECS=7 "$@"; }
+	genv() { FAKE_DIR=$t PATH="$t/bin:$PATH" DOHA_LOGS="$t/logs" DOHA_POLL=0.2 DOHA_LATE_WAIT=2 DOHA_UNBIND_WAIT=${W:-3} DOHA_ROOT_SLEEP=0 DOHA_PROBE_SLEEP=0 USB_WD_SECS=7 "$@"; }
 	go() { genv bash "$0" run "$1" ${2:-} > "$t/out" 2>&1; rc=$?; }
 	has() { grep -q -- "$1" "$t/out" && echo 1 || echo 0; }
 	nl() { [ -e "$t/$1" ] && echo 1 || echo 0; }
@@ -443,18 +450,22 @@ FAKE
 	scene back 0 1500 100 1 configured; go ok1
 	doha_expect back_rc "$rc" 0
 	doha_expect back_verdict_pass "$(has 'VERDICT: PASS')" 1
-	doha_expect back_pushed "$(cat "$t/pushed")" /data/local/tmp/udc-unbind.sh
-	doha_expect back_detached "$(grep -c 'setsid sh /data/local/tmp/udc-unbind.sh 8 20 /data/local/tmp/udc-unbind' "$t/launch")" 1
+	# the phone side is the init service: args and state set, log cleared, ctl.start; nothing pushed, no adb child
+	doha_expect back_service_start "$(grep -c "setprop vendor.doha.usb_ub.state '' && setprop vendor.doha.usb_ub.args 8,20 && rm -rf /data/local/tmp/udc-unbind && setprop ctl.start doha_usb_unbind_test\$" "$t/launch")" 1
+	doha_expect back_nothing_pushed "$(nl pushed)$(grep -c -e setsid -e 'sh /data/local/tmp' "$t/calls")" 00
+	doha_expect back_state_done "$(has 'PASS vendor.doha.usb_ub.state done')" 1
+	doha_expect back_unbind_line "$(has "PASS 729's unbind line")" 1
+	doha_expect back_dmesg_saved "$(grep -c step "$t/logs/ok1/usb-unbind/dmesg.txt")" 2
 	doha_expect back_host_no_setfunctions "$(grep -c setFunctions "$t/calls")" 0
 	doha_expect back_dwc3_delta "$(has 'dwc3 dmesg lines: 10 -> 12 -> 14')" 1
 	doha_expect back_no_warn "$(has WARN)" 0
-	doha_expect back_proofs "$(grep -c -E '^PASS (log is from|step mtp rc=0|step mtp,adb rc=0|mid state|dwc3 dmesg lines grew)' "$t/out")" 5
+	doha_expect back_proofs "$(grep -c -E '^PASS (vendor.doha.usb_ub.state done|log is from|step mtp rc=0|step mtp,adb rc=0|mid state|729.s unbind line|dwc3 dmesg lines grew)' "$t/out")" 7
 	# the watchdog: armed with restore adb and secs, started once, running and probed
 	# (adbd restart) before the first launch, cancelled at the end
 	doha_expect wd_args "$(sed -n 's/.*usb_wd\.restore \([^ ]*\) .*usb_wd\.secs \([^ ]*\) .*/\1:\2/p' "$t/arm")" adb:7
 	doha_expect wd_ctl_start "$(grep -c 'setprop ctl.start doha_usb_wd$' "$t/armlog")" 1
 	doha_expect wd_no_setsid_probe "$(grep -c 'sleep 120' "$t/calls")" 0
-	doha_expect wd_before_switch "$(grep -n -e 'ctl.start doha_usb_wd' -e 'ctl.restart adbd' -e 'setsid sh' "$t/calls" | cut -d: -f1 | tr '\n' ' ' | awk '{ print ($1 < $2 && $2 < $3) }')" 1
+	doha_expect wd_before_switch "$(grep -n -e 'ctl.start doha_usb_wd' -e 'ctl.restart adbd' -e 'ctl.start doha_usb_unbind_test' "$t/calls" | cut -d: -f1 | tr '\n' ' ' | awk '{ print ($1 < $2 && $2 < $3) }')" 1
 	doha_expect wd_cancelled "$(cat "$t/wdstate"):$(has '^watchdog: state=cancelled')" cancelled:1
 	doha_expect wd_hb_before_launch "$([ "$(grep -c . "$t/hbs")" -ge 2 ] && echo y)" y
 
@@ -465,7 +476,7 @@ FAKE
 	scene never 0 1500 100 1 configured; go never1
 	doha_expect never_rc "$rc" 5
 	doha_expect never_hint "$(has 'doha83-usb-port reset')" 1
-	doha_expect never_no_retry "$(grep -c 'setsid sh /data/local/tmp/udc-unbind.sh' "$t/calls")" 1
+	doha_expect never_no_retry "$(grep -c 'ctl.start doha_usb_unbind_test' "$t/calls")" 1
 	doha_expect never_wd_left "$(cat "$t/wdstate"):$(nl cancels)" alive:0
 
 	# a hung unbind: the log stops at step 1, adb answers
@@ -475,11 +486,31 @@ FAKE
 	doha_expect hung_wd_left "$(cat "$t/wdstate"):$(nl cancels)" alive:0
 	doha_expect hung_not_exit5 "$(has 'did not come back')" 0
 
-	# the phone script killed by the adbd restart: log ends after "before", no script left, UDC configured with adb
-	scene killed 0 1500 100 1 configured; go killed1
-	doha_expect killed_rc "$rc" 3
-	doha_expect killed_msg "$(has 'INCONCLUSIVE phone script killed by adbd restart')" 1
-	doha_expect killed_wd_cancelled "$(nl cancels)" 1
+	# the service never ran: adb answers, no state, no log: INCONCLUSIVE, not FAIL; nothing to wait for
+	scene notstarted 0 1500 100 1 configured; W=30 go nostart1
+	doha_expect nostart_rc_msg "$rc:$(has 'INCONCLUSIVE service not started')" 3:1
+	doha_expect nostart_not_fail "$(has 'FAIL'):$(has 'VERDICT')" 0:0
+	doha_expect nostart_wd_cancelled "$(cat "$t/wdstate")" cancelled
+	# the service starts late (after the first 3 empty polls, inside the late-check window): watchdog kept, normal verdict
+	scene latestart 0 1500 100 1 configured; W=30 go late1
+	doha_expect late_rc_verdict "$rc:$(has 'started late'):$(has 'VERDICT: PASS'):$(has 'INCONCLUSIVE')" 0:1:1:0
+	doha_expect late_wd_cancelled_after_verdict "$(cat "$t/wdstate")" cancelled
+	# the service ran but refused its arguments (state fail): FAIL
+	scene statefail 0 1500 100 1 configured; go sfail1
+	doha_expect statefail_rc_msg "$rc:$(has "FAIL vendor.doha.usb_ub.state 'fail', want done")" 1:1
+	# an image without the test service: refused before the watchdog is armed
+	scene back 0 1500 100 1 configured; rm -f "$t/ubsvc"; go noub1
+	doha_expect noub_rc_msg "$rc:$(has 'REFUSED: image lacks /vendor/bin/doha_usb_unbind_test.sh')" 2:1
+	doha_expect noub_nothing "$(nl started)$(nl started_wd)$(nl probe)$(nl arm)" 0000
+	# 729's unbind line: failed, outside the markers, no markers, none (forced old path)
+	scene back 0 1500 100 1 configured; echo fail > "$t/dm"; go dmf1
+	doha_expect dm_failed_rc_msg "$rc:$(has 'FAIL dmesg has a failed unbind line')" 1:1
+	scene back 0 1500 100 1 configured; echo late > "$t/dm"; go dml1
+	doha_expect dm_late_rc_msg "$rc:$(has "FAIL no 'doha_usb_bind: unbind done (rc 0)' line")" 1:1
+	scene back 0 1500 100 1 configured; echo nomark > "$t/dm"; go dmn1
+	doha_expect dm_nomark_rc_msg "$rc:$(has 'INCONCLUSIVE the step markers are not both in dmesg')" 3:1
+	scene back 0 1500 100 0 configured; echo late > "$t/dm"; go dmo1 --force-old-path
+	doha_expect dm_forced_old_rc_msg "$rc:$(has 'INCONCLUSIVE no unbind line between the step markers')" 3:1
 
 	scene back 2000 1500 100 1 configured; go root1
 	doha_expect noroot_rc "$rc" 2
@@ -618,6 +649,10 @@ FAKE
 	doha_expect phone_hung_unbind_ends "$(tail -n 1 "$t/pd/log.txt"):$([ $el -lt 40 ] && echo fast)" done:fast
 	doha_expect phone_heartbeats "$([ "$(grep -c 'usb_wd.hb' "$t/props")" -ge 6 ] && echo y)" y
 	doha_expect phone_log_start "$(grep -c '^start t=[0-9]' "$t/pd/log.txt")" 1
+	# kmsg gets every log line with the prefix, the markers among them; state running then done
+	doha_expect phone_kmsg_lines "$(grep -c '^doha_unbind_test: ' "$t/kmsg"):$(grep -c -e '^doha_unbind_test: step mtp begin$' -e '^doha_unbind_test: step mtp,adb begin$' -e '^doha_unbind_test: done$' "$t/kmsg"):$(wc -l < "$t/pd/log.txt")" "$(wc -l < "$t/pd/log.txt"):3:$(wc -l < "$t/pd/log.txt")"
+	doha_expect phone_state_props "$(grep 'usb_ub.state' "$t/props" | tr '\n' ' ')" "vendor.doha.usb_ub.state running vendor.doha.usb_ub.state done "
+	doha_expect phone_no_restore "$(grep -c -e 'usb_wd.restore' -e 'usb.config' "$t/props")" 0
 
 	# getFunctions that prints nothing, or blocks (p1225-r1): bounded, and the props / configfs stand in
 	mkdir -p "$t/pf" "$t/pf2"
@@ -656,17 +691,33 @@ FAKE
 	# be refused by the phone script before svc runs, and by the host before adb is touched.
 	# Run with bash (64-bit here: the guard has to be the digit count, not the arithmetic).
 	printf '#!/bin/sh\necho "$*" >> "%s/svc.log"\ncase "$*" in "usb getFunctions") echo mtp,adb ;; esac\n' "$t" > "$t/pb/svc"; chmod +x "$t/pb/svc"
-	for hv in "3000000000 20" "99999999999 20" "4294967297 20" "x 20" "8 3000000000" "8 0" "8 -1"; do
+	for hv in "3000000000 20" "99999999999 20" "4294967297 20" "x 20" "8 3000000000" "8 0" "8 -1" "61 20" "99999999 20"; do
 		rm -rf "$t/pd2" "$t/svc.log"; mkdir -p "$t/pd2"
 		set -- $hv
 		PATH="$t/pb:$PATH" timeout -k 2 20 bash "$t/p.sh" "$1" "$2" "$t/pd2" > /dev/null 2>&1; rc=$?
 		doha_expect "phone_refuses_[$1][$2]" "$rc:$(grep -c '^refused' "$t/pd2/log.txt" 2> /dev/null):$(cat "$t/svc.log" 2> /dev/null | wc -l)" 2:1:0
 	done
+	doha_expect phone_refusal_state "$(grep 'usb_ub.state' "$t/props" | tail -n 1)" "vendor.doha.usb_ub.state fail"
+	# no arguments: "hold,timeout" come from vendor.doha.usb_ub.args
+	printf '#!/bin/sh\necho "$*" >> "%s/props"\ncase "$*" in "vendor.doha.usb_ub.args") echo 0,3 ;; esac\n' "$t" > "$t/pb/getprop"; chmod +x "$t/pb/getprop"
+	rm -rf "$t/pd2"; mkdir -p "$t/pd2"; : > "$t/svc.log"
+	( cd "$t/pd2" && PATH="$t/pb:$PATH" timeout -k 2 30 bash "$t/p.sh" > /dev/null 2>&1 )
+	doha_expect phone_args_from_prop "$(grep -c 'usb setFunctions mtp$' "$t/svc.log")" 1
+	# p1229-1 regression: the real svc dies with rc 137 (self-SIGKILL after an uncaught
+	# IllegalArgumentException from UsbService) on a function list that contains adb. Fake that:
+	# the phone script must never ask for one, and its second step must come back rc 0.
+	printf '#!/bin/sh\necho "$*" >> "%s/svc.log"\ncase "$*" in "usb setFunctions"*adb*) kill -9 $$ ;; "usb getFunctions") echo mtp,adb ;; esac\n' "$t" > "$t/pb/svc"
+	rm -rf "$t/pd2"; mkdir -p "$t/pd2"; : > "$t/svc.log"
+	PATH="$t/pb:$PATH" timeout -k 2 30 bash "$t/p.sh" 0 3 "$t/pd2" > /dev/null 2>&1
+	doha_expect phone_no_adb_in_setfunctions "$(grep -c '^usb setFunctions.*adb' "$t/svc.log")" 0
+	doha_expect phone_back_step_rc0 "$(stepc "$t/pd2/log.txt" mtp,adb):$(stepc "$t/pd2/log.txt" mtp)" 0:0
+	doha_expect phone_back_step_blank "$(grep -c '^usb setFunctions$' "$t/svc.log")" 1
+	rm -f "$t/pb/getprop"
 	rm -rf "$t/pd2" "$t/svc.log"; mkdir -p "$t/pd2"
 	PATH="$t/pb:$PATH" timeout -k 2 30 bash "$t/p.sh" 0 99999999 "$t/pd2" > /dev/null 2>&1
 	doha_expect phone_accepts_8_digits "$(grep -c '^step mtp rc=' "$t/pd2/log.txt")" 1
 	mkdir -p "$t/hb"; printf '#!/bin/sh\necho "$*" >> "%s/hb/calls"\nexit 1\n' "$t" > "$t/hb/adb"; chmod +x "$t/hb/adb"
-	for ev in HOLD=3000000000 PHONE_TMO=99999999999 USB_WD_SECS=4294967297 USB_WD_SECS=0 MIN_LEFT=3000000000 DOHA_UNBIND_WAIT=x DOHA_UNBIND_WAIT=08 HOLD=007; do
+	for ev in HOLD=3000000000 PHONE_TMO=99999999999 USB_WD_SECS=4294967297 USB_WD_SECS=0 MIN_LEFT=3000000000 DOHA_UNBIND_WAIT=x DOHA_UNBIND_WAIT=08 HOLD=007 HOLD=61; do
 		rm -f "$t/hb/calls"
 		env "$ev" PATH="$t/hb:$PATH" DOHA_LOGS="$t/logs" timeout -k 2 20 bash "$0" run hostbound > "$t/hb/out" 2>&1; rc=$?
 		doha_expect "host_refuses_$ev" "$rc:$(grep -c REFUSED "$t/hb/out"):$(cat "$t/hb/calls" 2> /dev/null | wc -l)" 2:1:0
@@ -681,7 +732,8 @@ if [ "${1:-}" = selftest ]; then selftest; exit $?; fi
 for v in MIN_LEFT WAIT HOLD WD_SECS PHONE_TMO; do
 	eval "x=\$$v"
 	case $x in ''|*[!0-9]*|?????????*|0?*) bad=1 ;; 0) bad=0; [ $v = HOLD ] || bad=1 ;; *) bad=0 ;; esac
-	[ $bad = 0 ] || { echo "REFUSED: $v='$x' is not a number of 1..99999999 (the phone shell is 32-bit, #256); nothing was touched" >&2; [ "${1:-}" = run ] && exit 2; }
+	[ $v = HOLD ] && [ "$bad" = 0 ] && [ "$x" -gt 60 ] && bad=2
+	[ $bad = 0 ] || { echo "REFUSED: $v='$x' is not a number of 1..99999999 (HOLD 0..60; the phone shell is 32-bit, #256); nothing was touched" >&2; [ "${1:-}" = run ] && exit 2; }
 done
 [ "${1:-}" = run ] && { [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$3" = --force-old-path ]; }; } || { sed -n 2,10p "$0"; exit 2; }
 usb_guard || exit 2

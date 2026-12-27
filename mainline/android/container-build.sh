@@ -154,8 +154,8 @@ check_keying() {
 	# without ADB_KEY must have no trace of it.
 	for f in vendor/bin/doha_timeout.sh vendor/bin/doha_return.sh vendor/bin/doha-adbwifi.sh \
 		vendor/bin/doha_slot.sh vendor/bin/doha_slot_count.sh \
-		vendor/bin/doha-usb-dmesg.sh vendor/bin/doha_bootlog.sh \
-		vendor/etc/init/doha-test.rc; do
+		vendor/bin/doha-usb-dmesg.sh vendor/bin/doha_usb_unbind_test.sh \
+		vendor/bin/doha_bootlog.sh vendor/etc/init/doha-test.rc; do
 		case ${BUILD_NUMBER:-} in
 		adbkey.*) [ -e "$product/$f" ] || { echo "keyed build without /$f"; missing=1; } ;;
 		*) [ ! -e "$product/$f" ] || { echo "/$f in a build without ADB_KEY"; missing=1; } ;;

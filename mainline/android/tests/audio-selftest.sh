@@ -80,7 +80,9 @@ X
 	# The fake doha-audio-init: replays the real service messages from the
 	# fixtures, sets props and the mixer. Flags (files in $ST): routeoff (the
 	# speaker route is never switched on), routefirst (route on before the
-	# cap is verified), ignoreforce (test_cap_fail is ignored).
+	# cap is verified), ignoreforce (test_cap_fail is ignored), spkasp
+	# (ready and route on, but SPK PCM Source left on ASP: protection DSP
+	# not in the path, #366 backlog 1036).
 	cat > "$b/svc-run" <<'X'
 #!/bin/sh
 kl() { while read -r m; do echo "[  100.000000] doha-audio-init: $m" >> "$DOHA_ROOT/dev/kmsg"; done; }
@@ -106,6 +108,7 @@ elif [ -e "$ST/spkdelay" ]; then setmix "PRI_MI2S_RX Audio Mixer MultiMedia2" Of
 	( /bin/sleep 1; echo ready > "$ST/prop.vendor.doha.audio.spkprot"; setmix "PRI_MI2S_RX Audio Mixer MultiMedia2" On ) > /dev/null 2>&1 &
 elif [ -e "$ST/spkstuck" ]; then setmix "PRI_MI2S_RX Audio Mixer MultiMedia2" Off
 else echo ready > "$ST/prop.vendor.doha.audio.spkprot"; setmix "PRI_MI2S_RX Audio Mixer MultiMedia2" On; fi
+[ -e "$ST/spkasp" ] && setmix "SPK PCM Source" ASP
 [ -e "$ST/loud" ] && setmix "SPK Digital PCM Volume" 817
 [ -e "$ST/huge" ] && setmix "SPK Digital PCM Volume" 3000000000
 echo ok > "$ST/prop.vendor.doha.audio.mixer"
@@ -222,6 +225,10 @@ t_audioinit() {
 	doha_expect init_routeoff_names "$(has "$d" 'PRI_MI2S_RX Audio Mixer MultiMedia2: Off, expected On')" ok
 	doha_expect init_routeoff_count "$(tail -1 "$d/out.txt")" "RESULT: 16 pass, 3 fail, 0 inconclusive: FAIL"
 	doha_expect init_routeoff_rc "$(cat "$d/rc")" 1
+	# FAIL: route on and ready, but the protection DSP is not in the path
+	d=$(initcase init_spkasp spkasp)
+	doha_expect init_spkasp_names "$(has "$d" 'SPK PCM Source: ASP, expected DSP')" ok
+	doha_expect init_spkasp_count "$(tail -1 "$d/out.txt")" "RESULT: 16 pass, 3 fail, 0 inconclusive: FAIL"
 	# the gate opens a second after the service reports ok (p1228: the checks
 	# sampled before it): the script waits for it instead of failing
 	d=$(GATE_T=10 initcase init_gate_late spkdelay)

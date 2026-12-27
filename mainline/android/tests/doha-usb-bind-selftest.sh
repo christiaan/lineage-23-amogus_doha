@@ -49,7 +49,7 @@ link() { ln -sf "/config/usb_gadget/g1/functions/ffs.$1" "$G/configs/b.1/f1"; }
 run() { # run ARGS: HOOK/HOOK_AT optional, from env
 	rm -f "$t/rc"
 	( T=$t PATH=$t/bin:$PATH DOHA_USB_GADGET=$G DOHA_USB_FFS=$FFS DOHA_USB_KMSG=$K \
-	  HOOK=$HOOK HOOK_AT=$HOOK_AT timeout 20 sh "$script" "$@" > /dev/null 2>&1; echo $? > "$t/rc" ) 2>/dev/null
+	  HOOK=$HOOK HOOK_AT=$HOOK_AT DOHA_USB_UNBIND_TENTHS=$DOHA_USB_UNBIND_TENTHS timeout 20 sh "$script" "$@" > /dev/null 2>&1; echo $? > "$t/rc" ) 2>/dev/null
 }
 udc() { tr -d '\n' < "$G/UDC" 2>/dev/null; }
 bound() { grep '^vendor.doha.usb.bound=' "$t/setprops" 2>/dev/null | tail -1 | cut -d= -f2-; }
@@ -156,4 +156,52 @@ if [ "$(id -u)" != 0 ]; then
 fi
 # unbind touches nothing else: no sleeps, no fallback property
 doha_expect unbind_no_side_effects "$(cat "$t/sleeps" 2>/dev/null)$(grep vendor.usb.config "$t/setprops" 2>/dev/null)" ""
+# rc wiring (#254, draft; c18755): the vendor.usb.config=none action stops
+# the bind loop and starts the bounded unbind service, no exec (an exec
+# would stop init's action queue for as long as the unbind hangs). Only the
+# service's "done" report writes idProduct and sets sys.usb.config=none
+# (which starts AOSP's own "none" action), so the unbind comes first.
+rc=$here/../device/motorola/amogus_doha_mainline/rootdir/init.doha.rc
+act_of() { awk -v h="$2" '$0==h{f=1;next} f&&/^(on|service|import)[ ]/{exit} f&&/^[ \t]*#/{next} f&&NF{print $0}' "$1"; }
+none_act() { act_of "$1" 'on property:vendor.usb.config=none'; }
+act=$(none_act "$rc")
+doha_expect rc_none_order "$(echo "$act" | awk "{print \$1, \$2}" | tr '\n' ' ')" "stop doha_usb_bind start doha_usb_unbind "
+doha_expect rc_no_exec_unbind "$(grep -c 'exec.*doha_usb_bind.sh unbind' "$rc")" 0
+done_act=$(act_of "$rc" 'on property:vendor.doha.usb.unbind=done')
+doha_expect rc_done_order "$(echo "$done_act" | awk "{print \$1}" | tr '\n' ' ')" "write setprop "
+doha_expect rc_done_sets_none "$(echo "$done_act" | grep -c '^ *setprop sys.usb.config none$')" 1
+doha_expect rc_setprop_none_only_in_done "$(grep -c '^ *setprop sys.usb.config none$' "$rc")" 1
+svc=$(act_of "$rc" 'service doha_usb_unbind /vendor/bin/doha_usb_bind.sh unbind-bounded')
+doha_expect rc_unbind_service "$(echo "$svc" | awk '{print $1}' | tr '\n' ' ')" "user group oneshot disabled "
+doha_expect rc_unbind_service_only "$(grep -c 'doha_usb_bind.sh unbind' "$rc")" 1
+# a comment line inside the action must not end it or count as a command
+printf 'on property:vendor.usb.config=none\n    stop x\n    # note\n    exec y\n  # indented note\n    setprop a b\n\non boot\n    write c d\n' > "$t/rc.test"
+doha_expect rc_none_comment_inside "$(none_act "$t/rc.test" | awk '{print $1}' | tr '\n' ' ')" "stop exec setprop "
+pc=$here/../device/motorola/amogus_doha_mainline/sepolicy/vendor/property_contexts
+doha_expect unbind_prop_label "$(grep -c '^vendor.doha.usb.unbind  *u:object_r:vendor_doha_usb_prop:s0 exact string$' "$pc")" 1
+
+# unbind-bounded (the doha_usb_unbind service): unbind finished -> done
+# reported (cleared first) while vendor.usb.config is still none
+unb() { grep '^vendor.doha.usb.unbind=' "$t/setprops" 2>/dev/null | cut -d= -f2- | tr '\n' ','; }
+new none; echo none > "$t/prop/vendor.usb.config"; echo a600000.dwc3 > "$G/UDC"; run unbind-bounded
+doha_expect bounded_ok "$(udc)|$(unb)|$(logc 'unbound')|$(logc 'none step continues')|$(rc)" "|,done,|1|1|0"
+doha_expect bounded_ok_kmsg "$(grep -c 'unbind done (rc 0)' "$K")" 1
+# a FAILED unbind (refused write) still finishes the none step, as the exec did
+new none; echo none > "$t/prop/vendor.usb.config"; rm "$G/UDC"; mkdir "$G/UDC"; run unbind-bounded
+doha_expect bounded_failed_continues "$(unb)|$(logc 'UDC unbind FAILED')|$(logc 'unbind done (rc 1)')|$(rc)" ",done,|1|1|0"
+# a later mode came first (vendor.usb.config no longer none): not torn down
+new adb; echo adb > "$t/prop/vendor.usb.config"; echo a600000.dwc3 > "$G/UDC"; run unbind-bounded
+doha_expect bounded_moved_on "$(unb)|$(logc "vendor.usb.config is now 'adb'")|$(rc)" "|1|0"
+# a hung unbind (the UDC is a FIFO nobody reads: the open blocks, like a
+# write stuck in the kernel): gives up after the bound, reports hung, never
+# done, kmsg says so; 3 x 100 ms here (the fake sleep returns at once)
+new none; echo none > "$t/prop/vendor.usb.config"; rm "$G/UDC"; mkfifo "$G/UDC"
+DOHA_USB_UNBIND_TENTHS=3 run unbind-bounded
+# the stuck subshell is a fork of the script (same command line): end it
+pkill -f "$script unbind-bounded"
+doha_expect bounded_hung "$(unb)|$(cat "$t/sleeps")|$(logc 'still running after 3 x 100 ms')|$(grep -c 'still running' "$K")|$(rc)" "hung,|3|1|1|1"
+# default bound: 50 x 100 ms = 5 s
+new none; echo none > "$t/prop/vendor.usb.config"; rm "$G/UDC"; mkfifo "$G/UDC"; run unbind-bounded
+pkill -f "$script unbind-bounded"
+doha_expect bounded_hung_default_5s "$(cat "$t/sleeps")|$(unb)" "50|hung,"
 doha_summary "doha_usb_bind.sh selftest"

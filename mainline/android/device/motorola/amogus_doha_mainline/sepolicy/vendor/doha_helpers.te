@@ -65,7 +65,9 @@ dontaudit doha_usb_bind configfs:file create;
 # looks for ep3 in /dev/usb-ffs/{mtp,ptp}
 allow doha_usb_bind functionfs:dir search;
 allow doha_usb_bind functionfs:file getattr;
-# the mode it falls back to, and the report init copies to sys.usb.state
+# the mode it falls back to, the report init copies to sys.usb.state, and
+# (unbind-bounded, #254 c18755) vendor.doha.usb.unbind, same label; reads
+# vendor.usb.config before reporting it
 set_prop(doha_usb_bind, vendor_usb_config_prop)
 set_prop(doha_usb_bind, vendor_doha_usb_prop)
 get_prop(doha_usb_bind, usb_control_prop)

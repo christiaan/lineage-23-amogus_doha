@@ -2486,13 +2486,108 @@ Left for later (fix 3 of the analysis): a clean unbind. AOSP's `write UDC
 `configfs.c`); try `write /config/usb_gadget/g1/UDC "\n"`, or unbind in
 the HAL's `tearDownGadget` (needs a sepolicy rule). Untested: checked 2026-12-23, master's
 `hal_usb_gadget_default.te` has no such rule and the HAL patch has no unbind; the doha_usb_bind.sh route below is what exists.
-PR 721 is on master: `doha_usb_bind.sh unbind` exists, but no rc trigger calls it yet and `tearDownGadget` doesn't either.
-Backlog 710: the unbind is drafted as `doha_usb_bind.sh unbind` (writes a
+The rc trigger that calls `doha_usb_bind.sh unbind` came with PR 729 (below); `tearDownGadget` doesn't unbind.
+
+Backlog 729 (desk, branch `udc-unbind-trigger-254`, PR not merged, in no
+image): where the automatic unbind goes. Every mode switch is the HAL's
+`tearDownGadget` (`UsbGadget.cpp:204`, called at `:305`), which only sets
+`vendor.usb.config=none`; init.doha.rc copies it to `sys.usb.config=none`,
+which fires AOSP's action (`system/core/rootdir/init.usb.configfs.rc:1`:
+`write UDC "none"` (EBUSY while bound, so a no-op), `stop adbd`, remove
+the links). Candidates:
+
+| | Trigger | Verdict |
+|---|---|---|
+| (a) | rc action on `vendor.usb.config=none` (init.doha.rc), or on `sys.usb.config=none` | Chosen: the first. Needs no HAL or sepolicy change. A separate `sys.usb.config=none` action would also run before AOSP's (init.rc imports the vendor rc at line 10, init.usb.configfs.rc at line 11), but that is import order; inside the `vendor.usb.config=none` action the order is the sequence |
+| (b) | HAL writes the UDC itself in `tearDownGadget` | Needs a `hal_usb_gadget_default` rule for configfs (none today) and a second UDC writer next to init: the thing p1215b removed |
+| (c) | nothing, unbind by hand | Fallback; `adb shell doha_usb_bind.sh unbind` before the step-1 and step-4 checks |
+
+Drafted stanza (reworked in backlog 729b after review c18755): `stop
+doha_usb_bind`, `start doha_usb_unbind`. The first draft ran `exec ...
+doha_usb_bind.sh unbind` here, but init's `exec` stops the whole action queue
+(every property trigger) until the child is reaped, with no timeout
+(`do_exec`, builtins.cpp:244; init.cpp:1304), so a UDC write stuck in the
+kernel would also have kept PR 777's doha_usb_wd restore from ever running.
+`doha_usb_unbind` is a oneshot, disabled service running `doha_usb_bind.sh
+unbind-bounded` (same script, so same label `doha_usb_bind_exec` and domain
+`doha_usb_bind`, same user root and groups shell mtp). The script forks the
+unbind into a background subshell and polls it with `kill -0` every 100 ms
+for at most 5 s (`DOHA_USB_UNBIND_TENTHS`, default 50). Why 5 s: the HAL
+waits only 1 s for `sys.usb.state=none` (`setUsbConfig`, 50 x 20 ms), so
+anything slower already fails that HAL call; the bound only separates a slow
+unbind that still finishes from a hung one. Then:
+- finished (unbound or FAILED, as the exec draft): the script sets
+  `vendor.doha.usb.unbind` to "" and then `done`, and init.doha.rc's `on
+  property:vendor.doha.usb.unbind=done` runs the rest of the old action:
+  `write idProduct 0x4ee7`, `setprop sys.usb.config none`. So the order
+  unbind, then AOSP's `write UDC none` is unchanged. Skipped (logged) when
+  `vendor.usb.config` is no longer `none` by then (a later mode came first,
+  e.g. a doha_usb_wd restore): tearing that one down would strand it.
+- still running after 5 s: **not** followed by `sys.usb.config none`, a
+  deviation from c18755's "always". In the 7.4 kernel the write is stuck in
+  `gadget_dev_desc_UDC_store` (drivers/usb/gadget/configfs.c:287) with
+  `gi->lock` held, and AOSP's none action writes the UDC and removes the
+  config links (`config_usb_cfg_unlink`, configfs.c:483), both of which take
+  that mutex: init's main thread would sleep in D state for good, a worse
+  state than the exec draft's (no ctl.start, no shutdown). `write idProduct`
+  takes no lock, but it is only meaningful with the teardown. The script
+  logs the timeout to logcat and kmsg and sets `vendor.doha.usb.unbind=hung`;
+  init keeps running, USB stays as it is. The stuck subshell is left behind.
+Sepolicy: no new rule. `vendor.doha.usb.unbind` is labeled
+`vendor_doha_usb_prop` (property_contexts, exact string), which the domain
+already sets; `vendor.usb.config` is readable through its existing
+`set_prop`; fork and `kill -0` (signull) on itself come from the platform's
+domain.te. Init fires a property trigger on every set, an unchanged value
+included (property_service.cpp:427 calls NotifyPropertyChange
+unconditionally); the script clears the property first anyway, like
+`vendor.doha.usb.bound`. The unbind pulls the gadget while adbd still holds
+its ffs endpoints (the p1215 wedge scenario): **test step 4 PASS on p1231, 2026-12-24 (#254, PR 729 comment 21152).**
+- Ordering vs the binds: `stop` kills a polling bind loop (it would
+  otherwise exit only at its next config check, and could write the UDC after
+  the unbind). Every binder (AOSP's adb/rndis/midi actions, the ffs
+  `start doha_usb_bind`, the ncm actions) runs on the following
+  `sys.usb.config=<mode>`, so a later config change always rebinds.
+- `sys.usb.controller` is set once at boot (init.doha.rc, same block that
+  makes g1) and unbind does not read it. A `none` before g1 exists finds no
+  UDC file: the script logs "UDC unbind FAILED", exit 1, harmless.
+- adb: unbinding drops USB for the host (adb offline, then back at the
+  next bind, a second or two). It is the real disconnect that AOSP's no-op
+  `write UDC none` never did, so this is the first time the mode-switch
+  teardown pulls the gadget (the p1215 wedge happened on a bind/unbind close
+  after bind, the HAL's same-mode skip keeps the boot path clear of it).
+  Adb is stranded only if the config stays `none` (`svc usb setFunctions`
+  with adb off, or the next mode failing in the HAL): keyed test builds
+  have adb on, so the framework always asks for `<mode>,adb` or `adb`. If
+  it still wedges: the 25-min doha_return timer, then `fastboot`/replug.
+- Selftest: `doha-usb-bind-selftest.sh` checks the rc wiring (rc_none_order:
+  stop doha_usb_bind, start doha_usb_unbind; no exec of the unbind; the done
+  action is write then setprop and the only `setprop sys.usb.config none`;
+  the service is oneshot, disabled; the property label) and unbind-bounded
+  (finished, FAILED still continues, config moved on, hung with a FIFO as
+  UDC: "hung", never "done", kmsg line; default bound 50 x 100 ms): 56
+  passed. `rc-lint.py`: 0 failing.
+- Exercise it in the image for test step 4 (only after steps 1-3 pass),
+  `adb shell svc usb setFunctions mtp`, then check `logcat -s
+  doha_usb_bind` shows "unbound" and "unbind done (rc 0) after N x 100 ms,
+  none step continues" once, host sees 18d1:4ee2 and adb returns.
+  Expected on a hung unbind (c18528's case, the doha_usb_wd restore while
+  the unbind hangs): kmsg shows "UDC unbind still running after 50 x 100
+  ms", `getprop vendor.doha.usb.unbind` is `hung`, `sys.usb.config` keeps
+  the old mode, and init keeps running property triggers (the exec draft
+  stopped them all). doha_usb_wd then runs and sets `vendor.usb.config`,
+  but its restore cannot bring adb back: the mode's action (AOSP's adb
+  action) writes the UDC, which blocks init on the same `gi->lock`. Over
+  adb nothing more can be seen; the phone comes back only through the
+  doha_return timer (25 min, sysrq fallback) or a replug and `fastboot`.
+  Follow-up for PR 777 (not done here): doha_usb_wd could read
+  `vendor.doha.usb.unbind=hung` and leave the restore to the timer instead
+  of blocking init.
+  A hung unbind was never seen on the phone and can't be provoked there: this path is untested.
+Backlog 710: the unbind is `doha_usb_bind.sh unbind` (writes a
 bare newline, reads the UDC back, logs "unbound" or "UDC unbind FAILED",
 exit 0/1; `configfs.c` verified: an empty name unregisters, "none" is taken
 as a controller name and gives EBUSY while bound). Host selftest cases
-added; no `init.doha.rc` trigger calls it yet, drafted in this PR,
-untested on the phone.
+added; `init.doha.rc` calls it since PR 729: PASS on p1231, 2026-12-24 (#254, PR 729 comment 21152).
 
 Test order (each step one image, the 25-min doha_return timer is the net;
 if the host port wedges: `doha83-usb-port reset` or replug, read pstore

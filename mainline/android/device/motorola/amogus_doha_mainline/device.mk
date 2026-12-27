@@ -103,7 +103,8 @@ PRODUCT_COPY_FILES += \
 # fallback to them would pair the firmware with an unvouched tuning.
 # Nothing loads at probe; the load happens when DAPM powers the DSP1
 # widget (DSP1 Preload Switch or a stream). doha_spk_prot.sh checks the
-# files and keeps PCM Source on ASP. Copied from the vendor tree, never
+# files, writes the calibration and only then switches the SPK amp's PCM
+# Source to the DSP (#366, backlog 1036). Copied from the vendor tree, never
 # committed; a missing source file fails the build (no rule to make
 # target), which is wanted: a bin-less load is silent.
 DOHA_SPKPROT_SRC := vendor/motorola/amogus/proprietary/vendor/firmware
@@ -519,11 +520,10 @@ PRODUCT_VENDOR_PROPERTIES += \
 # VP8 would need its supported.vp8 property and XML entry. VP9 was missing
 # from the store only because its supported.* property was unset
 # (V4L2ComponentStore.cpp reads one per codec); the HAL has it.
-# HEVC stays off for now (#238): on image p1230 it stalls (no frames) and
-# apps don't fall back to the software decoder when the hardware one is
-# listed. Fix in PR 952 (VIDEO.md "HEVC through Codec2 stalls"). Re-enable
-# (property true plus the XML entry) once PR 952's 0005 passes HEVC
-# 720p/1080p with a seek on an image.
+# HEVC is on again (#238): it stalled on image p1230 (no frames), which PR 952's
+# 0005 fixes (VIDEO.md "HEVC through Codec2 stalls"); property true plus the
+# XML entry register c2.v4l2.hevc.decoder. To turn it off again set
+# supported.hevc=false and wrap its XML entry in a comment.
 # The software c2.android.* codecs stay registered as the fallback (#203).
 # Hardware H.264 encode (c2.v4l2.avc.encoder, Venus /dev/video0) for camera
 # recording: the software encoder manages only ~26 fps at 1080p (#239).
@@ -547,7 +547,7 @@ PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/rootdir/media/android.hardware.media.c2-extended-seccomp_policy:$(TARGET_COPY_OUT_VENDOR)/etc/seccomp_policy/android.hardware.media.c2-extended-seccomp_policy
 PRODUCT_VENDOR_PROPERTIES += \
     ro.vendor.v4l2_codec2.decoder.supported.h264=$(DOHA_HW_VIDEO_DECODE) \
-    ro.vendor.v4l2_codec2.decoder.supported.hevc=false \
+    ro.vendor.v4l2_codec2.decoder.supported.hevc=true \
     ro.vendor.v4l2_codec2.decoder.supported.vp9=$(DOHA_HW_VIDEO_DECODE) \
     ro.vendor.v4l2_codec2.decode_concurrent_instances=2 \
     ro.vendor.v4l2_codec2.encoder.supported.h264=$(DOHA_HW_VIDEO_ENCODE) \

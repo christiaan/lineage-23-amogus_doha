@@ -53,7 +53,7 @@ mk() {
 		for f in product/etc/security/adb_keys product/etc/init/doha-adbroot.rc \
 			vendor/bin/doha_timeout.sh vendor/bin/doha_return.sh vendor/bin/doha-adbwifi.sh \
 			vendor/bin/doha_slot.sh vendor/bin/doha_slot_count.sh \
-			vendor/bin/doha-usb-dmesg.sh vendor/etc/init/doha-test.rc; do : > "$p/$f"; done
+			vendor/bin/doha-usb-dmesg.sh vendor/bin/doha_usb_unbind_test.sh vendor/bin/doha_bootlog.sh vendor/etc/init/doha-test.rc; do : > "$p/$f"; done
 	fi
 }
 

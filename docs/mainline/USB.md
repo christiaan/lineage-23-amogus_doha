@@ -137,20 +137,34 @@ process, rc 137; #254 comment 20696, found by `usb-unbind-check.sh`'s old
 the default, to which the framework adds adb. `getFunctions` may still print
 `mtp,adb`; that is what is applied, not something to pass back.
 
-Limit of `usb-unbind-check.sh` (review of PR 894): its phone-side script is a
-`setsid` child of the adb shell, so it lives in adbd's cgroup, and a real
-function switch restarts adbd, so init may kill it mid-run. No init service can
-run it instead: `doha_usb_wd` (PR 777) only restores, and `svc usb setFunctions`
-is a framework command a vendor-domain service cannot run. When the log ends
-early, no `udc-unbind.sh` is left on the phone and the UDC is `configured` again
-with adb in the functions, the host reports **INCONCLUSIVE** "phone script killed
-by adbd restart" (exit 3), not FAIL; a script still running means a hung step
-and stays FAIL. The phone script reads functions only as a comma list of known
+`usb-unbind-check.sh` phone side as an init service (#254, PR 729 test step 4;
+PASS on p1231, 2026-12-24 (#254, PR 729 comment 21152)): the old `setsid` child of the adb shell
+lived in adbd's cgroup, init killed it on the adbd restart of a real function
+switch, and p1226-r2 ended INCONCLUSIVE twice. Now the phone side is the
+test-only init service `doha_usb_unbind_test` (`rootdir/test/doha-test.rc`, script
+`doha_usb_unbind_test.sh` in `/vendor/bin`, installed by `device-test.mk`, so only
+in keyed test builds; permissive `su` domain like `doha_cycles`, no policy of its
+own). The host sets `vendor.doha.usb_ub.args hold,timeout`, clears
+`vendor.doha.usb_ub.state` and the log, and `setprop ctl.start`s it after
+`doha_usb_wd` is armed and proven across `ctl.restart adbd`. The service logs to
+`/data/local/tmp/udc-unbind/log.txt` and `/dev/kmsg` (`doha_unbind_test: ...`, with
+`step mtp begin` / `step mtp,adb begin` markers) (the second step is a blank `svc usb setFunctions`: `mtp,adb` is refused by `UsbService.setCurrentFunctions` because adb is not a settable function, and `svc` then SIGKILLs itself, rc 137: p1229-1) and ends with
+`vendor.doha.usb_ub.state=done` (`fail`: refused arguments). The host then checks
+state done, a fresh log, both step rcs 0, 729's `doha_usb_bind: unbind done (rc 0)`
+line in dmesg between the two markers, dwc3 dmesg count grew, UDC configured and
+adb in the functions. State empty and no log while adb answers is **INCONCLUSIVE**
+"service not started" (exit 3); a log that stops while adb answers is FAIL (a hung
+step; the watchdog stays armed). Open: that a service started by `ctl.start`
+survives the real switch is inferred from AOSP init (kill by cgroup) and from
+`doha_usb_wd` surviving `ctl.restart adbd`, not yet shown on the phone; `svc`
+from an init service in `su` is the `doha_stayon` precedent. The host's own
+enumeration check (18d1:4ee2 seen on the host) is not part of the script.
+The phone script reads functions only as a comma list of known
 function names (`svc usb getFunctions`, then `sys.usb.state`, `sys.usb.config`,
 the configfs links `ffs.adb` -> `adb`, `mtp.gs0` -> `mtp`).
 
-Watchdog as an init service (#254, backlog 767b; in no image yet, untested on
-the phone): a `setsid` child of the adb shell stays in adbd's cgroup, and init
+Watchdog as an init service (#254, backlog 767b; it survived `ctl.restart adbd`
+on p1231, 2026-12-24): a `setsid` child of the adb shell stays in adbd's cgroup, and init
 kills that cgroup on `ctl.restart adbd`, so `usb-host-check.sh` refuses an image
 without the service before any USB switch is done. The product now has `service doha_usb_wd`
 (`init.doha.rc`, oneshot, disabled, own domain `doha_usb_wd` in

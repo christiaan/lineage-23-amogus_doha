@@ -28,8 +28,8 @@ state() {
 G=${DOHA_USB_GADGET:-/config/usb_gadget/g1}
 C=$G/configs/b.1
 
-# "unbind" mode (#254, backlog 710; drafted, no init.doha.rc trigger calls it
-# yet): the clean UDC unbind. AOSP's `write UDC "none"` fails with EBUSY on
+# "unbind" mode (#254, backlog 710; init.doha.rc runs it through
+# "unbind-bounded" below): the clean UDC unbind. AOSP's `write UDC "none"` fails with EBUSY on
 # mainline: configfs.c's UDC store only unregisters the gadget for an empty
 # name (after dropping one trailing newline), and any other name, "none"
 # included, is taken as a controller to bind and gets -EBUSY while one is
@@ -51,6 +51,66 @@ unbind() {
 if [ "$1" = unbind ]; then
     unbind
     exit $?
+fi
+
+# "unbind-bounded" mode: init.doha.rc's doha_usb_unbind service, started by
+# the vendor.usb.config=none action (#254, backlog 729b, review c18755). It
+# replaces an `exec ... unbind` there: init's exec stops the whole action
+# queue until the child is reaped and has no timeout, so a UDC write stuck
+# in the kernel would have stopped every property trigger. Here the unbind
+# runs in a background subshell (a fork, no exec) and is waited for at most
+# DOHA_USB_UNBIND_TENTHS x 100 ms, default 50 = 5 s. The HAL waits only 1 s
+# for sys.usb.state=none (UsbGadget setUsbConfig, 50 x 20 ms), so anything
+# slower already fails that HAL call; the 5 s only decide between a slow
+# unbind that still finishes (the none step completes late) and a hung one.
+# Then:
+# - unbind finished (unbound or FAILED, as before): report
+#   vendor.doha.usb.unbind=done, on which init.doha.rc writes idProduct and
+#   sets sys.usb.config=none, AOSP's own "none" action. The order unbind,
+#   then AOSP's `write UDC none` stays, because only this report starts it.
+#   Skipped when vendor.usb.config is no longer none (a later mode, e.g. a
+#   doha_usb_wd restore, came first): tearing that mode down would strand it.
+# - still running after the bound: the write is stuck in the kernel inside
+#   configfs's gadget_dev_desc_UDC_store, which holds gi->lock. AOSP's none
+#   action would write the UDC and remove links, both of which take that
+#   lock, so init's main thread would block in D state for good. So
+#   sys.usb.config is left alone, vendor.doha.usb.unbind=hung is reported and
+#   the timeout goes to kmsg. init keeps running; USB stays as it is until a
+#   reboot (the bring-up timer, or by hand). The stuck subshell is left
+#   behind (it cannot be killed in D state anyway).
+# Only the domain's existing rules are needed: fork and kill -0 (signull) on
+# itself come from the platform's domain.te, vendor.doha.usb.unbind is
+# vendor_doha_usb_prop (set_prop below), vendor.usb.config is readable
+# through its set_prop.
+if [ "$1" = unbind-bounded ]; then
+    ( unbind ) &
+    pid=$!
+    max=${DOHA_USB_UNBIND_TENTHS:-50}
+    i=0
+    while kill -0 $pid 2>/dev/null && [ $i -lt $max ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if kill -0 $pid 2>/dev/null; then
+        msg="UDC unbind still running after $i x 100 ms (stuck in the kernel?): sys.usb.config left alone, init must not block on AOSP's UDC write"
+        log -p e -t doha_usb_bind "$msg"
+        echo "doha_usb_bind: $msg" > ${DOHA_USB_KMSG:-/dev/kmsg} 2>/dev/null
+        setprop vendor.doha.usb.unbind hung
+        exit 1
+    fi
+    wait $pid
+    rc=$?
+    cfg=$(getprop vendor.usb.config)
+    if [ "$cfg" != none ]; then
+        log -t doha_usb_bind "unbind done (rc $rc) after $i x 100 ms, but vendor.usb.config is now '$cfg': not tearing it down"
+        exit 0
+    fi
+    log -t doha_usb_bind "unbind done (rc $rc) after $i x 100 ms, none step continues"
+    echo "doha_usb_bind: unbind done (rc $rc) after $i x 100 ms" > ${DOHA_USB_KMSG:-/dev/kmsg} 2>/dev/null
+    # cleared first, so the trigger fires again whatever the init version
+    setprop vendor.doha.usb.unbind ""
+    setprop vendor.doha.usb.unbind done
+    exit 0
 fi
 
 # "verify" mode (init.doha.rc's ncm actions, which write the UDC from init

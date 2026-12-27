@@ -59,6 +59,21 @@ service doha_cycles /system/bin/sh /vendor/bin/doha_cycles.sh ${debug.doha.cycle
 on property:debug.doha.cycles=*
     start doha_cycles
 
+# UDC unbind check of usb-unbind-check.sh (#254, PR 729): the phone side runs
+# here, not as an adb child. `svc usb setFunctions` makes init restart adbd and
+# kill its cgroup, which took the old setsid script with it (p1226-r2). The
+# host sets vendor.doha.usb_ub.args "hold,timeout" and then `setprop ctl.start
+# doha_usb_unbind_test`; no property trigger, so nothing else starts it. The
+# script heartbeats doha_usb_wd and logs to /data/local/tmp/udc-unbind and
+# kmsg; it never restores USB. Runs in the permissive su domain like
+# doha_cycles, so the test needs no policy of its own (and none ships in a
+# release image: this file is test-only).
+service doha_usb_unbind_test /system/bin/sh /vendor/bin/doha_usb_unbind_test.sh
+    user root
+    oneshot
+    disabled
+    seclabel u:r:su:s0
+
 on early-init && property:ro.boot.doha.timeout=*
     start doha_timeout
 

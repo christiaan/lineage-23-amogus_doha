@@ -227,7 +227,11 @@ order_check() {
 	[ "$((NS - n))" -gt 0 ] || { unk "$d: log order ok, but no mixer sample to confirm it independently"; return; }
 	ok "$d (log order, and $((NS - n)) mixer samples without the route on above the cap; sampling can miss a short window)"
 }
-# The mixer as doha-audio-init sets it. rc 1 a wrong or missing value,
+# The mixer as doha-audio-init sets it, with the route open, i.e. after
+# doha_spk_prot.sh reported ready: that run also put the SPK amp's
+# protection DSP in the path (#366, backlog 1036: SPK PCM Source DSP, DSP
+# RX1/RX2 Source ASPRX1). ASP with the route on means the speaker plays
+# without its protection firmware running. rc 1 a wrong or missing value,
 # 2 only unreadable ones.
 capok() { # control cap
 	local v w rc=0
@@ -242,7 +246,8 @@ capok() { # control cap
 mixer_ok() {
 	local c e v r=0 u=0 x
 	for c in "PRI_MI2S_RX Audio Mixer MultiMedia2=On" "ASP2TX1 Input 1=ASP1RX1" \
-		"ASP2TX2 Input 1=ASP1RX2" "SPK PCM Source=ASP" \
+		"ASP2TX2 Input 1=ASP1RX2" "SPK PCM Source=DSP" \
+		"SPK DSP RX1 Source=ASPRX1" "SPK DSP RX2 Source=ASPRX1" \
 		"MultiMedia1 Mixer PRI_MI2S_TX=Off" \
 		"MultiMedia1 Mixer TX_CODEC_DMA_TX_3=On" "TX DEC0 MUX=SWR_MIC" "TX SMIC MUX0=SWR_MIC0" \
 		"TX_AIF1_CAP Mixer DEC0=On" "ADC1 Switch=On" "ADC1_MIXER Switch=On" "ADC1 Volume=8"; do

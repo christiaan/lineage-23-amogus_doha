@@ -1,0 +1,51 @@
+From 459b1e017cf8198dd3110d4a3f87b04c7cf5b90e Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sun, 27 Dec 2026 12:01:46 +0000
+Subject: [PATCH] Input: himax_hx83112a - keep the firmware from reloading from
+ flash
+
+On its first runs on a Himax unit the touchscreen was found and its
+firmware loaded with matching checksums, but the controller only sent an
+all-zero event every 1.5 s and never a touch.
+
+The driver wrote 0 to the firmware's flash reload word (0x10007f00),
+which enables the reload. That came from the downstream function for
+controllers with flash. For zero flash controllers downstream replaces
+that function (hx_dis_rload_0f) and writes 0x9aa9, which disables the
+reload; a log of the downstream driver on the same phone reads that value
+back. Write 0x9aa9.
+
+Tested on that unit: touches over the whole 1080x2280 range, no all-zero
+events and no firmware reloads.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/input/touchscreen/himax_hx83112a.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/input/touchscreen/himax_hx83112a.c b/drivers/input/touchscreen/himax_hx83112a.c
+index d3640995b..db445530d 100644
+--- a/drivers/input/touchscreen/himax_hx83112a.c
++++ b/drivers/input/touchscreen/himax_hx83112a.c
+@@ -71,7 +71,7 @@
+ #define HX_REG_FW_VER			0x10007004
+ #define HX_REG_SET_FRAME		0x10007294
+ #define HX_REG_FLASH_RELOAD		0x10007f00
+-#define HX_FLASH_RELOAD_EN		0x00000000
++#define HX_FLASH_RELOAD_DIS		0x00009aa9
+ 
+ #define HX83112A_ID			0x83112a
+ 
+@@ -540,7 +540,8 @@ static int hx_start_locked(struct hx_ts *ts)
+ 		return error;
+ 	}
+ 
+-	error = hx_reg_write32(ts, HX_REG_FLASH_RELOAD, HX_FLASH_RELOAD_EN);
++	/* There is no flash: keep the firmware from reloading itself from it */
++	error = hx_reg_write32(ts, HX_REG_FLASH_RELOAD, HX_FLASH_RELOAD_DIS);
+ 	if (error)
+ 		return error;
+ 
+-- 
+2.53.0
+

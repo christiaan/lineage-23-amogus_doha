@@ -323,6 +323,8 @@ CONFIG_NFC_NXP_NCI_I2C=y
 CONFIG_QCOM_PBS=y
 # LPG keeps its pattern state in a PMI632 SDAM (nvmem); built in so the LPG probe does not defer (#236)
 CONFIG_NVMEM_SPMI_SDAM=y
+# LPG follows the multicolor class: =m there (arm64 defconfig) makes it =m too
+CONFIG_LEDS_CLASS_MULTICOLOR=y
 CONFIG_LEDS_QCOM_LPG=y
 CONFIG_LEDS_TRIGGER_PATTERN=y
 
