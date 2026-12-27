@@ -26,13 +26,19 @@ def goertzel_power(xs, k_hz, rate):
 
 def main():
     if len(sys.argv) not in (2, 3):
-        sys.exit(__doc__)
+        sys.stderr.write(__doc__)
+        sys.exit(2)
     hz = float(sys.argv[2]) if len(sys.argv) == 3 else 1000.0
-    with wave.open(sys.argv[1], "rb") as w:
-        if w.getsampwidth() != 2:
-            sys.exit("only 16-bit PCM")
-        ch, rate, n = w.getnchannels(), w.getframerate(), w.getnframes()
-        raw = w.readframes(n)
+    try:
+        with wave.open(sys.argv[1], "rb") as w:
+            if w.getsampwidth() != 2:
+                sys.exit("only 16-bit PCM")
+            ch, rate, n = w.getnchannels(), w.getframerate(), w.getnframes()
+            raw = w.readframes(n)
+    except (OSError, EOFError, wave.Error) as e:
+        sys.exit("audio-level: %s: %s" % (sys.argv[1], e))
+    if n == 0 or rate == 0 or len(raw) < 2 * ch:
+        sys.exit("audio-level: %s has no samples" % sys.argv[1])
     samples = memoryview(raw).cast("h")
     block = rate // 10
     print(f"{sys.argv[1]}: {ch} ch, {rate} Hz, {n / rate:.2f} s")

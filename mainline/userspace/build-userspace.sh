@@ -37,15 +37,30 @@
 # buffered, so the init sees each log line as it is printed.
 set -euo pipefail
 
-OUT=${1:?usage: $0 OUTDIR}
+case "${1:-}" in
+	""|-*) echo "usage: $0 OUTDIR" >&2; exit 2;;
+esac
+OUT=$1
 SRC=${SRC:-$HOME/android/doha-userspace-src}
 IMAGE=doha-aarch64-cross:12
 
 # name url commit, one per line. Shared with mainline/android/build.sh,
 # which builds qrtr, rmtfs and tqftpserv for the Android product (#184).
-PINS=$(cat "$(dirname "$0")/pins.txt")
+PINS=$(grep -vE '^[[:space:]]*(#|$)' "$(dirname "$0")/pins.txt") ||
+	{ echo "build-userspace: no pins in $(dirname "$0")/pins.txt" >&2; exit 1; }
 
-mkdir -p "$SRC" "$OUT"
+# Refuse before any clone: a line "name url " with an empty hash would
+# otherwise check out HEAD (or a branch name), not a pinned commit.
+while read -r name url commit extra; do
+	if [[ ! $name =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || -z $url || -n $extra ||
+		! $commit =~ ^[0-9a-f]{40}$ ]]; then
+		echo "build-userspace: bad pin line in pins.txt: '$name $url $commit $extra'" >&2
+		echo "build-userspace: want: name url 40-hex-commit" >&2
+		exit 1
+	fi
+done <<< "$PINS"
+
+mkdir -p "${SRC:?}" "${OUT:?}"
 while read -r name url commit; do
 	if [ ! -d "$SRC/$name/.git" ]; then
 		git clone -q "$url" "$SRC/$name"
@@ -54,6 +69,8 @@ while read -r name url commit; do
 		git -C "$SRC/$name" fetch -q origin
 	git -C "$SRC/$name" checkout -q --detach "$commit"
 	git -C "$SRC/$name" clean -qfdx
+	[ "$(git -C "$SRC/$name" rev-parse HEAD)" = "$commit" ] ||
+		{ echo "build-userspace: $name is not at $commit" >&2; exit 1; }
 done <<< "$PINS"
 
 if ! docker image inspect "$IMAGE" > /dev/null 2>&1; then

@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 16:32:44 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125-motorola-doha: tell the charger
+ about USB hosts
+
+dwc3 reports the current that a USB host allows (100 mA after a bus reset,
+500 mA once configured) to the power supply in usb-psy-name. The PMI632
+charger uses it as a second sign that the port belongs to a PC, next to
+the PMIC's BC1.2 detection, and then stays at 500 mA.
+
+usb-psy-name is read by dwc3 but not in its binding, so dtbs_check
+reports it as an unevaluated property.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 0adabbb66..7a31d5a2d 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -1800,16 +1800,18 @@ &usb3 {
+ /*
+  * Dual role through the PMI632 type-C port (#153). sm6125.dtsi gives the
+  * controller usb-role-switch; dwc3's default role (and its role for
+  * USB_ROLE_NONE, e.g. before the type-C driver is up) is peripheral, so
+  * the gadget works as with the old dr_mode = "peripheral".
+  */
+ &usb3_dwc3 {
+ 	dr_mode = "otg";
++	/* tells the charger when a USB host is there, see qcom_pmi632_charger */
++	usb-psy-name = "pmi632-charger";
+ };
+ 
+ &usb_dwc3_hs {
+ 	remote-endpoint = <&pmi632_hs_in>;
+ };
+ 
+ &venus {
+ 	firmware-name = "qcom/sm6125/motorola/doha/venus.mdt";
+-- 
+2.53.0
+

@@ -1,0 +1,184 @@
+From 82dd7608ad7470cf5d6671f851f416d6997da199 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 21 Dec 2026 20:52:37 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: check the PON OCV against
+ QG's own V and I
+
+The coulomb counter starts from QG's S7 power-on OCV unless it disagrees
+by more than 10 points with an estimate from the loaded voltage. That
+estimate took ADC5 VBAT, one instant, and corrected it with the S2
+average current, the mean of the previous FIFO period (about 80 s). The
+two are from different moments: on doha_android #302 run p302v the boot
+load pulled VBAT to 4.20 V 23 s after boot while the S2 average still
+said -10 mA, so the estimate came out at 85 % and the start rejected a
+good PON OCV (4.338 V = 96 %; QG read 4.339 V without load at 2.6 s and
+ADC5 4.330 V at 95 s). Use the S2 average voltage instead, which covers
+the same FIFO period as the S2 average current. ADC5 VBAT stays in the
+start line for comparison.
+
+Also document why the S2 average lags after a load change (p302v: after
+a re-plug the last on-battery average was counted for another 70 s). It
+is the mean of the last full FIFO and changes once per FIFO, so the
+count lags by up to one FIFO period, but each average is integrated for
+about its own period and the total is right: over the whole run the
+count fell 75.0 mAh and the integral of the last single samples 74.9
+mAh. Downstream counts the same FIFO data with the same lag, so the
+count is left as it is.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 88 ++++++++++++++--------
+ 1 file changed, 55 insertions(+), 33 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index 1e048f8a4..5a74a9d03 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -290,12 +290,25 @@ static const struct {
+  * the S2 average current is integrated every CC_PERIOD (trapezoid, time
+  * from the monotonic clock, which stops in suspend: charge used in suspend
+  * is not counted, only corrected by the rest and S3 OCV re-anchors below).
++ * The S2 average is the mean of the last full FIFO (8 entries, about 80 s
++ * on doha) and changes once per FIFO, so the count lags the load by up to
++ * one FIFO period; each average is still integrated for about the length
++ * of its own period, so the total is right (#302 p302v: after a re-plug the
++ * last on-battery average was counted for another 70 s, -7.5 mAh, and the
++ * whole run's count, -75.0 mAh, matched the integral of the last single
++ * samples, -74.9 mAh). Downstream counts the same FIFO data, at FIFO done,
++ * with the same lag.
+  * Start: the S7 power-on OCV through the OCV table, unless it disagrees by
+- * more than CC_START_MAX_DIFF points with the VBAT estimate (it is from the
+- * last cold power-on, which a warm reboot doesn't renew). VBAT estimate:
+- * vbat - ibat x CC_R_MOHM, a constant resistance (guess from the ~80 mV
+- * sag at 0.5-1 A in #302 comment 12221). At rest on battery (no USB input,
+- * |avg I| and |last I| below CC_REST_UA for CC_REST_POLLS polls in a row)
++ * more than CC_START_MAX_DIFF points with the S2 estimate (it is from the
++ * last cold power-on, which a warm reboot doesn't renew). S2 estimate: the
++ * S2 average V and I, over the same FIFO period, avg V - avg I x CC_R_MOHM,
++ * a constant resistance (guess from the ~80 mV sag at 0.5-1 A in #302
++ * comment 12221). Not ADC5 VBAT: that is one instant, and the boot load
++ * comes in bursts the S2 average current of the previous 80 s doesn't show
++ * (p302v: VBAT 4.20 V "at -10 mA" 23 s after boot, against 4.33-4.34 V
++ * without load at 2.6 s and 95 s, so the PON OCV was wrongly rejected).
++ * At rest on battery (no USB input, |avg I| and |last I| below CC_REST_UA
++ * for CC_REST_POLLS polls in a row)
+  * VBAT is the OCV, and the count moves 1/CC_REST_DIV of the way to it per
+  * poll. Not with a USB input: while charging (CV taper) or paused after a
+  * charge VBAT is above the OCV. A new S3 good OCV (taken by QG after deep
+@@ -1156,16 +1169,24 @@ static int pmi632_qg_i_ok(struct pmi632_chg *chg, int raw, int *val)
+ 	return 0;
+ }
+ 
+-/* The S2 average voltage is valid too: the count starts only then */
+-static bool pmi632_qg_s2_v_ok(struct pmi632_chg *chg)
++/*
++ * The S2 average voltage, over the same FIFO period as the S2 average
++ * current. It must be valid too: the count starts only then. -EAGAIN if
++ * not ready.
++ */
++static int pmi632_qg_s2_uv(struct pmi632_chg *chg, int *uv)
+ {
+-	int raw, uv;
++	int raw, ret;
+ 
+-	if (pmi632_qg_read16(chg, QG_S2_NORMAL_AVG_V, false, &raw) ||
+-	    raw == (QG_RAW_INVALID & 0xffff))
+-		return false;
+-	uv = pmi632_qg_uv(raw);
+-	return uv >= QG_V_MIN_UV && uv <= QG_V_MAX_UV;
++	ret = pmi632_qg_read16(chg, QG_S2_NORMAL_AVG_V, false, &raw);
++	if (ret)
++		return ret;
++	if (raw == (QG_RAW_INVALID & 0xffff))
++		return -EAGAIN;
++	*uv = pmi632_qg_uv(raw);
++	if (*uv < QG_V_MIN_UV || *uv > QG_V_MAX_UV)
++		return -EAGAIN;
++	return 0;
+ }
+ 
+ /*
+@@ -1282,10 +1303,13 @@ static bool pmi632_uv_plausible(int uv)
+ 	return uv >= VBAT_PLAUSIBLE_MIN_UV && uv <= VBAT_PLAUSIBLE_MAX_UV;
+ }
+ 
+-/* Under lock. Sets cc_valid if there is a start point. */
+-static void pmi632_cc_start(struct pmi632_chg *chg, int ua)
++/*
++ * Under lock. Sets cc_valid. avg_uv and ua are the S2 averages, both
++ * valid (see pmi632_cc_update()).
++ */
++static void pmi632_cc_start(struct pmi632_chg *chg, int avg_uv, int ua)
+ {
+-	int raw, pon_uv = 0, pon_pct = -1, vbat, est_uv, est_pct = -1, pct;
++	int raw, pon_uv = 0, pon_pct = -1, vbat = 0, est_uv, est_pct, pct;
+ 
+ 	if (!chg->cc_started &&
+ 	    !pmi632_qg_read16(chg, QG_S7_PON_OCV_V, false, &raw) &&
+@@ -1293,21 +1317,19 @@ static void pmi632_cc_start(struct pmi632_chg *chg, int ua)
+ 		pon_uv = pmi632_qg_uv(raw);
+ 		pon_pct = pmi632_capacity(pon_uv);
+ 	}
+-	if (!pmi632_iio(chg->vbat, &vbat) && pmi632_uv_plausible(vbat)) {
+-		/* ua < 0 while discharging: the OCV is above VBAT */
+-		est_uv = vbat - (int)div_s64((s64)ua * CC_R_MOHM, 1000);
+-		est_pct = pmi632_capacity(est_uv);
+-	}
+-	if (pon_pct >= 0 &&
+-	    (est_pct < 0 || abs(pon_pct - est_pct) <= CC_START_MAX_DIFF))
++	/* ua < 0 while discharging: the OCV is above the loaded voltage */
++	est_uv = avg_uv - (int)div_s64((s64)ua * CC_R_MOHM, 1000);
++	est_pct = pmi632_capacity(est_uv);
++	if (pon_pct >= 0 && abs(pon_pct - est_pct) <= CC_START_MAX_DIFF)
+ 		pct = pon_pct;
+-	else if (est_pct >= 0)
+-		pct = est_pct;
+ 	else
+-		return;
++		pct = est_pct;
+ 
+-	dev_info(chg->dev, "coulomb counter starts at %d %% (PON OCV %d uV = %d %%, VBAT %d uV at %d uA = %d %%)\n",
+-		 pct, pon_uv, pon_pct, est_pct >= 0 ? vbat : 0, ua, est_pct);
++	/* ADC5 VBAT for the log only, as a cross-check of QG's voltage scale */
++	if (pmi632_iio(chg->vbat, &vbat))
++		vbat = 0;
++	dev_info(chg->dev, "coulomb counter starts at %d %% (PON OCV %d uV = %d %%, S2 avg %d uV at %d uA = %d %%, VBAT %d uV)\n",
++		 pct, pon_uv, pon_pct, avg_uv, ua, est_pct, vbat);
+ 	chg->cc_nah = pmi632_cc_nah(pct);
+ 	chg->cc_valid = true;
+ 	chg->cc_started = true;
+@@ -1335,7 +1357,7 @@ static void pmi632_cc_start(struct pmi632_chg *chg, int ua)
+ static void pmi632_cc_update(struct pmi632_chg *chg)
+ {
+ 	s64 now = ktime_get_ns(), dt_ms, target;
+-	int ua, last_ua, raw, uv, ret, status;
++	int ua, last_ua, avg_uv = 0, raw, uv, ret, status;
+ 	bool hold;
+ 
+ 	if (!chg->qg_na_per_lsb)
+@@ -1344,18 +1366,18 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 	if (!ret)
+ 		ret = pmi632_qg_get(chg, POWER_SUPPLY_PROP_CURRENT_NOW, &last_ua);
+ 
+-	if (!ret && !pmi632_qg_s2_v_ok(chg))
+-		ret = -EAGAIN;
++	if (!ret)
++		ret = pmi632_qg_s2_uv(chg, &avg_uv);
+ 
+ 	mutex_lock(&chg->lock);
+ 	if (!chg->cc_valid) {
+ 		/*
+-		 * Start only from a valid S2 sample (no PON-vs-VBAT check on
++		 * Start only from a valid S2 sample (no PON-vs-S2 check on
+ 		 * 0x8000); until then the level is the VBAT estimate.
+ 		 */
+ 		if (ret)
+ 			goto out;
+-		pmi632_cc_start(chg, ua);
++		pmi632_cc_start(chg, avg_uv, ua);
+ 		goto stamp;
+ 	}
+ 
+-- 
+2.53.0
+

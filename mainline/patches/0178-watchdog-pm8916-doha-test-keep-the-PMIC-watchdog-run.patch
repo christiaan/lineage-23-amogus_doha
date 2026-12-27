@@ -1,0 +1,339 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 16 Dec 2026 17:49:49 +0000
+Subject: [PATCH] watchdog: pm8916: doha test: keep the PMIC watchdog running
+ in suspend
+
+The deep sleep patches after this one (doha #232) let the SoC sleep in a
+way where a missing wakeup pin means it never wakes: no CPU timer, the
+RTC only through one MPM pin, and the APSS watchdog stopped in suspend.
+The PMIC has its own watchdog, which resets the phone without any help
+from the SoC. Mainline's pm8916 driver handles it, and 4.14's
+qpnp-power-on.c uses the same registers (0x54-0x58) for PM6125, so add
+the node. Its bark interrupt is PON bit 6 as on pm8916 (the binding
+requires it); the driver doesn't enable it for wake, so it is masked in
+suspend and isn't one more wake source.
+
+The driver switches it off in suspend, so add keep_in_suspend=<seconds>:
+armed on the way into suspend, off again on resume. 0, the default,
+keeps today's behaviour. So that a first run can't leave the phone in a
+reset loop:
+- a failure part way through arming stops it and puts the timers back
+  before failing the suspend (resume isn't called after a failed suspend);
+- a panic or an emergency restart while armed disarms it first, so the
+  boot loader, which doesn't pet it, doesn't inherit it;
+- only system suspend arms it: hibernation's freeze/poweroff still stop
+  it as before (no more SIMPLE_DEV_PM_OPS, which mapped those to
+  suspend).
+
+watchdogd opens /dev/watchdog, i.e. whichever watchdog registers first,
+and must keep feeding the APSS one; aliases pin that to watchdog0 and the
+PMIC one to watchdog1, which nobody opens.
+
+Untested on hardware (doha #232): builds without warnings (W=1).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/pm6125.dtsi          |  15 ++
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    |   3 +
+ arch/arm64/boot/dts/qcom/sm6125.dtsi          |   2 +-
+ drivers/watchdog/pm8916_wdt.c                 | 199 ++++++++++++++++--
+ 4 files changed, 195 insertions(+), 24 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/pm6125.dtsi b/arch/arm64/boot/dts/qcom/pm6125.dtsi
+index cb067adb7..7a79eba03 100644
+--- a/arch/arm64/boot/dts/qcom/pm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/pm6125.dtsi
+@@ -65,6 +65,21 @@ pon_resin: resin {
+ 				bias-pull-up;
+ 				status = "disabled";
+ 			};
++
++			/*
++			 * PMIC_WD_BARK is bit 6 of the PON interrupts, as on
++			 * pm8916 (downstream qpnp-power-on calls it
++			 * "pmic-wd-bark"; PM6125's downstream DT leaves it
++			 * out). Not a wake source: the driver doesn't enable
++			 * it for wake, so it's masked in suspend.
++			 * Not watchdog0 (see the board's aliases), so that
++			 * watchdogd keeps feeding the APSS one.
++			 */
++			pm6125_wdt: watchdog {
++				compatible = "qcom,pm8916-wdt";
++				interrupts = <0x0 0x8 6 IRQ_TYPE_EDGE_RISING>;
++				timeout-sec = <60>;
++			};
+ 		};
+ 
+ 		pm6125_temp: temp-alarm@2400 {
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index a5557383f..7eef834f6 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -41,6 +41,9 @@ / {
+ 	aliases {
+ 		serial0 = &uart4;
+ 		serial1 = &uart9;
++		/* watchdogd opens /dev/watchdog, i.e. watchdog0 */
++		watchdog0 = &apss_wdt;
++		watchdog1 = &pm6125_wdt;
+ 	};
+ 
+ 	chosen {
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 48f7928f1..380cf321b 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -3279,7 +3279,7 @@ wifi: wifi@c800000 {
+ 			status = "disabled";
+ 		};
+ 
+-		watchdog@f017000 {
++		apss_wdt: watchdog@f017000 {
+ 			compatible = "qcom,apss-wdt-sm6125", "qcom,kpss-wdt";
+ 			reg = <0x0 0x0f017000 0x0 0x1000>;
+ 			clocks = <&sleep_clk>;
+diff --git a/drivers/watchdog/pm8916_wdt.c b/drivers/watchdog/pm8916_wdt.c
+index 16778c67d..8410784b0 100644
+--- a/drivers/watchdog/pm8916_wdt.c
++++ b/drivers/watchdog/pm8916_wdt.c
+@@ -3,9 +3,12 @@
+ #include <linux/interrupt.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/notifier.h>
+ #include <linux/of.h>
++#include <linux/panic_notifier.h>
+ #include <linux/property.h>
+ #include <linux/platform_device.h>
++#include <linux/reboot.h>
+ #include <linux/regmap.h>
+ #include <linux/watchdog.h>
+ 
+@@ -36,10 +39,23 @@
+ #define PM8916_WDT_MIN_TIMEOUT		1
+ #define PM8916_WDT_MAX_TIMEOUT		127
+ 
++/*
++ * doha #232 test: keep the PMIC watchdog counting through system suspend. It
++ * doesn't need the SoC, so it resets a phone that never wakes up. A suspend
++ * longer than keep_in_suspend seconds then ends in a reset too.
++ */
++static unsigned int keep_in_suspend;
++module_param(keep_in_suspend, uint, 0644);
++MODULE_PARM_DESC(keep_in_suspend,
++		 "Reset the phone if one suspend lasts longer than this many seconds (max 127, 0: off)");
++
+ struct pm8916_wdt {
+ 	struct regmap *regmap;
+ 	struct watchdog_device wdev;
+ 	u32 baseaddr;
++	bool kept;	/* left running for suspend */
++	struct notifier_block panic_nb;
++	struct notifier_block restart_nb;
+ };
+ 
+ static int pm8916_wdt_start(struct watchdog_device *wdev)
+@@ -128,6 +144,149 @@ static const struct watchdog_info pm8916_wdt_pt_ident = {
+ 	.identity = "QCOM PM8916 PON WDT",
+ };
+ 
++/* What the driver did before keep_in_suspend: stop it, the core can't ping */
++static int pm8916_wdt_stop_for_sleep(struct device *dev)
++{
++	struct pm8916_wdt *wdt = dev_get_drvdata(dev);
++
++	if (watchdog_active(&wdt->wdev))
++		return pm8916_wdt_stop(&wdt->wdev);
++
++	return 0;
++}
++
++static int pm8916_wdt_start_after_sleep(struct device *dev)
++{
++	struct pm8916_wdt *wdt = dev_get_drvdata(dev);
++
++	if (watchdog_active(&wdt->wdev))
++		return pm8916_wdt_start(&wdt->wdev);
++
++	return 0;
++}
++
++/*
++ * Undo the suspend arming: stop it, put back the timers userspace set, and
++ * start it again only if someone has it open. Called on resume, on a failed
++ * arming, and on panic or restart while armed, so that a phone that panics
++ * or restarts in the middle of a suspend doesn't carry an armed PMIC
++ * watchdog into the bootloader (which doesn't pet it).
++ */
++static int pm8916_wdt_disarm(struct pm8916_wdt *wdt)
++{
++	int err, ret;
++
++	if (!wdt->kept)
++		return 0;
++	wdt->kept = false;
++
++	ret = pm8916_wdt_stop(&wdt->wdev);
++	err = pm8916_wdt_configure_timers(&wdt->wdev);
++	if (!ret)
++		ret = err;
++	err = pm8916_wdt_ping(&wdt->wdev);
++	if (!ret)
++		ret = err;
++	if (watchdog_active(&wdt->wdev)) {
++		err = pm8916_wdt_start(&wdt->wdev);
++		if (!ret)
++			ret = err;
++	}
++
++	return ret;
++}
++
++static int pm8916_wdt_suspend(struct device *dev)
++{
++	struct pm8916_wdt *wdt = dev_get_drvdata(dev);
++	unsigned int keep = min_t(unsigned int, READ_ONCE(keep_in_suspend),
++				  PM8916_WDT_MAX_TIMEOUT);
++	int err;
++
++	if (!keep)
++		return pm8916_wdt_stop_for_sleep(dev);
++
++	/* From the first write on, a failure must not leave it armed */
++	wdt->kept = true;
++	err = regmap_write(wdt->regmap,
++			   wdt->baseaddr + PON_PMIC_WD_RESET_S1_TIMER, keep);
++	if (!err)
++		err = regmap_write(wdt->regmap,
++				   wdt->baseaddr + PON_PMIC_WD_RESET_S2_TIMER, 0);
++	if (!err)
++		err = pm8916_wdt_ping(&wdt->wdev);
++	if (!err)
++		err = pm8916_wdt_start(&wdt->wdev);
++	if (err) {
++		/*
++		 * Without the net, don't go to sleep. The PM core doesn't
++		 * call resume for a device whose suspend failed, so put it
++		 * back here.
++		 */
++		dev_err(dev, "arming for suspend failed: %d\n", err);
++		pm8916_wdt_disarm(wdt);
++		return err;
++	}
++
++	dev_info(dev, "armed for suspend, %u s\n", keep);
++	return 0;
++}
++
++static int pm8916_wdt_resume(struct device *dev)
++{
++	struct pm8916_wdt *wdt = dev_get_drvdata(dev);
++
++	if (wdt->kept)
++		return pm8916_wdt_disarm(wdt);
++
++	return pm8916_wdt_start_after_sleep(dev);
++}
++
++/*
++ * kept is only set between our suspend and resume, so these only touch the
++ * PMIC when a panic or an emergency restart comes in that window. Best
++ * effort: the SPMI regmap lock is a mutex, taken here in atomic context,
++ * but by then no other user of this PMIC's regmap should be running.
++ */
++static int pm8916_wdt_panic(struct notifier_block *nb, unsigned long action,
++			    void *data)
++{
++	struct pm8916_wdt *wdt = container_of(nb, struct pm8916_wdt, panic_nb);
++
++	pm8916_wdt_disarm(wdt);
++	return NOTIFY_DONE;
++}
++
++static int pm8916_wdt_restart(struct notifier_block *nb, unsigned long action,
++			      void *data)
++{
++	struct pm8916_wdt *wdt = container_of(nb, struct pm8916_wdt, restart_nb);
++
++	pm8916_wdt_disarm(wdt);
++	return NOTIFY_DONE;
++}
++
++static void pm8916_wdt_unregister_notifiers(void *data)
++{
++	struct pm8916_wdt *wdt = data;
++
++	unregister_restart_handler(&wdt->restart_nb);
++	atomic_notifier_chain_unregister(&panic_notifier_list, &wdt->panic_nb);
++}
++
++/*
++ * Only system suspend keeps it running. Hibernation's freeze and poweroff
++ * stop it as before: a hibernated or powered-off phone must not be reset.
++ */
++static const struct dev_pm_ops pm8916_wdt_pm_ops = {
++	.suspend = pm8916_wdt_suspend,
++	.resume = pm8916_wdt_resume,
++	.freeze = pm8916_wdt_stop_for_sleep,
++	.thaw = pm8916_wdt_start_after_sleep,
++	.poweroff = pm8916_wdt_stop_for_sleep,
++	.restore = pm8916_wdt_start_after_sleep,
++};
++
+ static const struct watchdog_ops pm8916_wdt_ops = {
+ 	.owner = THIS_MODULE,
+ 	.start = pm8916_wdt_start,
+@@ -230,32 +389,26 @@ static int pm8916_wdt_probe(struct platform_device *pdev)
+ 	watchdog_init_timeout(&wdt->wdev, 0, dev);
+ 	pm8916_wdt_configure_timers(&wdt->wdev);
+ 
+-	return devm_watchdog_register_device(dev, &wdt->wdev);
+-}
+-
+-static int pm8916_wdt_suspend(struct device *dev)
+-{
+-	struct pm8916_wdt *wdt = dev_get_drvdata(dev);
+-
+-	if (watchdog_active(&wdt->wdev))
+-		return pm8916_wdt_stop(&wdt->wdev);
+-
+-	return 0;
+-}
+-
+-static int pm8916_wdt_resume(struct device *dev)
+-{
+-	struct pm8916_wdt *wdt = dev_get_drvdata(dev);
+-
+-	if (watchdog_active(&wdt->wdev))
+-		return pm8916_wdt_start(&wdt->wdev);
++	/*
++	 * doha #232: never leave the suspend arming on past a panic or an
++	 * emergency restart (a normal reboot or power-off can't start while a
++	 * suspend holds system_transition_mutex). Plain notifier chains: the
++	 * sys-off API wants unique priorities, and a clash would fail probe.
++	 * Restart priority 255 runs before the handlers that do the restart.
++	 */
++	wdt->panic_nb.notifier_call = pm8916_wdt_panic;
++	wdt->panic_nb.priority = INT_MAX;
++	atomic_notifier_chain_register(&panic_notifier_list, &wdt->panic_nb);
++	wdt->restart_nb.notifier_call = pm8916_wdt_restart;
++	wdt->restart_nb.priority = 255;
++	register_restart_handler(&wdt->restart_nb);
++	err = devm_add_action_or_reset(dev, pm8916_wdt_unregister_notifiers, wdt);
++	if (err)
++		return err;
+ 
+-	return 0;
++	return devm_watchdog_register_device(dev, &wdt->wdev);
+ }
+ 
+-static DEFINE_SIMPLE_DEV_PM_OPS(pm8916_wdt_pm_ops, pm8916_wdt_suspend,
+-			 pm8916_wdt_resume);
+-
+ static const struct of_device_id pm8916_wdt_id_table[] = {
+ 	{ .compatible = "qcom,pm8916-wdt" },
+ 	{ }
+-- 
+2.53.0
+

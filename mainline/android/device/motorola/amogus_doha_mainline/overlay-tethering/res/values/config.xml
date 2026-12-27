@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The gadget's ncm function is named ncm0 by init.doha.rc (not usb0,
+         which "usb\\d" in config_tether_usb_regexs would claim as plain USB
+         tethering before the NCM type is tried). -->
+    <string-array name="config_tether_ncm_regexs" translatable="false">
+        <item>"ncm\\d"</item>
+    </string-array>
+</resources>

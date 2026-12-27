@@ -10,18 +10,18 @@ each VFE, so when a VFE is already on, the reset overwrites its pointer and
 then clears it. The last vfe_put() passes NULL to device_link_del(), which
 dereferences it.
 
-That happens when the VFE is powered before the ISPIF: always with CSID0 and
-CSID1, as csid_set_power() powers the VFE of the same number first, and with
-any CSID when another video node of the VFE streams.
+That happens when the VFE is powered before the ISPIF: always with CSID0
+and CSID1, as csid_set_power() powers the VFE of the same number first, and
+with any CSID when another video node of the VFE streams.
 
-Count the users and only add and delete the link for the first and last one.
-The VFE and the ISPIF each have a power lock of their own, so the count gets
-a lock too. Also give the domains back when ispif_reset() fails, as a leaked
-user would now keep them on for good.
+Count the users and only add and delete the link for the first and last
+one. The VFE and the ISPIF each have a power lock of their own, so the
+count gets a lock too. Also give the domains back when ispif_reset() fails,
+as a leaked user would now keep them on for good.
 
-Found by review; the old code was not run in this state. Tested on the Motorola
-Moto G8 Plus (SM6125): a second line of VFE0 or VFE1 streams while the front
-camera starts and stops, and the domains are off at the end.
+Found by review; the old code was not run in this state. Tested on the
+Motorola Moto G8 Plus (SM6125): a second line of VFE0 or VFE1 streams while
+the front camera starts and stops, and the domains are off at the end.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---

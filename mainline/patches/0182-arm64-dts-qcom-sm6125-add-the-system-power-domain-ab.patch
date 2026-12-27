@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 19 Dec 2026 15:21:07 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125: add the system power domain above
+ the clusters
+
+Add a power domain above both CPU clusters, with the MPM as its parent:
+when the last CPU goes down in suspend, the MPM driver tells the RPM. The
+domain has no idle state yet, so TZ still gets the cluster state it gets
+today; this tests the mailbox and the RPM's answer on their own.
+
+It's marked qcom,suspend-only, so it stays on unless the kernel parameter
+cpuidle_psci_domain.system_sleep is 1 or more (previous patch).
+
+Untested on hardware (doha #232): builds without warnings.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 8c8ff6c24..66aa3146a 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -462,13 +462,25 @@ cpu_pd7: power-domain-cpu7 {
+ 
+ 		cluster_0_pd: power-domain-cpu-cluster0 {
+ 			#power-domain-cells = <0>;
++			power-domains = <&system_pd>;
+ 			domain-idle-states = <&cluster_0_sleep_0>, <&cluster_0_sleep_1>;
+ 		};
+ 
+ 		cluster_1_pd: power-domain-cpu-cluster1 {
+ 			#power-domain-cells = <0>;
++			power-domains = <&system_pd>;
+ 			domain-idle-states = <&cluster_1_sleep_0>, <&cluster_1_sleep_1>;
+ 		};
++
++		/*
++		 * Both clusters. No idle state of its own yet: going "off" only
++		 * makes the MPM driver tell the RPM.
++		 */
++		system_pd: power-domain-system {
++			#power-domain-cells = <0>;
++			power-domains = <&mpm>;
++			qcom,suspend-only;
++		};
+ 	};
+ 
+ 	rpm-master-stats {
+-- 
+2.53.0
+

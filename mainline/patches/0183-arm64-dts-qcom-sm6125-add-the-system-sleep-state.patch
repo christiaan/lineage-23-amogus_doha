@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 16 Dec 2026 17:49:49 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125: add the system sleep state
+
+4.14's "system-pc" (trinket-pm.dtsi): the whole APSS off, GIC and timers
+included, after which the RPM may shut down XO and lower CX and MX: the
+point of doha #232. From there a wakeup source without an MPM pin
+doesn't wake the phone, so it's only entered with
+cpuidle_psci_domain.system_sleep=2, in suspend.
+
+The parameter follows 4.14's rule (lpm-levels.c, psci_enter_sleep()),
+which gave the working cluster values in the same file: is_reset << 30 |
+affinity level 2 << 24 | system 3 << 8 | cluster 4 << 4 | CPU 3. This
+value itself hasn't been tried. genpd only powers the domain off when
+both clusters are in their deepest state, so the cluster part (PC) holds.
+
+Untested on hardware (doha #232): builds without warnings.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 19 +++++++++++++++----
+ 1 file changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 66aa3146a..b3f67bbdb 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -289,6 +289,19 @@ cluster_1_sleep_1: cluster-sleep-1-1 {
+ 				exit-latency-us = <1654>;
+ 				min-residency-us = <8094>;
+ 			};
++
++			system_sleep: domain-sleep {
++				/*
++				 * System power collapse, both clusters in power
++				 * collapse: is_reset << 30 | affinity level 2 << 24 |
++				 * system 3 << 8 | cluster 4 << 4 | CPU 3
++				 */
++				compatible = "domain-idle-state";
++				arm,psci-suspend-param = <0x42000343>;
++				entry-latency-us = <10831>;
++				exit-latency-us = <4506>;
++				min-residency-us = <15338>;
++			};
+ 		};
+ 	};
+ 
+@@ -472,13 +485,11 @@ cluster_1_pd: power-domain-cpu-cluster1 {
+ 			domain-idle-states = <&cluster_1_sleep_0>, <&cluster_1_sleep_1>;
+ 		};
+ 
+-		/*
+-		 * Both clusters. No idle state of its own yet: going "off" only
+-		 * makes the MPM driver tell the RPM.
+-		 */
++		/* Both clusters; the MPM driver tells the RPM when it goes off */
+ 		system_pd: power-domain-system {
+ 			#power-domain-cells = <0>;
+ 			power-domains = <&mpm>;
++			domain-idle-states = <&system_sleep>;
+ 			qcom,suspend-only;
+ 		};
+ 	};
+-- 
+2.53.0
+

@@ -22,6 +22,7 @@
  */
 #define LOG_TAG "doha_btaddr"
 
+#include <ctype.h>
 #include <errno.h>
 #include <poll.h>
 #include <stdint.h>
@@ -61,19 +62,27 @@ static int64_t now_ms(void) {
 }
 
 /* "AA:BB:CC:DD:EE:FF" -> a[] little endian (a[5] = AA), as the kernel
- * wants it. Returns 0 if valid and not all zero. */
+ * wants it. Returns 0 if valid, -1 if not: exactly 17 characters, hex
+ * digits and colons only (sscanf's %x would take a leading space or sign,
+ * and a CR/LF or trailing text would shift the length), not all zero,
+ * not broadcast, and not a multicast address (low bit of the first byte:
+* a public device address is unicast). */
 static int parse_addr(const char* s, uint8_t a[6]) {
     unsigned int b[6];
-    int n = -1, i, nonzero = 0;
+    int n = -1, i;
 
-    if (sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x%n", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &n) != 6 ||
-        n != 17 || s[17] != '\0')
-        return -1;
-    for (i = 0; i < 6; i++) {
-        a[5 - i] = (uint8_t)b[i];
-        nonzero |= b[i];
+    if (strlen(s) != 17) return -1;
+    for (i = 0; i < 17; i++) {
+        if (i % 3 == 2 ? s[i] != ':' : !isxdigit((unsigned char)s[i])) return -1;
     }
-    return nonzero ? 0 : -1;
+    if (sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x%n", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &n) !=
+                6 ||
+        n != 17)
+        return -1;
+    for (i = 0; i < 6; i++) a[5 - i] = (uint8_t)b[i];
+    /* all-zero is refused; the multicast bit is not checked: a BD_ADDR has none, and
+     * neither the kernel, LineageOS nor initramfs init.c refuse it (review of PR 855) */
+    return (b[0] | b[1] | b[2] | b[3] | b[4] | b[5]) ? 0 : -1;
 }
 
 /*
@@ -82,11 +91,13 @@ static int parse_addr(const char* s, uint8_t a[6]) {
  * Other events on the socket (index added/removed, ...) are skipped.
  */
 static int mgmt(int s, uint16_t op, uint16_t index, const void* p, int plen, uint8_t* rsp,
-                int rsplen) {
+                int rsplen, int* got) {
     uint8_t b[512];
     int64_t end = now_ms() + 3000;
     int n;
 
+    if (got) *got = 0;
+    if (plen < 0 || plen > (int)sizeof(b) - 6) return -EINVAL;
     b[0] = op & 0xff;
     b[1] = op >> 8;
     b[2] = index & 0xff;
@@ -105,26 +116,37 @@ static int mgmt(int s, uint16_t op, uint16_t index, const void* p, int plen, uin
         if (n < 0 && errno != EINTR) return -errno;
         if (n <= 0) continue;
         n = read(s, b, sizeof(b));
+        if (n < 0 && errno != EINTR && errno != EAGAIN) return -errno; /* no busy loop */
         if (n < 9) continue;
         ev = b[0] | b[1] << 8;
         eidx = b[2] | b[3] << 8;
         eop = b[6] | b[7] << 8;
         if ((ev != MGMT_EV_CMD_COMPLETE && ev != MGMT_EV_CMD_STATUS) || eidx != index || eop != op)
             continue;
-        if (rsp && n > 9) memcpy(rsp, b + 9, n - 9 < rsplen ? n - 9 : rsplen);
+        /* b[4..5] is the event's parameter length: it must fit what we read */
+        if ((b[4] | b[5] << 8) != n - 6) continue;
+        if (rsp && n > 9) {
+            int c = n - 9 < rsplen ? n - 9 : rsplen;
+            memcpy(rsp, b + 9, c);
+            if (got) *got = c;
+        }
         return b[8];
     }
 }
 
-/* Lowest controller index in a READ_(UNCONF_)INDEX_LIST reply, -1 if none. */
+/* Lowest controller index in a READ_(UNCONF_)INDEX_LIST reply, -1 if none,
+ * -2 if the command itself failed (timeout, error status). */
 static int first_index(int s, uint16_t op) {
     uint8_t rsp[2 + 2 * 16] = {0};
-    int r = mgmt(s, op, MGMT_INDEX_NONE, NULL, 0, rsp, sizeof(rsp));
+    int got = 0;
+    int r = mgmt(s, op, MGMT_INDEX_NONE, NULL, 0, rsp, sizeof(rsp), &got);
     int i, count, best = -1;
 
-    if (r) return -1;
+    if (r) return -2;
+    if (got < 2) return -1;
     count = rsp[0] | rsp[1] << 8;
-    for (i = 0; i < count && i < 16; i++) {
+    /* only entries that were in the reply: the rest of rsp is zeros */
+    for (i = 0; i < count && i < 16 && 2 + 2 * i + 2 <= got; i++) {
         int idx = rsp[2 + 2 * i] | rsp[3 + 2 * i] << 8;
         if (best < 0 || idx < best) best = idx;
     }
@@ -179,7 +201,7 @@ int main(int argc, char** argv) {
         usleep(500 * 1000);
     }
 
-    r = mgmt(s, MGMT_OP_SET_PUBLIC_ADDRESS, (uint16_t)idx, addr, sizeof(addr), NULL, 0);
+    r = mgmt(s, MGMT_OP_SET_PUBLIC_ADDRESS, (uint16_t)idx, addr, sizeof(addr), NULL, 0, NULL);
     if (r) {
         ALOGE("hci%d: set public address failed: %d", idx, r);
         close(s);
@@ -189,7 +211,9 @@ int main(int argc, char** argv) {
      * (another firmware download, ~0.5 s) and then lists it as configured. */
     while (now_ms() < end && first_index(s, MGMT_OP_READ_UNCONF_INDEX_LIST) == idx)
         usleep(200 * 1000);
-    if (first_index(s, MGMT_OP_READ_UNCONF_INDEX_LIST) == idx) {
+    /* a failed command (-2) is not "configured" either */
+    r = first_index(s, MGMT_OP_READ_UNCONF_INDEX_LIST);
+    if (r == idx || r == -2) {
         ALOGE("hci%d: public address set, but the controller is still unconfigured", idx);
         close(s);
         return 1;

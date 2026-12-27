@@ -1,0 +1,46 @@
+Enabled Profile Services:
+  GATT
+  A2DP
+  AVRCP
+  BATTERY
+  HEADSET
+  HEARING_AID
+  HID_HOST
+  OPP
+  PAN
+
+
+Profile: A2dpService
+  mActiveDevice: null
+  mMaxConnectedAudioDevices: 5
+  codecConfigPriorities:
+    SBC: 1001
+    AAC: 2001
+    aptX: 3001
+    aptX HD: 4001
+    LDAC: 5001
+    Opus: 1501
+    UNKNOWN CODEC(7): 5002
+  mA2dpOffloadEnabled: false
+
+Profile: AvrcpTargetService
+  AVRCP version: 1.6
+  List of MediaControllers: size=0
+  List of Browsers: size=0
+Profile: BatteryService
+
+Profile: HeadsetService
+  mMaxHeadsetConnections: 5
+
+Profile: HearingAidService
+
+Profile: HidHostService
+  mInputDevices:
+
+Profile: BluetoothOppService
+
+Profile: PanService
+  mMaxPanDevices: 5
+
+Profile: GattService
+  Registered App:

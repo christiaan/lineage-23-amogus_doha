@@ -1,0 +1,80 @@
+From 7b3691f89eaf44e512fe34f78bfb0b8962e26307 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 06:40:07 +0000
+Subject: [PATCH] soc: qcom: doha-variant: add a doha.panel=tianma|ds override
+
+The Himax unit is only ever tested with fastboot boot, and the selector
+depends on the boot loader's panel name having reached the mainline DTB
+or command line, which was never checked on mainline for the DS unit.
+If neither source is there the DT default (Tianma) leaves that phone
+with a black screen and the wrong touch node. A command-line override
+lets a test force the DS variant without rebuilding the DTB; without it
+nothing changes.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ drivers/soc/qcom/motorola-doha-variant.c | 34 ++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/drivers/soc/qcom/motorola-doha-variant.c b/drivers/soc/qcom/motorola-doha-variant.c
+index 2453be05a..bc0e0cb32 100644
+--- a/drivers/soc/qcom/motorola-doha-variant.c
++++ b/drivers/soc/qcom/motorola-doha-variant.c
+@@ -55,6 +55,24 @@ static const struct doha_variant doha_variants[] __initconst = {
+ 	},
+ };
+ 
++/*
++ * doha.panel=tianma|ds on the command line overrides what the boot loader
++ * reports. It is for a unit whose boot loader gives neither answer (or a
++ * wrong one): a `fastboot boot` test of the DS variant can force it without
++ * rebuilding the DTB.
++ */
++static char doha_panel_override[8] __initdata;
++
++static int __init doha_panel_setup(char *str)
++{
++	if (!str)
++		return 0;
++
++	strscpy(doha_panel_override, str, sizeof(doha_panel_override));
++	return 0;
++}
++early_param("doha.panel", doha_panel_setup);
++
+ /* Applied once and never reverted, so it lives as long as the system. */
+ static struct of_changeset doha_variant_ocs;
+ 
+@@ -267,6 +285,21 @@ static int __init doha_variant_init(void)
+ 	by_chosen = doha_variant_by_chosen(chosen_name);
+ 	by_cmdline = doha_variant_by_display(display);
+ 
++	if (doha_panel_override[0]) {
++		v = !strcmp(doha_panel_override, "ds") ? &doha_variants[1] :
++		    !strcmp(doha_panel_override, "tianma") ? &doha_variants[0] : NULL;
++		if (!v) {
++			pr_warn("ignoring doha.panel=\"%s\" (use tianma or ds)\n",
++				doha_panel_override);
++			goto reported;
++		}
++		source = "doha.panel";
++		raw = doha_panel_override;
++		if ((by_chosen && by_chosen != v) || (by_cmdline && by_cmdline != v))
++			pr_warn("doha.panel overrides the boot loader's panel\n");
++		goto apply;
++	}
++reported:
+ 	if (by_chosen) {
+ 		v = by_chosen;
+ 		source = "/chosen/mmi,panel_name";
+@@ -290,6 +323,7 @@ static int __init doha_variant_init(void)
+ 		pr_warn("boot loader disagrees: msm_drm.dsi_display0 \"%s\" is %s\n",
+ 			display, by_cmdline->name);
+ 
++apply:
+ 	ret = doha_variant_apply(v);
+ 	if (ret) {
+ 		pr_err("%s panel from %s \"%s\", but the DT could not be changed (%d), keeping the DT default %s\n",
+-- 
+2.53.0
+

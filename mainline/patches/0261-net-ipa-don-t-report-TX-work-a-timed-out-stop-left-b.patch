@@ -1,0 +1,282 @@
+From fbbc6b805c0cf2d7852f4215a2f8475513d8d040 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 25 Dec 2026 20:23:26 +0000
+Subject: [PATCH] net: ipa: don't report TX work a timed-out stop left behind
+
+With the channel quiesce bounded (two patches back), a stop can now
+return while the channel's last TX transaction is still pending. On the
+modem path that is the likely case on doha: the IMS PDN keeps rmnet_ipa0
+up with traffic queued toward the modem, and when the modem stops or
+crashes ipa_modem_stop() -> ipa_stop() -> gsi_channel_stop() waits for
+that transaction. Before the bound this wait never ended; after it, two
+things could go wrong when the transaction completes late:
+
+- The GSI TX counters are cumulative per channel, and the completion
+  reports the bytes to whatever netdev the endpoint has then. After a
+  modem restart that is a new netdev whose BQL never queued them, and
+  dql_completed() BUGs; after "ip link set down/up" the same netdev
+  would keep stale in-flight bytes.
+- If the GSI stop command fails too, NAPI stays enabled, and a late
+  completion could read endpoint->netdev while ipa_modem_stop() frees
+  it (it cleared the pointers only after unregister_netdev()).
+
+So, when a non-suspend stop of a TX channel times out, record the
+channel's queued counts as abandoned. The completion path (NAPI, the
+only writer of the completed counts) skips abandoned transactions and
+counts later ones from the abandon point. The transaction itself still
+completes and is freed normally (or cancelled by a channel reset). After
+a suspend nothing is abandoned: the same netdev resumes, so a late
+completion is reported where it was queued. ipa_open() resets the BQL
+state, so a reopened netdev doesn't keep the abandoned bytes in flight.
+And ipa_modem_stop() clears the endpoints' netdev pointers before
+unregister_netdev(), whose synchronize_net() then guarantees no NAPI
+poll still holds the old pointer when free_netdev() runs.
+
+None of this changes the normal path: a quiesce that completes abandons
+nothing, and resetting an empty BQL state on open is a no-op.
+
+Refs #252, #87
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/ipa/gsi.c          | 42 +++++++++++++++++++++++++++++++---
+ drivers/net/ipa/gsi.h          |  2 ++
+ drivers/net/ipa/ipa_endpoint.c | 10 ++++----
+ drivers/net/ipa/ipa_gsi.c      | 12 ++++++----
+ drivers/net/ipa/ipa_modem.c    | 22 +++++++++++++-----
+ 5 files changed, 71 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/net/ipa/gsi.c b/drivers/net/ipa/gsi.c
+index 07587f7d6..58a047337 100644
+--- a/drivers/net/ipa/gsi.c
++++ b/drivers/net/ipa/gsi.c
+@@ -806,8 +806,23 @@ static struct gsi_trans *gsi_channel_trans_last(struct gsi_channel *channel)
+ 	return trans;
+ }
+ 
++/* A (non-suspend) stop of a TX channel gave up waiting for its last
++ * transaction.  What was reported queued to the network stack so far
++ * may complete late, after the network device has been stopped, reset
++ * or replaced (modem restart).  Reporting it then would hand BQL bytes
++ * it never queued (dql_completed() BUG), so mark it abandoned: the
++ * completion path skips it and counts later transactions from here.
++ * Written here, read (and acted on) only in the NAPI completion path.
++ */
++static void gsi_channel_tx_abandon(struct gsi_channel *channel)
++{
++	WRITE_ONCE(channel->abandon_byte_count, channel->queued_byte_count);
++	smp_wmb();	/* Pairs with smp_rmb() in gsi_trans_tx_completed() */
++	WRITE_ONCE(channel->abandon_trans_count, channel->queued_trans_count);
++}
++
+ /* Wait for transaction activity on a channel to complete */
+-static void gsi_channel_trans_quiesce(struct gsi_channel *channel)
++static void gsi_channel_trans_quiesce(struct gsi_channel *channel, bool suspend)
+ {
+ 	struct gsi_trans *trans;
+ 
+@@ -821,10 +836,16 @@ static void gsi_channel_trans_quiesce(struct gsi_channel *channel)
+ 	if (trans) {
+ 		unsigned long timeout = msecs_to_jiffies(GSI_TRANS_TIMEOUT);
+ 
+-		if (!wait_for_completion_timeout(&trans->completion, timeout))
++		if (!wait_for_completion_timeout(&trans->completion, timeout)) {
+ 			dev_err(channel->gsi->dev,
+ 				"channel %u: last transaction not done after %u ms, stopping anyway\n",
+ 				gsi_channel_id(channel), GSI_TRANS_TIMEOUT);
++			/* After a suspend the same netdev resumes, so a late
++			 * completion is still reported to the right queue.
++			 */
++			if (channel->toward_ipa && !suspend)
++				gsi_channel_tx_abandon(channel);
++		}
+ 		gsi_trans_free(trans);
+ 	}
+ }
+@@ -989,7 +1010,7 @@ static int __gsi_channel_stop(struct gsi_channel *channel, bool suspend)
+ 	int ret;
+ 
+ 	/* Wait for any underway transactions to complete before stopping. */
+-	gsi_channel_trans_quiesce(channel);
++	gsi_channel_trans_quiesce(channel, suspend);
+ 
+ 	/* Prior to IPA v4.0 suspend/resume is not implemented by GSI */
+ 	if (suspend && gsi->version < IPA_VERSION_4_0)
+@@ -1126,10 +1147,25 @@ static void gsi_trans_tx_completed(struct gsi_trans *trans)
+ 	u32 channel_id = trans->channel_id;
+ 	struct gsi *gsi = trans->gsi;
+ 	struct gsi_channel *channel;
++	u64 abandon_trans_count;
+ 	u32 trans_count;
+ 	u32 byte_count;
+ 
+ 	channel = &gsi->channel[channel_id];
++
++	/* Skip what a timed-out stop abandoned (gsi_channel_tx_abandon()),
++	 * and count what follows from the point it was abandoned at.
++	 */
++	abandon_trans_count = READ_ONCE(channel->abandon_trans_count);
++	if (trans->trans_count <= abandon_trans_count)
++		return;
++	if (channel->compl_trans_count < abandon_trans_count) {
++		smp_rmb();	/* Pairs with smp_wmb() in gsi_channel_tx_abandon() */
++		channel->compl_trans_count = abandon_trans_count;
++		channel->compl_byte_count =
++			READ_ONCE(channel->abandon_byte_count);
++	}
++
+ 	trans_count = trans->trans_count - channel->compl_trans_count;
+ 	byte_count = trans->byte_count - channel->compl_byte_count;
+ 
+diff --git a/drivers/net/ipa/gsi.h b/drivers/net/ipa/gsi.h
+index 9d8e05d95..270e15eaa 100644
+--- a/drivers/net/ipa/gsi.h
++++ b/drivers/net/ipa/gsi.h
+@@ -115,6 +115,8 @@ struct gsi_channel {
+ 	u64 queued_trans_count;		/* ...and queued trans count */
+ 	u64 compl_byte_count;		/* last reported completed byte count */
+ 	u64 compl_trans_count;		/* ...and completed trans count */
++	u64 abandon_byte_count;		/* queued bytes a stop gave up on */
++	u64 abandon_trans_count;	/* ...and transactions */
+ 
+ 	struct gsi_trans_info trans_info;
+ 
+diff --git a/drivers/net/ipa/ipa_endpoint.c b/drivers/net/ipa/ipa_endpoint.c
+index 4e12e9ecb..11ea1f2ea 100644
+--- a/drivers/net/ipa/ipa_endpoint.c
++++ b/drivers/net/ipa/ipa_endpoint.c
+@@ -1408,9 +1408,10 @@ static void ipa_endpoint_replenish_work(struct work_struct *work)
+ static void ipa_endpoint_skb_copy(struct ipa_endpoint *endpoint,
+ 				  void *data, u32 len, u32 extra)
+ {
++	struct net_device *netdev = READ_ONCE(endpoint->netdev);
+ 	struct sk_buff *skb;
+ 
+-	if (!endpoint->netdev)
++	if (!netdev)
+ 		return;
+ 
+ 	skb = __dev_alloc_skb(len, GFP_ATOMIC);
+@@ -1421,17 +1422,18 @@ static void ipa_endpoint_skb_copy(struct ipa_endpoint *endpoint,
+ 		skb->truesize += extra;
+ 	}
+ 
+-	ipa_modem_skb_rx(endpoint->netdev, skb);
++	ipa_modem_skb_rx(netdev, skb);
+ }
+ 
+ static bool ipa_endpoint_skb_build(struct ipa_endpoint *endpoint,
+ 				   struct page *page, u32 len)
+ {
+ 	u32 buffer_size = endpoint->config.rx.buffer_size;
++	struct net_device *netdev = READ_ONCE(endpoint->netdev);
+ 	struct sk_buff *skb;
+ 
+ 	/* Nothing to do if there's no netdev */
+-	if (!endpoint->netdev)
++	if (!netdev)
+ 		return false;
+ 
+ 	WARN_ON(len > SKB_WITH_OVERHEAD(buffer_size - NET_SKB_PAD));
+@@ -1444,7 +1446,7 @@ static bool ipa_endpoint_skb_build(struct ipa_endpoint *endpoint,
+ 	}
+ 
+ 	/* Receive the buffer (or record drop if unable to build it) */
+-	ipa_modem_skb_rx(endpoint->netdev, skb);
++	ipa_modem_skb_rx(netdev, skb);
+ 
+ 	return skb != NULL;
+ }
+diff --git a/drivers/net/ipa/ipa_gsi.c b/drivers/net/ipa/ipa_gsi.c
+index cb654c7b5..85a8ae046 100644
+--- a/drivers/net/ipa/ipa_gsi.c
++++ b/drivers/net/ipa/ipa_gsi.c
+@@ -32,10 +32,12 @@ void ipa_gsi_channel_tx_queued(struct gsi *gsi, u32 channel_id, u32 count,
+ {
+ 	struct ipa *ipa = container_of(gsi, struct ipa, gsi);
+ 	struct ipa_endpoint *endpoint;
++	struct net_device *netdev;
+ 
+ 	endpoint = ipa->channel_map[channel_id];
+-	if (endpoint->netdev)
+-		netdev_sent_queue(endpoint->netdev, byte_count);
++	netdev = READ_ONCE(endpoint->netdev);
++	if (netdev)
++		netdev_sent_queue(netdev, byte_count);
+ }
+ 
+ void ipa_gsi_channel_tx_completed(struct gsi *gsi, u32 channel_id, u32 count,
+@@ -43,10 +45,12 @@ void ipa_gsi_channel_tx_completed(struct gsi *gsi, u32 channel_id, u32 count,
+ {
+ 	struct ipa *ipa = container_of(gsi, struct ipa, gsi);
+ 	struct ipa_endpoint *endpoint;
++	struct net_device *netdev;
+ 
+ 	endpoint = ipa->channel_map[channel_id];
+-	if (endpoint->netdev)
+-		netdev_completed_queue(endpoint->netdev, count, byte_count);
++	netdev = READ_ONCE(endpoint->netdev);
++	if (netdev)
++		netdev_completed_queue(netdev, count, byte_count);
+ }
+ 
+ /* Indicate whether an endpoint config data entry is "empty" */
+diff --git a/drivers/net/ipa/ipa_modem.c b/drivers/net/ipa/ipa_modem.c
+index 72f6b2726..949681206 100644
+--- a/drivers/net/ipa/ipa_modem.c
++++ b/drivers/net/ipa/ipa_modem.c
+@@ -133,6 +133,10 @@ static int ipa_open(struct net_device *netdev)
+ 	if (ret)
+ 		goto err_disable_tx;
+ 
++	/* Start BQL from zero: if the last stop timed out, bytes it left
++	 * queued are never reported complete (gsi_channel_tx_abandon()).
++	 */
++	netdev_reset_queue(netdev);
+ 	netif_start_queue(netdev);
+ 
+ 	(void)pm_runtime_put_autosuspend(dev);
+@@ -404,16 +408,16 @@ int ipa_modem_start(struct ipa *ipa)
+ 	priv->rx = ipa->name_map[IPA_ENDPOINT_AP_MODEM_RX];
+ 	INIT_WORK(&priv->work, ipa_modem_wake_queue_work);
+ 
+-	priv->tx->netdev = netdev;
+-	priv->rx->netdev = netdev;
++	WRITE_ONCE(priv->tx->netdev, netdev);
++	WRITE_ONCE(priv->rx->netdev, netdev);
+ 
+ 	ipa->modem_netdev = netdev;
+ 
+ 	ret = register_netdev(netdev);
+ 	if (ret) {
+ 		ipa->modem_netdev = NULL;
+-		priv->rx->netdev = NULL;
+-		priv->tx->netdev = NULL;
++		WRITE_ONCE(priv->rx->netdev, NULL);
++		WRITE_ONCE(priv->tx->netdev, NULL);
+ 
+ 		free_netdev(netdev);
+ 	}
+@@ -453,11 +457,17 @@ int ipa_modem_stop(struct ipa *ipa)
+ 		/* If it was opened, stop it first */
+ 		if (netdev->flags & IFF_UP)
+ 			(void)ipa_stop(netdev);
++
++		/* If stopping an endpoint timed out its NAPI may still run
++		 * and look up the netdev; clear the pointers first, so the
++		 * synchronize_net() in unregister_netdev() covers them
++		 * before free_netdev().
++		 */
++		WRITE_ONCE(priv->rx->netdev, NULL);
++		WRITE_ONCE(priv->tx->netdev, NULL);
+ 		unregister_netdev(netdev);
+ 
+ 		ipa->modem_netdev = NULL;
+-		priv->rx->netdev = NULL;
+-		priv->tx->netdev = NULL;
+ 
+ 		free_netdev(netdev);
+ 	}
+-- 
+2.53.0
+

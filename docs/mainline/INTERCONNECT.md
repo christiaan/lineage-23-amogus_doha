@@ -57,7 +57,7 @@ base addresses, same RPM bus clocks).
 | Which nodes vote to the RPM | sourced: downstream sends RPM votes only for nodes without `qcom,ap-owned` (`msm_bus_fabric_adhoc.c`); only those carry RPM IDs here: masters ANOC_SNOC 110, BIMC_SNOC 21, QUP_CORE_0/1 170/171; slaves EBI 0, BIMC_SNOC 2, SNOC_BIMC 24, SNOC_CNOC 25, IMEM 26, QDSS_STM 30, A0NOC_SNOC 141, GPU_CDSP_BIMC 266 |
 | Bus clocks: BIMC = RPM mem 0, CNOC = bus 1, SNOC = bus 2, MMNRT = mmaxi 0, MMRT = mmaxi 1, QUP virt = QUP clk | sourced: trinket `clk-smd-rpm.c`; identical to SM6115, and mainline `rpmcc-sm6125` already hands exactly these to interconnect (`sm_qnoc_icc_clks`) |
 | `ab_coeff` 153 (BIMC), 142 (MMNRT), 139 (MMRT) | sourced: `qcom,util-fact` |
-| QoS offsets 0x8000 (BIMC), 0x15000 (SNOC, MM virt) | SNOC sourced (`qcom,base-offset`, `qcom,qos-off` 0x1000 = mainline's QNOC stride); BIMC 0x8000 is SM6115's (**guess**, unused, see below) |
+| QoS offsets 0x8000 (BIMC), 0x15000 (SNOC, MM virt) | SNOC sourced (`qcom,base-offset`, `qcom,qos-off` 0x1000 = mainline's QNOC stride); BIMC 0x8000 sourced: downstream `msm_bus_bimc_adhoc.c:30` `M_REG_BASE(b) = b + 0x8000` (QCM2290's `qcm2290.c` cites the same macro); unused until a BIMC master is marked AP-owned, see "BIMC QoS" below |
 | Register sizes 0x60200 / 0x8200 / 0x80000 | sourced: `ad_hoc_bus` `reg` |
 | SDHC bandwidths | sourced: `sdhc1`/`sdhc2` `qcom,msm-bus,vectors-KBps`, picked by the transfer rate each clock gives (`qcom,bus-bw-vectors-bps`) |
 | SDHC CX levels | sourced: `gcc-trinket.c` `rate_max` of the SDCC clocks (SDCC1: LOW_SVS to 100 MHz, NOM to 384; SDCC2: SVS to 100 MHz) |
@@ -197,11 +197,89 @@ objects, `dtb-w1.log`, `dt_binding_check.log`, `dt-validate.log`).
   MAINTAINERS reminders and the short Kconfig help (same as
   `INTERCONNECT_QCOM_SM6115`).
 - Series: `git apply` of 0001-0025 onto `693c2e04e3f1` gives a tree
-  identical to branch `doha`.
+  identical to branch `doha`. Checked against v7.4 on 2026-12-22 (#363):
+  `git apply` of 0001-0025, one after the other, applies clean.
+
+## MM virt QoS registers (2026-12-23, #232)
+
+Do the MM virt fabrics (MDP, VFE, Venus) have QoS registers of their
+own? No separate block, but their QoS ports are real: they are SNOC
+ports.
+
+- Downstream `trinket-bus.dtsi`: `fab-mmrt_virt` and `fab-mmnrt_virt`
+  name `mmrt_virt-base`/`mmnrt_virt-base`, and the `ad_hoc_bus` `reg`
+  maps both (like `qup_virt-base` and `fab-gpu_vert-base`) to the
+  SNOC's `0x1880000 0x60200`. They carry the SNOC's
+  `qcom,base-offset = <0x15000>` and `qcom,qos-off = <0x1000>` and,
+  unlike QUP virt and GPU virt, no `qcom,bypass-qos-prg`, so
+  downstream programs their AP-owned masters at msm_bus init:
+  `mas-qxm-mdp0` (qport 5, "bypass"), `mas-qxm-vfe0` (10, "bypass"),
+  `mas-qxm-venus0` (9, "bypass"), `mas-qxm-venus-arm9` (13, "fixed",
+  prio 4), all with `qcom,forwarding`; plus `mas-qxm-cpp` (15, prio 3)
+  and `mas-qxm-jpeg` (4, prio 1) without forwarding.
+- Patch 0018: `interconnect-mmrt`/`interconnect-mmnrt` are children of
+  the SNOC node with no `reg`. Patch 0017 gives both descs
+  `sys_noc_regmap_config` and `qos_offset = 0x15000`, so icc-rpm's
+  probe finds no memory resource and takes the parent's (SNOC) regmap
+  (`dev_get_regmap(dev->parent, NULL)` in `icc-rpm.c`). A write lands at
+  SNOC + 0x15000 + 0x1000 * port + 0x8, the address downstream uses;
+  not a wrong address. QCM2290 (`qcm2290.c`) and SM6115 (`sm6115.c`)
+  have the same shape; QCM2290 marks the same four ports (5, 9, 10, 13)
+  AP-owned there, with no interface clocks.
+- What a "bypass" port gets: nothing mode-specific on either side. For
+  QNOC fabrics (downstream `qcom,bus-type = <3>`) downstream
+  `msm_bus_qnoc_adhoc.c` `msm_bus_noc_qos_init()` ignores
+  `qcom,qos-mode`; it writes the default priority (`qcom,prio`, 0 if
+  absent) and the urgent-forwarding bit to `QOS_MAINCTL_LOW`, and
+  clears the limiter and regulator enables. Mainline
+  `qcom_icc_set_qnoc_qos()` (all SM6125 NoCs but BIMC are
+  `QCOM_ICC_QNOC`) writes `areq_prio` and `urg_fwd_en` to the same
+  register and leaves limiter and regulator at their reset values. The
+  NOC-type path (`qcom_icc_set_noc_qos`, with a real bypass mode
+  value) is not used here.
+
+So the draft is possible: `mainline/patches-draft/0247` marks the four
+masters above AP-owned (their table values already match downstream:
+prio 0 and forwarding on for MDP, VFE, Venus; prio 4 and forwarding on
+for the ARM9). CPP and JPEG stay unwritten: no camera driver yet, and
+QCM2290 has no port-15 precedent. None of the four has an RPM ID in
+0017, so no RPM vote changes.
+
+## BIMC QoS (#232, backlog 979, 2026-12-24)
+
+The old caveat "BIMC offset not sourced" is closed: the offset is sourced
+(0x8000, see the table above). Downstream `trinket-bus.dtsi` has six masters on
+`fab_bimc` (no `qcom,bypass-qos-prg` on that fabric):
+
+| Master | qport | `qcom,qos-mode` | Line |
+|---|---|---|---|
+| `mas_apps_proc` | 0 | **fixed**, prio 0 (`qcom,ap-owned`) | `:120-133` |
+| `mas_snoc_bimc_rt` | 2 | bypass | `:136-146` |
+| `mas_snoc_bimc_nrt` | 3 | bypass | `:149-159` |
+| `mas_snoc_bimc` | 6 | bypass | `:162-172` |
+| `mas_gpu_cdsp_bimc` | 1 | bypass | `:175-185` |
+| `mas_tcu_0` | 4 | **fixed**, prio 6 (`qcom,ap-owned`) | `:188-201` |
+
+So four of the six BIMC masters are bypass downstream and need nothing
+ported: mainline's `qcom_icc_set_bimc_qos()` writes only BKE_EN = 0 for a
+bypass port, the reset value, and the `sm6125.c` table already has these
+four as `NOC_QOS_MODE_BYPASS`. The first version of this item assumed
+all six were bypass; `apps_proc` and `tcu_0` are "fixed", so BIMC is not
+entirely moot: marking them `.qos.ap_owned` would write their health
+registers and BKE_EN = 1 (prio 0 and 6, table values already match). That
+is a possible follow-up draft, not written: CPU and SMMU-TCU priority at
+the memory controller is a tuning change with a hang risk like 0246's.
+
+Drafted 2026-12-24 as `mainline/patches-draft/0249` (#232, backlog 995):
+untested, not in any image; risk and test plan in
+`mainline/patches-draft/README.md`.
 
 ## Deferred
 
 - QoS programming (`ap_owned`), once the driver has been seen to work.
+  SNOC part drafted as `mainline/patches-draft/0246` (2026-12-23,
+  #232), MM virt part as `0247` (same day, see below): both untested,
+  not in any image; risks and test in `mainline/patches-draft/README.md`.
 - `scm` crypto path (`MASTER_CRYPTO_CORE0` -> EBI; SM6115 has one),
   IPA, Venus, camera, UFS paths: no consumers in the doha DT yet.
 - CPU frequency-based DDR voting (downstream `cpu*-cpu-ddr-lat`
@@ -263,5 +341,8 @@ lock screen after a boot that wasn't unlocked once (stack:
 Userspace, not kernel; it skews idle power tests.
 
 **Series check:** `git am` of `0001`-`0172` onto `693c2e04e3f1` gives a tree
-identical to kernel branch `membw-310`. Only the XT2019-1 test unit was tested; a
+identical to kernel branch `membw-310`. Checked against v7.4 on 2026-12-22
+(#363): `git am` of `0001`-`0172` stops at `0129` (fastrpc, already upstream
+in v7.4); without `0129`-`0134` (all six fastrpc, upstream in v7.4) the rest
+applies clean. Only the XT2019-1 test unit was tested; a
 unit with a different OSM frequency table would log `failed to update OPP`.

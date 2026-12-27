@@ -12,9 +12,12 @@
 # then, because even a ro,noload mount of ext4 writes (orphan cleanup) when
 # the block device is writable. A script of its own, because the ioctl
 # needs CAP_SYS_ADMIN and nothing else those services do does.
+# DOHA_BYNAME: host selftest override only (tests/modem-helpers-selftest.sh);
+# unset it is /dev/block/by-name.
+byname=${DOHA_BYNAME:-/dev/block/by-name}
 rc=0
 for p in "$@"; do
-	dev=/dev/block/by-name/$p
+	dev=$byname/$p
 	if ! blockdev --setro "$dev" || [ "$(blockdev --getro "$dev")" != 1 ]; then
 		log -p e -t doha-partition-ro "$dev: could not make it read-only"
 		rc=1

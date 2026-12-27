@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 23 Dec 2026 12:00:00 +0000
+Subject: [PATCH] thermal: qcom: tsens: show the critical threshold in debugfs
+ (doha debug, not for upstream)
+
+Linux never writes TM_Sn_CRITICAL_THRESHOLD on TSENS v2, so the value
+firmware left is unknown (THERMAL.md, #232). Add a read-only second table
+to the existing tsens debugfs 'sensors' file: crit threshold in mC,
+critical irq mask and critical status per sensor.
+---
+ drivers/thermal/qcom/tsens.c | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/drivers/thermal/qcom/tsens.c b/drivers/thermal/qcom/tsens.c
+index ff7c573c6..65dd1d8cb 100644
+--- a/drivers/thermal/qcom/tsens.c
++++ b/drivers/thermal/qcom/tsens.c
+@@ -867,6 +867,27 @@ static int dbg_sensors_show(struct seq_file *s, void *data)
+ 			   priv->sensor[i].slope, priv->sensor[i].offset);
+ 	}
+ 
++	/*
++	 * DOHA DEBUG, NOT FOR UPSTREAM: show what the boot firmware left in
++	 * the critical threshold registers (Linux never writes them on
++	 * TSENS v2). Read-only: regmap_field_read() only.
++	 */
++	seq_puts(s, "\n      id crit_mC crit_irq_mask crit_status\n"
++		    "---------------------------------------\n");
++	for (i = 0; i < priv->num_sensors; i++) {
++		struct tsens_irq_data d = {};
++		int ret = tsens_read_irq_state(priv, priv->sensor[i].hw_id,
++					       &priv->sensor[i], &d);
++
++		if (ret) {
++			seq_printf(s, "%8d read error %d\n",
++				   priv->sensor[i].hw_id, ret);
++			continue;
++		}
++		seq_printf(s, "%8d %7d %13u %11u\n", priv->sensor[i].hw_id,
++			   d.crit_thresh, d.crit_irq_mask, d.crit_viol);
++	}
++
+ 	return 0;
+ }
+ 
+

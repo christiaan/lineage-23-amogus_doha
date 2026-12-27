@@ -1,0 +1,402 @@
+From 422ef1200da23b33d09beab749ce88bb8007d919 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 06:44:31 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: take the level saved
+ before a reboot
+
+A PON OCV taken about a minute after 20 minutes of load reads low: the
+cell hasn't relaxed yet. On doha (#302 p302z) the count said 93 % before
+a restart and the start took 87 % from the PON OCV (4228 mV), with the S2
+average and VBAT agreeing, so nothing at the start can tell the voltage
+is unrelaxed. The PMIC's PON reason can't either: a warm reset says
+nothing about the load before it, and a quick power-off and on after a
+load is a cold boot.
+
+Downstream keeps the level in PMIC SDAM at shutdown and takes it back if
+the phone was off for less than 30 min. SDAM writes need the owner's OK,
+so user space keeps it instead: a new charger attribute cc_saved reads
+the count (uAh) for a shutdown script, which stores it in /data with the
+RTC count, and takes "<uAh> <age s>" once per boot. The driver uses it
+only for the boot's first count, when it is at most 30 min old, written
+within 10 min of boot, and its OCV is within 120 mV and 10 points of
+what the start took. The count then moves to it by at most one point
+per 10 s poll, so no jump; an S3 OCV or a counter stop drops it.
+
+Also log the PMI632 PON reason and warm reset reason at probe (read
+only) to learn whether a warm reset renews QG's S7 PON OCV.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 243 ++++++++++++++++++++-
+ 1 file changed, 240 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index a2fee1bcd..548ad9f5f 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -356,6 +356,44 @@ static const struct {
+  */
+ #define CC_HOLD_MAX_POLLS	180
+ #define CC_HOLD_MAX_DRIFT	5
++/*
++ * Level saved across a reboot (#302 p302z): a PON OCV taken about a minute
++ * after 20 min of load reads 6 points low, as the cell hasn't relaxed, and
++ * nothing at the start (PON OCV, S2 average, VBAT) shows that; the PON
++ * reason doesn't either (a warm reset says nothing about the load before
++ * it, and a quick power-off and on after a load is a cold one). So user
++ * space (doha_battery.sh) reads cc_saved on shutdown, keeps it in /data
++ * with the RTC count, and on the next boot writes "<uAh> <age s>" back,
++ * once. Taken only for the boot's first count (no stop or S3 reset since),
++ * within CC_SAVED_MAX_BOOT_S of boot, if saved at most CC_SAVED_MAX_AGE_S
++ * before (downstream uses its shutdown SOC for up to 1800 s off on doha,
++ * qcom,ignore-shutdown-soc-secs, with no level check), and only if the
++ * saved level's OCV is within CC_SAVED_TOL_UV and CC_SAVED_TOL_PCT of what
++ * the start took (p302z: 69 mV, 6 points). The count then moves to it by
++ * at most one point (CC_SAVED_STEP_NAH) per poll, from the start value, so
++ * charge counted since the start stays counted. Charged while off: the
++ * saved level is low, which errs on the safe side and the window bounds.
++ */
++#define CC_SAVED_MAX_BOOT_S	600
++#define CC_SAVED_MAX_AGE_S	1800
++#define CC_SAVED_TOL_UV		120000
++#define CC_SAVED_TOL_PCT	10
++#define CC_SAVED_STEP_NAH	(BAT_DESIGN_NAH / 100)
++
++/*
++ * The PMI632's own PON block, read once at probe for the log only: whether
++ * this boot was a warm reset, to learn whether a warm reset renews the
++ * QG's S7 PON OCV (#302: unverified). Offsets as downstream
++ * qpnp-power-on.c (PON_OFFSET: gen1 or gen2 by the peripheral subtype).
++ */
++#define PON_BASE		0x800
++#define PON_PERPH_SUBTYPE	0x05
++#define  PON_GEN2_PRIMARY	0x04
++#define  PON_GEN2_SECONDARY	0x05
++#define PON_REASON1_GEN1	0x08
++#define PON_WARM_REASON1_GEN1	0x0a
++#define PON_REASON1_GEN2	0xc0
++#define PON_WARM_REASON1_GEN2	0xc2
+ 
+ enum pmi632_control {
+ 	CTRL_HANDS_OFF,	/* never touched, bootloader state */
+@@ -419,6 +457,14 @@ struct pmi632_chg {
+ 	int cc_hold_polls;	/* polls in the current hold */
+ 	s64 cc_hold_nah;	/* count when the hold began (or at its last S3 reset) */
+ 	int cc_wait;		/* polls without a valid S2 sample before the first start */
++	bool cc_first;		/* running from the boot's first start: no stop or S3 reset since */
++	int cc_start_uv;	/* the voltage the first start took its level from */
++	int cc_start_pct;
++	s64 cc_start_nah;
++	s64 cc_saved_nah;	/* saved level waiting for the first start, -1: none */
++	int cc_saved_age;	/* its age in seconds, for the log */
++	bool cc_saved_taken;	/* cc_saved was written this boot (once only) */
++	s64 cc_adj_nah;		/* taken saved level still to move, see CC_SAVED_STEP_NAH */
+ 	char reason[96];	/* why paused or switched off */
+ };
+ 
+@@ -963,9 +1009,17 @@ static ssize_t regs_show(struct device *dev, struct device_attribute *attr,
+ }
+ static DEVICE_ATTR_RO(regs);
+ 
++/* Saved level across a reboot, see CC_SAVED_MAX_AGE_S; defined further down */
++static ssize_t cc_saved_show(struct device *dev, struct device_attribute *attr,
++			     char *buf);
++static ssize_t cc_saved_store(struct device *dev, struct device_attribute *attr,
++			      const char *buf, size_t count);
++static DEVICE_ATTR_RW(cc_saved);
++
+ static struct attribute *pmi632_chg_attrs[] = {
+ 	&dev_attr_charge_control.attr,
+ 	&dev_attr_regs.attr,
++	&dev_attr_cc_saved.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(pmi632_chg);
+@@ -1323,6 +1377,25 @@ static int pmi632_capacity(int uv)
+ 	return 0;
+ }
+ 
++/* The OCV for a level, the inverse of pmi632_capacity() */
++static int pmi632_ocv_uv(int pct)
++{
++	int i;
++
++	if (pct >= pmi632_ocv[0].pct)
++		return pmi632_ocv[0].uv;
++	for (i = 1; i < ARRAY_SIZE(pmi632_ocv); i++) {
++		if (pct >= pmi632_ocv[i].pct) {
++			int du = pmi632_ocv[i - 1].uv - pmi632_ocv[i].uv;
++			int dp = pmi632_ocv[i - 1].pct - pmi632_ocv[i].pct;
++
++			return pmi632_ocv[i].uv +
++			       DIV_ROUND_CLOSEST((pct - pmi632_ocv[i].pct) * du, dp);
++		}
++	}
++	return pmi632_ocv[ARRAY_SIZE(pmi632_ocv) - 1].uv;
++}
++
+ static int pmi632_cc_pct(struct pmi632_chg *chg)
+ {
+ 	return clamp_t(int, DIV_ROUND_CLOSEST_ULL(max_t(s64, chg->cc_nah, 0) * 100,
+@@ -1349,6 +1422,45 @@ static int pmi632_s3_ref(int raw)
+ 	return !raw || pmi632_uv_plausible(pmi632_qg_uv(raw)) ? raw : -1;
+ }
+ 
++/*
++ * Under lock, once the first start is known: take the saved level (moved
++ * to by pmi632_cc_update(), see CC_SAVED_MAX_AGE_S) or log why not.
++ */
++static void pmi632_cc_saved_check(struct pmi632_chg *chg)
++{
++	s64 saved = chg->cc_saved_nah;
++	int pct, duv;
++
++	chg->cc_saved_nah = -1;
++	if (saved < 0)
++		return;
++	/* the first start can come late: the level is then too old to use */
++	if (ktime_get_boottime_seconds() > CC_SAVED_MAX_BOOT_S) {
++		dev_info(chg->dev, "coulomb counter: saved level dropped: used later than %d s after boot\n",
++			 CC_SAVED_MAX_BOOT_S);
++		return;
++	}
++	pct = clamp_t(int, DIV_ROUND_CLOSEST_ULL(saved * 100, BAT_DESIGN_NAH),
++		      0, 100);
++	if (!chg->cc_first) {
++		dev_info(chg->dev, "coulomb counter: saved level %d %% (%d s old) ignored: the count was restarted or reset by S3\n",
++			 pct, chg->cc_saved_age);
++		return;
++	}
++	duv = pmi632_ocv_uv(pct) - chg->cc_start_uv;
++	if (abs(duv) > CC_SAVED_TOL_UV ||
++	    abs(pct - chg->cc_start_pct) > CC_SAVED_TOL_PCT) {
++		dev_info(chg->dev, "coulomb counter: saved level %d %% (%d s old) rejected: start %d %% at %d uV, saved level's OCV %d uV from it\n",
++			 pct, chg->cc_saved_age, chg->cc_start_pct,
++			 chg->cc_start_uv, duv);
++		return;
++	}
++	chg->cc_adj_nah = saved - chg->cc_start_nah;
++	dev_info(chg->dev, "coulomb counter: saved level %d %% (%d s old) taken: start %d %% at %d uV, saved level's OCV %d uV from it, moving at most 1 point per poll\n",
++		 pct, chg->cc_saved_age, chg->cc_start_pct, chg->cc_start_uv,
++		 duv);
++}
++
+ /*
+  * Under lock. Sets cc_valid. avg_uv and ua are the S2 averages, both
+  * valid (see pmi632_cc_update()), or with from_vbat ADC5 VBAT and 0.
+@@ -1357,8 +1469,10 @@ static void pmi632_cc_start(struct pmi632_chg *chg, int avg_uv, int ua,
+ 			    bool from_vbat)
+ {
+ 	int raw, pon_uv = 0, pon_pct = -1, vbat = 0, est_uv, est_pct, pct, tol;
++	int start_uv;
++	bool first = !chg->cc_started;
+ 
+-	if (!chg->cc_started &&
++	if (first &&
+ 	    !pmi632_qg_read16(chg, QG_S7_PON_OCV_V, false, &raw) &&
+ 	    pmi632_uv_plausible(pmi632_qg_uv(raw))) {
+ 		pon_uv = pmi632_qg_uv(raw);
+@@ -1369,10 +1483,13 @@ static void pmi632_cc_start(struct pmi632_chg *chg, int avg_uv, int ua,
+ 	est_pct = pmi632_capacity(est_uv);
+ 	tol = from_vbat ? CC_START_VBAT_TOL_UV :
+ 	      CC_START_TOL_UV + (int)div_s64((s64)abs(ua) * CC_R_TOL_MOHM, 1000);
+-	if (pon_pct >= 0 && abs(pon_uv - est_uv) <= tol)
++	if (pon_pct >= 0 && abs(pon_uv - est_uv) <= tol) {
+ 		pct = pon_pct;
+-	else
++		start_uv = pon_uv;
++	} else {
+ 		pct = est_pct;
++		start_uv = est_uv;
++	}
+ 
+ 	/* ADC5 VBAT for the log only, as a cross-check of QG's voltage scale */
+ 	if (pmi632_iio(chg->vbat, &vbat))
+@@ -1385,10 +1502,18 @@ static void pmi632_cc_start(struct pmi632_chg *chg, int avg_uv, int ua,
+ 	chg->cc_started = true;
+ 	chg->cc_rest = 0;
+ 	chg->cc_hold = false;
++	chg->cc_adj_nah = 0;
+ 	if (pmi632_qg_read16(chg, QG_S3_GOOD_OCV_V, false, &raw))
+ 		chg->cc_s3_raw = -1;
+ 	else
+ 		chg->cc_s3_raw = pmi632_s3_ref(raw);
++	if (first) {
++		chg->cc_first = true;
++		chg->cc_start_uv = start_uv;
++		chg->cc_start_pct = pct;
++		chg->cc_start_nah = chg->cc_nah;
++		pmi632_cc_saved_check(chg);
++	}
+ }
+ 
+ /* Under lock: back to the VBAT level until QG currents come back */
+@@ -1398,6 +1523,8 @@ static void pmi632_cc_stop(struct pmi632_chg *chg, const char *why)
+ 		 pmi632_cc_pct(chg), why);
+ 	chg->cc_valid = false;
+ 	chg->cc_hold = false;
++	chg->cc_first = false;
++	chg->cc_adj_nah = 0;
+ }
+ 
+ /*
+@@ -1493,6 +1620,14 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 		ua = last_ua = 0;
+ 
+ 	chg->cc_nah += div_s64(((s64)ua + chg->cc_last_ua) * dt_ms, 2 * 3600);
++	/* a taken saved level, at most one point per poll */
++	if (chg->cc_adj_nah) {
++		s64 step = clamp_t(s64, chg->cc_adj_nah, -CC_SAVED_STEP_NAH,
++				   CC_SAVED_STEP_NAH);
++
++		chg->cc_nah += step;
++		chg->cc_adj_nah -= step;
++	}
+ 	chg->cc_nah = clamp_t(s64, chg->cc_nah, 0, BAT_DESIGN_NAH);
+ 
+ 	/*
+@@ -1512,6 +1647,9 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 			chg->cc_nah = pmi632_cc_nah(pct);
+ 			chg->cc_s3_raw = raw;
+ 			chg->cc_hold_nah = chg->cc_nah;
++			/* a rested OCV beats a saved level */
++			chg->cc_first = false;
++			chg->cc_adj_nah = 0;
+ 		}
+ 	}
+ 
+@@ -1553,6 +1691,74 @@ static void pmi632_cc_poll(struct work_struct *work)
+ 	queue_delayed_work(system_wq, &chg->cc_work, CC_PERIOD);
+ }
+ 
++/*
++ * cc_saved (charger's sysfs), see CC_SAVED_MAX_AGE_S. Read: the count in
++ * uAh with any taken saved level still to move, or "none" without a count.
++ * Write: "<uAh> <age s>", once per boot (any write counts, even a bad one).
++ */
++static ssize_t cc_saved_show(struct device *dev, struct device_attribute *attr,
++			     char *buf)
++{
++	struct pmi632_chg *chg = power_supply_get_drvdata(to_power_supply(dev));
++	ssize_t n;
++
++	mutex_lock(&chg->lock);
++	if (chg->cc_valid)
++		n = sysfs_emit(buf, "%lld\n",
++			       div_s64(clamp_t(s64, chg->cc_nah + chg->cc_adj_nah,
++					       0, BAT_DESIGN_NAH), 1000));
++	else
++		n = sysfs_emit(buf, "none\n");
++	mutex_unlock(&chg->lock);
++	return n;
++}
++
++static ssize_t cc_saved_store(struct device *dev, struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct pmi632_chg *chg = power_supply_get_drvdata(to_power_supply(dev));
++	char tmp[48], *p, *age_s;
++	long long uah;
++	int age, ret = 0;
++
++	mutex_lock(&chg->lock);
++	if (chg->cc_saved_taken) {
++		mutex_unlock(&chg->lock);
++		return -EBUSY;
++	}
++	/* once per boot, whatever this write holds */
++	chg->cc_saved_taken = true;
++	mutex_unlock(&chg->lock);
++
++	if (count >= sizeof(tmp))
++		return -EINVAL;
++	memcpy(tmp, buf, count);
++	tmp[count] = '\0';
++	p = strim(tmp);
++	age_s = strchr(p, ' ');
++	if (!age_s)
++		return -EINVAL;
++	*age_s++ = '\0';
++	if (kstrtoll(p, 10, &uah) || kstrtoint(strim(age_s), 10, &age) ||
++	    uah < 0 || uah > BAT_DESIGN_UAH || age < 0)
++		return -EINVAL;
++
++	mutex_lock(&chg->lock);
++	if (age > CC_SAVED_MAX_AGE_S) {
++		dev_info(chg->dev, "coulomb counter: saved level %lld uAh (%d s old) ignored: older than %d s\n",
++			 uah, age, CC_SAVED_MAX_AGE_S);
++		ret = -ESTALE;
++	} else {
++		chg->cc_saved_nah = uah * 1000;
++		chg->cc_saved_age = age;
++		/* before the first start pmi632_cc_start() checks it */
++		if (chg->cc_started)
++			pmi632_cc_saved_check(chg);
++	}
++	mutex_unlock(&chg->lock);
++	return ret ? ret : count;
++}
++
+ /*
+  * Never an error, and never 0 from a failed, implausible or single low read
+  * (see VBAT_EMPTY_UV). Without any good read yet it is 1: low enough to be
+@@ -1826,11 +2032,40 @@ static void pmi632_notify(struct work_struct *work)
+ 	queue_delayed_work(system_wq, &chg->notify, NOTIFY_PERIOD);
+ }
+ 
++/* Read only, for the log: see PON_BASE */
++static void pmi632_pon_log(struct pmi632_chg *chg)
++{
++	unsigned int sub, reason, warm;
++	bool gen2 = false;
++	int ret;
++
++	ret = regmap_read(chg->regmap, PON_BASE + PON_PERPH_SUBTYPE, &sub);
++	if (!ret) {
++		gen2 = sub == PON_GEN2_PRIMARY || sub == PON_GEN2_SECONDARY;
++		ret = regmap_read(chg->regmap, PON_BASE +
++				  (gen2 ? PON_REASON1_GEN2 : PON_REASON1_GEN1),
++				  &reason);
++	}
++	if (!ret)
++		ret = regmap_read(chg->regmap, PON_BASE +
++				  (gen2 ? PON_WARM_REASON1_GEN2 : PON_WARM_REASON1_GEN1),
++				  &warm);
++	if (ret) {
++		dev_info(chg->dev, "PMI632 PON unreadable (%d)\n", ret);
++		return;
++	}
++	dev_info(chg->dev, "PMI632 PON (log only): subtype %#x, PON reason %#x, warm reset reason %#x: %s boot\n",
++		 sub, reason, warm, warm ? "warm" : "cold");
++}
++
+ static void pmi632_stop(void *data)
+ {
+ 	struct pmi632_chg *chg = data;
+ 
+ 	mutex_lock(&chg->lock);
++	if (chg->cc_valid)
++		dev_info(chg->dev, "coulomb counter at stop: %d %%\n",
++			 pmi632_cc_pct(chg));
+ 	chg->dying = true;
+ 	if (chg->control == CTRL_ON && pmi632_charge_off(chg))
+ 		dev_err(chg->dev, "stop: the disable write failed\n");
+@@ -1857,6 +2092,7 @@ static int pmi632_chg_probe(struct platform_device *pdev)
+ 	chg->control = CTRL_HANDS_OFF;
+ 	chg->fcc_ua = FCC_DEFAULT_UA;
+ 	chg->fv_uv = FV_DEFAULT_UV;
++	chg->cc_saved_nah = -1;
+ 	ret = devm_mutex_init(dev, &chg->lock);
+ 	if (ret)
+ 		return ret;
+@@ -1903,6 +2139,7 @@ static int pmi632_chg_probe(struct platform_device *pdev)
+ 		 FV_MIN_UV + fv * FV_STEP_UV, fcc * FCC_STEP_UA,
+ 		 (unsigned int)(st1 & CHGR_STATE_MASK),
+ 		 allow_control ? "" : ", report only");
++	pmi632_pon_log(chg);
+ 
+ 	cfg.drv_data = chg;
+ 	cfg.fwnode = dev_fwnode(dev);
+-- 
+2.53.0
+

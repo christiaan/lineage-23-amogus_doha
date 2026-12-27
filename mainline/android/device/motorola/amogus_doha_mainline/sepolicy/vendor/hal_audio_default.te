@@ -2,3 +2,7 @@
 # call; without it the call goes silent if the phone suspends (denied on
 # p1221a, the first enforcing image that made a call).
 wakelock_use(hal_audio_default)
+
+# Whether doha-audio-init has set the headphones up for this sound card
+# (vendor.doha.audio.hph, hph_card): else a call on them would be silent (#224).
+get_prop(hal_audio_default, vendor_doha_audio_prop)

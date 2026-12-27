@@ -7,7 +7,7 @@ The firmware is the phone's own split venus.mdt/.b00-.b04 from the
 modem partition (VIDEO.VE.5.4-00032), loaded through PAS 9 into
 venus_mem.
 
-Link: Forgejo christiaan/doha_android#223
+Forgejo: christiaan/doha_android#223
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts | 5 +++++

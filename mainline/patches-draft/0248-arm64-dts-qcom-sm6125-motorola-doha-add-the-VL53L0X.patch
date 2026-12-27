@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 24 Dec 2026 12:00:00 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125-motorola-doha: add the VL53L0X
+
+The doha has an ST time-of-flight ranging sensor next to the camera
+module at I2C address 0x29 on i2c3 (downstream qupv3_se3_i2c). The
+downstream node (trinket-doha-camera-overlay.dtsi, "stmvl53l0@29") wires
+three GPIOs: XSHUTDOWN on tlmm 57, VANA on tlmm 70 and INT on tlmm 58,
+each pulled up in the active state and down in the suspend state.
+
+Describe it for the mainline vl53l0x-i2c driver (binding st,vl53l0x):
+reset-gpios for XSHUTDOWN (active low), interrupts-extended for the
+falling-edge INT line (the driver supports it: vl53l0x_configure_irq()
+and vl53l0x_threaded_irq()), and a gpio regulator-fixed for VANA as
+vdd-supply. The downstream-only st,sensorthreshold and st,xtalkval
+calibration properties have no mainline equivalent and are dropped.
+
+The part may be a VL53L1; the compatible is st,vl53l0x until the chip id
+is read over I2C. Not tested on the phone.
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 50 +++++++++++++++++++
+ 1 file changed, 50 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index cf533a82c..b871db1ba 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -164,6 +164,19 @@ vreg_cam_dvdd: regulator-cam-dvdd {
+ 		pinctrl-names = "default";
+ 	};
+ 
++	/*
++	 * VANA of the VL53L0X time-of-flight sensor, TOF_VANA downstream.
++	 * Voltage not known (2.8 V is what the part wants).
++	 */
++	vreg_tof_vana: regulator-tof-vana {
++		compatible = "regulator-fixed";
++		regulator-name = "tof_vana";
++		gpio = <&tlmm 70 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		pinctrl-0 = <&tof_vana_en>;
++		pinctrl-names = "default";
++	};
++
+ 	/*
+ 	 * MCLK1 of the CS48L32, from PM6125 GPIO5 (codec_mclk below). Not the
+ 	 * PMIC's 9.6 MHz divider clock, which only EVT1 used: on every other
+@@ -551,6 +564,22 @@ cs35l41_spk: amplifier@41 {
+ 		cirrus,gpio2-src-select = <4>;
+ 		cirrus,gpio2-output-enable;
+ 	};
++
++	/*
++	 * ST VL53L0X (or VL53L1, the part is unconfirmed) ranging sensor.
++	 * Downstream "stmvl53l0" has the same three lines: XSHUTDOWN 57,
++	 * VANA 70 (the regulator above), INT 58.
++	 */
++	proximity@29 {
++		compatible = "st,vl53l0x";
++		reg = <0x29>;
++
++		reset-gpios = <&tlmm 57 GPIO_ACTIVE_LOW>;
++		interrupts-extended = <&tlmm 58 IRQ_TYPE_EDGE_FALLING>;
++		vdd-supply = <&vreg_tof_vana>;
++		pinctrl-0 = <&tof_xshut>, <&tof_irq>;
++		pinctrl-names = "default";
++	};
+ };
+ 
+ &ipa {
+@@ -1227,6 +1256,27 @@ amp_rcv_reset: amp-rcv-reset-state {
+ 		bias-pull-up;
+ 	};
+ 
++	tof_xshut: tof-xshut-state {
++		pins = "gpio57";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-up;
++	};
++
++	tof_vana_en: tof-vana-en-state {
++		pins = "gpio70";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++	};
++
++	tof_irq: tof-irq-state {
++		pins = "gpio58";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-up;
++	};
++
+ 	amp_rcv_irq: amp-rcv-irq-state {
+ 		pins = "gpio100";
+ 		function = "gpio";
+-- 
+2.53.0
+

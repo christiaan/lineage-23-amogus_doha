@@ -1,0 +1,10 @@
+item                   p1222c   p1222c-mod
+wifi                   SKIP     -         <- changed
+    a: no configured network (the check configures none)
+    b: 
+cameras                PASS     FAIL      <- changed
+    a: 1 camera device(s), expected 1 (persist.vendor.doha.camera.rear='unset')
+    b: camera devices='0', expected 1 (persist.vendor.doha.camera.rear='unset')
+nfc                    -        PASS      <- changed
+    a: 
+    b: nfc up

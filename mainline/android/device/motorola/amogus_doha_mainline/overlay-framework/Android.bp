@@ -1,0 +1,11 @@
+// RRO for framework values that vendor/lineage's static overlay also sets.
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+runtime_resource_overlay {
+    name: "DohaFrameworkOverlay",
+    resource_dirs: ["res"],
+    vendor: true,
+    sdk_version: "current",
+}

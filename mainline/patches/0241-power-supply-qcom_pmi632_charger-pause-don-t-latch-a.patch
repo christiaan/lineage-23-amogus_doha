@@ -1,0 +1,190 @@
+From 07b5a97bd83f3acea93fef614e03c219be44a585 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 23 Dec 2026 16:07:48 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: pause, don't latch a
+ fault, above the float voltage
+
+The monitor compared one ADC5 VBAT reading per 5 s check with
+min(float, 4.2 V) + 0.1 V and latched "off fault:" on the first reading
+above it, and "on" was refused above it. But the cell is rated 4.4 V
+and LineageOS and the bootloader charge it to 4.4 V, so it often starts
+above our 4.2 V cap: at 95 % it rests at about 4.32 V. That is no
+charger fault: with the float at 4.2 V our charger puts nothing in.
+
+On doha (p1223p-aw-1, #302) an "on" taken while the battery relaxed
+after a load read back "on", and 3 s later one reading of 4.313 V
+latched "battery voltage above the float voltage (4313343)". The fault's
+USB input suspend then put the phone on the battery, so VBAT read
+4.24-4.28 V for the next 120 s, below the value in the fault text, and
+charging stayed off until "on" was written again by hand.
+
+Above the float voltage + 0.1 V charging now pauses (the same disable
+and input suspend as the temperature pauses) and resumes after 3 checks
+in a row at or below the float voltage. "on" is accepted there and
+starts paused. Only above 4.45 V (the cell's 4.4 V rating plus 50 mV for
+the ADC) is it still a latched fault and a refused "on". A charger that
+ignored its float register still can't take the cell beyond float +
+0.1 V plus what one 5 s check lets in, a few mV at the 500 mA input limit
+into 4000 mAh.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 74 ++++++++++++++++++----
+ 1 file changed, 62 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index 4cff851..6d0c5d3 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -25,8 +25,10 @@
+  *    timer are never touched.
+  *  - A monitor rechecks every few seconds. An unreadable or implausible
+  *    battery temperature, a missing battery, a battery voltage above the
+- *    float voltage, or limits found changed behind our back switch
+- *    charging off and latch it off until user space asks again.
++ *    cell's rating, or limits found changed behind our back switch
++ *    charging off and latch it off until user space asks again. A battery
++ *    voltage above the float voltage only pauses charging until it is
++ *    back at the float voltage.
+  *
+  * The battery supply also reports the battery current and the power-on
+  * OCV from the PMIC's QGauge (QG) ADC, read only (see QG_BASE).
+@@ -210,8 +212,31 @@ enum {
+  * anyway), so it can't make the charger temperature check skip.
+  */
+ #define VBUS_ABSENT_UV		2500000
+-/* Battery voltage above the float voltage that counts as a fault */
++/*
++ * Battery voltage (ADC5 VBAT, one reading per check) above the float
++ * voltage. Above min(float, FV_MAX_UV) + VBAT_OV_MARGIN_UV charging pauses;
++ * it resumes after VBAT_OV_RESUME_CHECKS checks in a row at or below the
++ * float voltage. Only above VBAT_OV_FAULT_UV is it a latched fault.
++ *
++ * Why not a fault at float + 0.1 V (#302, 2026-12-23): the cell is rated
++ * 4.4 V and LineageOS and the bootloader charge it to 4.4 V, so it often
++ * starts above our 4.2 V cap: at 95 % it rests at about 4.32 V (4.324 V at
++ * 0 mA in p1223p-aw-1). That is not our charger overcharging: with the
++ * float at 4.2 V it puts nothing in. Yet one reading of 4.313 V, 3 s after
++ * "on" while the battery relaxed after a load, latched "off fault:", and
++ * the fault's own USB input suspend then loaded the battery to 4.24-4.28 V,
++ * so the logs showed a voltage below the one in the fault text, and
++ * charging stayed off until a new "on". A pause stops charging just the
++ * same, but ends by itself once the battery is back at the float voltage.
++ * A charger that ignored its float register would at most bring the cell
++ * to float + 0.1 V plus what one 5 s check lets in (at <= 500 mA into
++ * 4000 mAh, a few mV), and then pause again: below the cell's rating.
++ * VBAT_OV_FAULT_UV is that rating plus 50 mV for the ADC, which a cell
++ * left by stock charging (at most 4.4 V) doesn't reach.
++ */
+ #define VBAT_OV_MARGIN_UV	100000
++#define VBAT_OV_FAULT_UV	4450000
++#define VBAT_OV_RESUME_CHECKS	3
+ 
+ #define MONITOR_PERIOD		msecs_to_jiffies(5000)
+ #define NOTIFY_PERIOD		msecs_to_jiffies(60000)
+@@ -472,6 +497,8 @@ struct pmi632_chg {
+ 	enum pmi632_control control;
+ 	bool paused;		/* CTRL_ON, but charging off for a zone */
+ 	bool chg_hot;		/* paused for the charger temperature */
++	bool vbat_high;		/* paused: battery above the float voltage */
++	int vbat_ok_checks;	/* checks in a row at or below it since */
+ 	bool applied;		/* our limits have been written since "on" */
+ 	bool dying;		/* unbind or shutdown: no more "on" */
+ 	int fcc_ua;		/* user request, clamped */
+@@ -747,7 +774,7 @@ static bool pmi632_check(struct pmi632_chg *chg)
+ {
+ 	const struct pmi632_zone *z;
+ 	bool was_paused = chg->paused;
+-	int temp, ctemp = 0, vbat, ret;
++	int temp, ctemp = 0, vbat, fv, ret;
+ 	unsigned int fv_raw;
+ 
+ 	ret = pmi632_bat_present(chg);
+@@ -779,10 +806,21 @@ static bool pmi632_check(struct pmi632_chg *chg)
+ 		pmi632_fault(chg, "float voltage register above the cap (raw)", fv_raw);
+ 		return true;
+ 	}
+-	if (vbat > min(chg->fv_uv, FV_MAX_UV) + VBAT_OV_MARGIN_UV) {
+-		pmi632_fault(chg, "battery voltage above the float voltage (uV)", vbat);
++	if (vbat > VBAT_OV_FAULT_UV) {
++		pmi632_fault(chg, "battery voltage above the cell's rating (uV)", vbat);
+ 		return true;
+ 	}
++	/* Above the float voltage: pause, see VBAT_OV_MARGIN_UV */
++	fv = min(chg->fv_uv, FV_MAX_UV);
++	if (vbat > fv + VBAT_OV_MARGIN_UV) {
++		chg->vbat_high = true;
++		chg->vbat_ok_checks = 0;
++	} else if (chg->vbat_high) {
++		if (vbat > fv)
++			chg->vbat_ok_checks = 0;
++		else if (++chg->vbat_ok_checks >= VBAT_OV_RESUME_CHECKS)
++			chg->vbat_high = false;
++	}
+ 
+ 	/*
+ 	 * Charger temperature: pause above 80 C, resume below 70 C. If it
+@@ -809,7 +847,7 @@ static bool pmi632_check(struct pmi632_chg *chg)
+ 	    (temp < ZONE_TEMP_MIN + TEMP_HYST || temp >= ZONE_TEMP_MAX - TEMP_HYST))
+ 		z = NULL;
+ 
+-	if (!z || chg->chg_hot) {
++	if (!z || chg->chg_hot || chg->vbat_high) {
+ 		ret = pmi632_charge_off(chg);
+ 		if (ret) {
+ 			pmi632_fault(chg, "disable write failed", ret);
+@@ -819,10 +857,14 @@ static bool pmi632_check(struct pmi632_chg *chg)
+ 			snprintf(chg->reason, sizeof(chg->reason),
+ 				 "paused: charger temperature (last read %d.%d C)",
+ 				 ctemp / 10, abs(ctemp % 10));
+-		else
++		else if (!z)
+ 			snprintf(chg->reason, sizeof(chg->reason),
+ 				 "paused: battery %d.%d C outside 0..60 C",
+ 				 temp / 10, abs(temp % 10));
++		else
++			snprintf(chg->reason, sizeof(chg->reason),
++				 "paused: battery %d uV above the float voltage %d uV",
++				 vbat, fv);
+ 		chg->paused = true;
+ 		if (!was_paused)
+ 			dev_warn(chg->dev, "charging %s\n", chg->reason);
+@@ -895,8 +937,13 @@ static int pmi632_control_on(struct pmi632_chg *chg)
+ 		dev_warn(chg->dev, "not enabling: battery voltage unreadable (%d)\n", ret);
+ 		return ret;
+ 	}
+-	if (vbat > min(chg->fv_uv, FV_MAX_UV) + VBAT_OV_MARGIN_UV) {
+-		dev_warn(chg->dev, "not enabling: battery at %d uV, above the float voltage\n",
++	/*
++	 * Only above the cell's rating. Above the float voltage "on" is
++	 * accepted and pmi632_check() pauses until the battery is back at
++	 * it (see VBAT_OV_MARGIN_UV).
++	 */
++	if (vbat > VBAT_OV_FAULT_UV) {
++		dev_warn(chg->dev, "not enabling: battery at %d uV, above the cell's rating\n",
+ 			 vbat);
+ 		return -EBUSY;
+ 	}
+@@ -904,14 +951,17 @@ static int pmi632_control_on(struct pmi632_chg *chg)
+ 	chg->control = CTRL_ON;
+ 	chg->paused = false;
+ 	chg->chg_hot = false;
++	chg->vbat_high = false;
++	chg->vbat_ok_checks = 0;
+ 	chg->applied = false;
+ 	chg->reason[0] = 0;
+ 	pmi632_check(chg);
+ 	if (chg->control != CTRL_ON)
+ 		return -EIO;	/* pmi632_check() switched it off again */
+-	dev_info(chg->dev, "charging on: %d.%d C, %d uV, limits %d uV %d uA, input %d uA\n",
++	dev_info(chg->dev, "charging on: %d.%d C, %d uV, limits %d uV %d uA, input %d uA%s%s\n",
+ 		 temp / 10, abs(temp % 10), vbat, min3(chg->fv_uv, z->fv_uv, FV_MAX_UV),
+-		 min3(chg->fcc_ua, z->fcc_ua, FCC_MAX_UA), ICL_UA);
++		 min3(chg->fcc_ua, z->fcc_ua, FCC_MAX_UA), ICL_UA,
++		 chg->paused ? ", " : "", chg->paused ? chg->reason : "");
+ 	schedule_delayed_work(&chg->monitor, MONITOR_PERIOD);
+ 	return 0;
+ }
+-- 
+2.53.0
+

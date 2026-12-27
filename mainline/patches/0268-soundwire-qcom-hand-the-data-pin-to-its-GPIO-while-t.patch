@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 16:19:28 +0000
+Subject: [PATCH] soundwire: qcom: hand the data pin to its GPIO while the
+ clock is stopped
+
+A peripheral that wants attention while the bus clock is stopped drives the
+data line high. Newer SoCs have an interrupt line for that. On SM6125 there
+is none: the vendor's driver uses the interrupt of the data pin's GPIO.
+
+The pin controller driver keeps the interrupt of a pin off as long as the
+pin is muxed to another function, and requesting the interrupt muxes the
+pin to GPIO, which would cut the controller off from its bus. So select the
+"sleep" pin state after the clock has been stopped and "default" before it
+starts, and after requesting the wake irq. A board uses this by having two
+such states for the data pin; without them nothing changes.
+
+The disable depth of the irq stays balanced: the pin controller's
+disable/enable around the mux change and the ones in this driver are
+separate counts.
+
+Without a wake irq the codec's jack detection could only work in the
+seconds after a recording, before the bus goes to sleep (doha #224).
+
+Not tested on hardware (doha #224): only the touched objects and the dtb
+were built (W=1 KCFLAGS=-Werror, p1241k config).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/soundwire/qcom.c | 21 +++++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index 86f1f52fd..fd43ed18a 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -10,6 +10,7 @@
+ #include <linux/debugfs.h>
+ #include <linux/of.h>
+ #include <linux/of_irq.h>
++#include <linux/pinctrl/consumer.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
+@@ -1794,6 +1795,14 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ 			dev_err(dev, "Failed to request soundwire wake irq\n");
+ 			goto err_init;
+ 		}
++
++		/*
++		 * If the wake irq is the GPIO of the bus's own data pin, the
++		 * request took the pin away from the controller. Give it back:
++		 * the detour makes the pin controller set the pins again.
++		 */
++		pinctrl_pm_select_sleep_state(dev);
++		pinctrl_pm_select_default_state(dev);
+ 	}
+ 
+ 	ctrl->bus.controller_id = -1;
+@@ -1927,6 +1936,11 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ 			disable_irq_nosync(ctrl->wake_irq);
+ 	}
+ 
++	/* The data pin back from the wake irq, see below */
++	ret = pinctrl_pm_select_default_state(dev);
++	if (ret)
++		return ret;
++
+ 	/* Without the clock the first register access could hang */
+ 	ret = clk_prepare_enable(ctrl->hclk);
+ 	if (ret)
+@@ -2012,6 +2026,13 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
+ 
+ 	usleep_range(300, 305);
+ 
++	/*
++	 * A peripheral wakes the stopped bus by driving the data line high.
++	 * Boards where that is seen through the GPIO of the data pin have a
++	 * sleep state that hands the pin to the GPIO.
++	 */
++	pinctrl_pm_select_sleep_state(dev);
++
+ 	if (ctrl->wake_irq > 0) {
+ 		if (irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
+ 			enable_irq(ctrl->wake_irq);
+-- 
+2.53.0
+

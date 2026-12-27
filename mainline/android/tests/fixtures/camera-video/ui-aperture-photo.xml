@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?><hierarchy rotation="0">
+<node index="0" text="" resource-id="" class="android.widget.Button" package="org.lineageos.aperture" content-desc="Flash mode" clickable="true" bounds="[900,1700][1020,1820]" />
+<node index="0" text="" resource-id="" class="android.widget.Button" package="org.lineageos.aperture" content-desc="Flip camera" clickable="true" bounds="[900,2000][1020,2120]" />
+<node index="0" text="" resource-id="" class="android.widget.Button" package="org.lineageos.aperture" content-desc="Gallery" clickable="true" bounds="[60,2000][180,2120]" />
+<node index="0" text="" resource-id="" class="android.widget.Button" package="org.lineageos.aperture" content-desc="Pro settings" clickable="true" bounds="[60,1700][180,1820]" />
+<node index="0" text="" resource-id="" class="android.widget.Button" package="org.lineageos.aperture" content-desc="Shutter" clickable="true" bounds="[440,1980][640,2140]" />
+<node index="0" text="1×" resource-id="" class="android.widget.Button" package="org.lineageos.aperture" content-desc="" clickable="true" bounds="[480,1720][600,1800]" />
+<node index="0" text="PHOTO" resource-id="" class="android.widget.Button" package="org.lineageos.aperture" content-desc="" clickable="true" bounds="[200,2200][400,2260]" />
+<node index="0" text="SCAN" resource-id="" class="android.widget.Button" package="org.lineageos.aperture" content-desc="" clickable="true" bounds="[700,2200][900,2260]" />
+<node index="0" text="VIDEO" resource-id="" class="android.widget.Button" package="org.lineageos.aperture" content-desc="" clickable="true" bounds="[450,2200][650,2260]" />
+</hierarchy>

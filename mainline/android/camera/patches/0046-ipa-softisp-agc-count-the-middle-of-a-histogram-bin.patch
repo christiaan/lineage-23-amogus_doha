@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 19:29:20 +0000
+Subject: [PATCH 46/48] ipa: softisp: agc: count the middle of a histogram bin
+
+The histogram has 64 bins, and each was counted with its lowest value. In a
+dark picture nearly all pixels are in the first bins, so its brightness came out
+far too low and the next exposure far too high: when the camera starts
+(1000 lines, gain 1) in a dim room, the first new exposure gave an almost
+white picture (doha_android#347).
+
+In a normally exposed picture it is half a bin of about 10, so pictures get
+about 5 % darker.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/ipa/softisp/algorithms/agc.cpp | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/ipa/softisp/algorithms/agc.cpp b/src/ipa/softisp/algorithms/agc.cpp
+index ea234bc..a7c9570 100644
+--- a/src/ipa/softisp/algorithms/agc.cpp
++++ b/src/ipa/softisp/algorithms/agc.cpp
+@@ -35,8 +35,13 @@ public:
+ 		 */
+ 		double sum = 0;
+ 
++		/*
++		 * A bin holds the values from i to i + 1, so count its centre.
++		 * With the lower edge a dark picture, with nearly all pixels in
++		 * the first bins, looks much darker than it is.
++		 */
+ 		for (size_t i = 0; i < yHist_.bins(); i++)
+-			sum += std::min<double>(yHist_.bins(), i * gain) * yHist_[i];
++			sum += std::min<double>(yHist_.bins(), (i + 0.5) * gain) * yHist_[i];
+ 
+ 		return sum / yHist_.total() / yHist_.bins();
+ 	}
+-- 
+2.53.0
+

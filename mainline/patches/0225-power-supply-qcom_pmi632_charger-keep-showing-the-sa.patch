@@ -1,0 +1,45 @@
+From 57af6fe5bf8ebdba122cd17a4d258fa21aca16b8 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 16:09:06 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: keep showing the saved
+ level once shown
+
+The 10-point window (CC_SAVED_TOL_PCT against the VBAT table level) was
+tested on every read before the count starts, so one VBAT sag under
+load flipped the shown level for a read (#302, p1223d: 4.200063 V maps
+to 85 %, |97 - 85| = 12 > 10, so capacity read 85 between 97 and 97).
+If that read is the last before the start, cc_saved_shown is false
+there and the level steps to the start value and then moves one point
+per poll: the dip patch 0224 meant to avoid.
+
+pmi632_cc_pending_pct() now skips the window test once cc_saved_shown
+is set. The first read still checks the window, the empty branch still
+clears the flag, the age and CC_SAVED_MAX_BOOT_S limits still end it,
+and pmi632_cc_saved_check() still judges the level against cc_start_pct
+at the start. Same locking (chg->lock); no PMIC or SDAM writes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index 22d7729a9..4cff85134 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -1523,6 +1523,12 @@ static int pmi632_cc_pending_pct(struct pmi632_chg *chg, int vbat_pct)
+ 		return -1;
+ 	pct = clamp_t(int, DIV_ROUND_CLOSEST_ULL(chg->cc_saved_nah * 100,
+ 						 BAT_DESIGN_NAH), 0, 100);
++	/*
++	 * Once shown, keep showing it: a VBAT sag under load must not flip
++	 * the level for a read. The start judges it against cc_start_pct.
++	 */
++	if (chg->cc_saved_shown)
++		return pct;
+ 	return abs(pct - vbat_pct) <= CC_SAVED_TOL_PCT ? pct : -1;
+ }
+ 
+-- 
+2.53.0
+

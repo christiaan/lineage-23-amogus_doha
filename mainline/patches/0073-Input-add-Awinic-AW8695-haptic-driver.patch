@@ -3,6 +3,11 @@ From: Claude <noreply@anthropic.com>
 Date: Mon, 14 Dec 2026 15:38:19 +0000
 Subject: [PATCH 1/2] Input: add Awinic AW8695 haptic driver
 
+The AW8695 is an Awinic LRA haptic driver IC on the Moto G8 Plus,
+controlled over I2C with a GPIO reset and interrupt. Add its devicetree
+binding and an input force-feedback driver that loads the RAM waveforms
+(1 click, 2 loopable long) and plays them for FF_RUMBLE and FF_PERIODIC.
+
 ---
  .../bindings/input/awinic,aw8695.yaml         |  48 ++
  drivers/input/misc/Kconfig                    |  13 +

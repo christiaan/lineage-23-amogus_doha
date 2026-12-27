@@ -1,0 +1,5 @@
+# SYNTHETIC, not from hardware: hand-made rows in the p1223c-2 column format for charge-check.sh selftest (#302). Charge stops at the 4.2 V float limit: Full, current about 0.
+uptime	adb	status	charge_control	behaviour	start_thr	end_thr	limit	online	voltage_now	current_now	capacity	health
+0	ok	Charging	on	-	-	-	-	1	4190000	120000	84	Good
+10	ok	Charging	on	-	-	-	-	1	4205000	30000	85	Good
+20	ok	Full	on	-	-	-	-	1	4208000	0	85	Good

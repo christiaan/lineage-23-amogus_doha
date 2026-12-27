@@ -1,0 +1,4 @@
+12-22 11:03:19.631  1295  1465 D libnfc_nci: nfaConnectionCallback: NFA_ACTIVATED_EVT: gIsSelectingRfInterface=0, sIsDisabling=0
+12-22 11:03:19.631  1295  1465 D libnfc_nci: NfcTag::setActivationState: state=2
+12-22 11:03:19.632  1295  1465 D libnfc_nci: notifyTagDiscovered: discovered=1
+12-22 11:03:19.632  1295  1465 D NfcService: onTagRfDiscovered: true

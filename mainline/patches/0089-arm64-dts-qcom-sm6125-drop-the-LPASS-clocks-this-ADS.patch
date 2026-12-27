@@ -10,9 +10,11 @@ SoundWire masters and the whole sound card:
 
   qcom-q6afe ...: cmd = 0x100f4 returned error = 0x3
   qcom-q6afe ...: AFE failed to vote (4)
-  va_macro a4a0000.codec: __pm_clk_enable: failed to enable clk ..., error -110
+  va_macro a4a0000.codec: __pm_clk_enable: failed to enable clk ...,
+    error -110
   qcom-q6afe ...: AFE set params failed -22
-  va_macro a4a0000.codec: __pm_clk_enable: failed to enable clk ..., error -22
+  va_macro a4a0000.codec: __pm_clk_enable: failed to enable clk ...,
+    error -22
 
 0x100f4 is the LPASS core hardware vote, which the SM6125 ADSP firmware
 answers with "unsupported", so LPASS_HW_DCODEC_VOTE can never be enabled;

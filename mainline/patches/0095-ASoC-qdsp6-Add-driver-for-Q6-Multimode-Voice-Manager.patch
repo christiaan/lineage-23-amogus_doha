@@ -197,7 +197,7 @@ index 000000000..f1f8d520b
 +
 +module_apr_driver(qcom_q6mvm_driver);
 +MODULE_DESCRIPTION("Q6 Multimode Voice Manager");
-+MODULE_LICENSE("GPL v2");
++MODULE_LICENSE("GPL");
 diff --git a/sound/soc/qcom/qdsp6/q6mvm.h b/sound/soc/qcom/qdsp6/q6mvm.h
 new file mode 100644
 index 000000000..51279eddb

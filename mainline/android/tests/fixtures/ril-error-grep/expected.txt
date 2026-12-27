@@ -1,0 +1,25 @@
+RIL errors: 14 lines, 12 requests (3 answered without error)
+count  request                                        error                    status owner worklist method
+    2  SET_LINK_CAPACITY_REPORTING_CRITERIA           REQUEST_NOT_SUPPORTED    N/S    none  setLinkCapacityReportingCriteria
+    1  CANCEL_USSD                                    REQUEST_NOT_SUPPORTED    N/S    none  cancelPendingUssd
+    1  DEVICE_IDENTITY                                RADIO_NOT_AVAILABLE      real   -     getDeviceIdentity
+    1  GET_MODEM_STATUS                               MODEM_ERR                real   #360  getModemStackStatus
+    1  GET_SIM_TYPE_INFO                              REQUEST_NOT_SUPPORTED    N/S    #281  getSimTypeInfo
+    1  IS_CELLULAR_IDENTIFIER_DISCLOSED_ENABLED       REQUEST_NOT_SUPPORTED    N/S    none  isCellularIdentifierTransparencyEnabled
+    1  SET_CELLULAR_IDENTIFIER_DISCLOSED_ENABLED      REQUEST_NOT_SUPPORTED    N/S    none  setCellularIdentifierTransparencyEnabled
+    1  SET_LINK_CAPACITY_REPORTING_CRITERIA           INTERNAL_ERR             N/S    none  setLinkCapacityReportingCriteria
+    1  SET_NETWORK_SELECTION_AUTOMATIC                REQUEST_NOT_SUPPORTED    N/S    none  setNetworkSelectionModeAutomatic
+    1  SET_NULL_CIPHER_AND_INTEGRITY_ENABLED          REQUEST_NOT_SUPPORTED    N/S    -     setNullCipherAndIntegrityEnabled
+    1  SET_SECURITY_ALGORITHMS_UPDATED_ENABLED        REQUEST_NOT_SUPPORTED    N/S    none  setSecurityAlgorithmsUpdatedEnabled
+    1  SET_TTY_MODE                                   REQUEST_NOT_SUPPORTED    N/S    none  setTtyMode
+    1  SIM_CLOSE_CHANNEL                              REQUEST_NOT_SUPPORTED    N/S    none  iccCloseLogicalChannel
+
+Seen in logcat, absent from the worklist (0):
+
+Worklist rows called at boot, never in this logcat (1):
+  getCellInfoList
+
+Status disagrees with the log (3):
+  getDeviceIdentity is real in the worklist but answered RADIO_NOT_AVAILABLE (1)
+  getModemStackStatus is real in the worklist but answered MODEM_ERR (1)
+  getBarringInfo is N/S in the worklist but answered without error (1)

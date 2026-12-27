@@ -1,0 +1,4 @@
+[   19.240072] doha-spk-prot: protection firmware complete for both amps
+[   26.615002] doha-spk-prot: SPK: CAL_AMBIENT 28, CAL_R 9000, CAL_STATUS 1, CAL_CHECKSUM 9001 written and read back
+[   26.920912] doha-spk-prot: RCV: CAL_AMBIENT 28, CAL_R 10000, CAL_STATUS 1, CAL_CHECKSUM 10001 written and read back
+[   26.962416] doha-spk-prot: calibration written and verified for both amps (PCM Source unchanged)

@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 17:45:00 +0000
+Subject: [PATCH] cgroup: v1: let CAP_SYS_NICE move other users' tasks
+
+Android's system_server (uid 1000, CAP_SYS_NICE) moves app processes
+between the cgroup v1 cpu/cpuset groups (/dev/cpuctl, /dev/cpuset:
+foreground, background, top-app) by writing their pid to cgroup.procs.
+__cgroup1_procs_write() only lets root, or a writer whose euid matches
+the task's uid or saved uid, do that, so every such write failed with
+EACCES (246 "AddTidToCgroup failed" per boot, #87 p1223f) and apps
+stayed in the root group. Android's common kernels allow CAP_SYS_NICE
+here for that reason. The capability is checked against the credentials
+of the opener of the file (file_ns_capable), like the rest of the
+function, so an inherited fd gains nothing.
+
+---
+ kernel/cgroup/cgroup-v1.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/cgroup/cgroup-v1.c b/kernel/cgroup/cgroup-v1.c
+--- a/kernel/cgroup/cgroup-v1.c
++++ b/kernel/cgroup/cgroup-v1.c
+@@ -523,7 +523,8 @@
+ 	tcred = get_task_cred(task);
+ 	if (!uid_eq(cred->euid, GLOBAL_ROOT_UID) &&
+ 	    !uid_eq(cred->euid, tcred->uid) &&
+-	    !uid_eq(cred->euid, tcred->suid))
++	    !uid_eq(cred->euid, tcred->suid) &&
++	    !file_ns_capable(of->file, tcred->user_ns, CAP_SYS_NICE))
+ 		ret = -EACCES;
+ 	put_cred(tcred);
+ 	if (ret)
+-- 
+2.51.0

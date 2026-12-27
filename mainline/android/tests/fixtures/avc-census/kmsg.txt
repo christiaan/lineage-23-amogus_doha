@@ -1,0 +1,4 @@
+<5>[   12.345678] audit: type=1400 audit(0.0:4): avc:  denied  { getattr } for  comm="doha_spk_prot.s" path="/dev/kmsg_debug" dev="tmpfs" ino=6 scontext=u:r:doha_spk_prot:s0 tcontext=u:object_r:kmsg_debug_device:s0 tclass=chr_file permissive=0
+<5>[   12.345678] audit: type=1400 audit(0.0:5): avc:  denied  { getattr } for  comm="doha_spk_prot.s" path="/dev/kmsg" dev="tmpfs" ino=5 scontext=u:r:doha_spk_prot:s0 tcontext=u:object_r:kmsg_device:s0 tclass=chr_file permissive=0
+<5>[   12.345678] audit: type=1400 audit(0.0:6): avc:  denied  { getattr } for  comm="doha_spk_prot.s" path="/dev/kmsg_debug" dev="tmpfs" ino=6 scontext=u:r:doha_spk_prot:s0 tcontext=u:object_r:kmsg_debug_device:s0 tclass=chr_file permissive=0
+<5>[   12.345678] audit: type=1400 audit(0.0:7): avc:  denied  { getattr } for  comm="doha_spk_prot.s" path="/dev/kmsg" dev="tmpfs" ino=5 scontext=u:r:doha_spk_prot:s0 tcontext=u:object_r:kmsg_device:s0 tclass=chr_file permissive=0

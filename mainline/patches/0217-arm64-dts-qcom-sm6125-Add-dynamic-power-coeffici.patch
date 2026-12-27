@@ -1,0 +1,95 @@
+From ade4963ea624a7450a6048e67e41788641f18c70 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 06:14:35 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125: Add dynamic-power-coefficient for
+ CPUs
+
+SM6125 has no energy model: cpufreq-hw registers one per policy through
+dev_pm_opp_of_register_em(), but without dynamic-power-coefficient it
+quietly gives up, so there are no perf domains and EAS stays off.
+
+Add 100 to the four Kryo 260 silver cores and 282 to the four gold
+cores. The values are borrowed from sm6115.dtsi, which has the same
+Kryo 260 4+4 layout and the same capacity-dmips-mhz (1024/1638). They
+are not measured on SM6125. The per-OPP power then comes from the OPP
+voltages that qcom-cpufreq-hw reads from the OSM LUT at runtime, so no
+opp-microwatt is needed.
+
+Not tested on hardware yet.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 397ebf4f3..de34ff4ff 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -55,6 +55,7 @@ cpu0: cpu@0 {
+ 			power-domains = <&cpu_pd0>;
+ 			power-domain-names = "psci";
+ 			capacity-dmips-mhz = <1024>;
++			dynamic-power-coefficient = <100>;
+ 			next-level-cache = <&l2_0>;
+ 			qcom,freq-domain = <&cpufreq_hw 0>;
+ 			operating-points-v2 = <&cpu0_opp_table>;
+@@ -77,6 +78,7 @@ cpu1: cpu@1 {
+ 			power-domains = <&cpu_pd1>;
+ 			power-domain-names = "psci";
+ 			capacity-dmips-mhz = <1024>;
++			dynamic-power-coefficient = <100>;
+ 			next-level-cache = <&l2_0>;
+ 			qcom,freq-domain = <&cpufreq_hw 0>;
+ 			operating-points-v2 = <&cpu0_opp_table>;
+@@ -94,6 +96,7 @@ cpu2: cpu@2 {
+ 			power-domains = <&cpu_pd2>;
+ 			power-domain-names = "psci";
+ 			capacity-dmips-mhz = <1024>;
++			dynamic-power-coefficient = <100>;
+ 			next-level-cache = <&l2_0>;
+ 			qcom,freq-domain = <&cpufreq_hw 0>;
+ 			operating-points-v2 = <&cpu0_opp_table>;
+@@ -111,6 +114,7 @@ cpu3: cpu@3 {
+ 			power-domains = <&cpu_pd3>;
+ 			power-domain-names = "psci";
+ 			capacity-dmips-mhz = <1024>;
++			dynamic-power-coefficient = <100>;
+ 			next-level-cache = <&l2_0>;
+ 			qcom,freq-domain = <&cpufreq_hw 0>;
+ 			operating-points-v2 = <&cpu0_opp_table>;
+@@ -128,6 +132,7 @@ cpu4: cpu@100 {
+ 			power-domains = <&cpu_pd4>;
+ 			power-domain-names = "psci";
+ 			capacity-dmips-mhz = <1638>;
++			dynamic-power-coefficient = <282>;
+ 			next-level-cache = <&l2_1>;
+ 			qcom,freq-domain = <&cpufreq_hw 1>;
+ 			operating-points-v2 = <&cpu4_opp_table>;
+@@ -150,6 +155,7 @@ cpu5: cpu@101 {
+ 			power-domains = <&cpu_pd5>;
+ 			power-domain-names = "psci";
+ 			capacity-dmips-mhz = <1638>;
++			dynamic-power-coefficient = <282>;
+ 			next-level-cache = <&l2_1>;
+ 			qcom,freq-domain = <&cpufreq_hw 1>;
+ 			operating-points-v2 = <&cpu4_opp_table>;
+@@ -167,6 +173,7 @@ cpu6: cpu@102 {
+ 			power-domains = <&cpu_pd6>;
+ 			power-domain-names = "psci";
+ 			capacity-dmips-mhz = <1638>;
++			dynamic-power-coefficient = <282>;
+ 			next-level-cache = <&l2_1>;
+ 			qcom,freq-domain = <&cpufreq_hw 1>;
+ 			operating-points-v2 = <&cpu4_opp_table>;
+@@ -184,6 +191,7 @@ cpu7: cpu@103 {
+ 			power-domains = <&cpu_pd7>;
+ 			power-domain-names = "psci";
+ 			capacity-dmips-mhz = <1638>;
++			dynamic-power-coefficient = <282>;
+ 			next-level-cache = <&l2_1>;
+ 			qcom,freq-domain = <&cpufreq_hw 1>;
+ 			operating-points-v2 = <&cpu4_opp_table>;
+-- 
+2.53.0
+

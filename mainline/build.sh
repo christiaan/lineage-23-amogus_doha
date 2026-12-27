@@ -38,6 +38,29 @@
 # its own KOUT (~/android/doha-mainline-kernel-out-m1). Without it the
 # kernel is the test-init one, as for boots 1-7.
 #
+# Stale-config guard (#363): an out dir keeps the choices of the first
+# "config" (olddefconfig never re-applies fragments), so a branch with new
+# fragment symbols built in an old KOUT silently lacks them. "config"
+# therefore verifies that every fragment value is in .config (value
+# mismatch: FAILED; symbol the kernel doesn't know: warning) and writes
+# $KOUT/.doha-config-stamp (kernel version, git HEAD of KSRC, sha256 of
+# the fragments, ANDROID). kernel, camera, panels, headers and the build
+# part of "all" refuse to run when the stamp is missing or differs: rerun
+# "config", or FORCE=1 to build anyway (also turns config's mismatches
+# into warnings). EXTRA_FRAGMENTS="a b" (paths or bare names, as in #364) appends fragments after the
+# standard ones, e.g. "scs" / "scs cfi-permissive" merge config-scs.fragment /
+# config-cfi-permissive.fragment, "scs cfi" the enforcing config-cfi.fragment;
+# "cfi" with "cfi-permissive" exits 2. ANDROID=1 with EXTRA_FRAGMENTS unset
+# defaults to "scs cfi" (enforcing, #364); build without it with NO_CFI=1 or
+# EXTRA_FRAGMENTS= (empty). An older KOUT goes stale: rerun "config".
+# (Hardening test builds: docs/mainline/HARDENING.md; use a separate KOUT and
+# NAME per variant.)
+# W=1 build.sh kernel|camera|panels builds with extra warnings (also W=2, 3);
+# the panels step always uses at least W=1. After a kernel/camera step the
+# "doha warnings" are those in files that mainline/patches/ touch (not only
+# paths containing "doha").
+# "selftest" checks the guard on a fake out dir (no kernel).
+#
 # Needs: the mainline checkout with mainline/patches applied
 # (KSRC), and an AOSP tree for clang, flex/bison, mkbootimg (AOSP); with
 # ANDROID=1 also its rustc 1.91.1 and bindgen (RUSTC, BINDGEN).
@@ -67,13 +90,57 @@ RUSTC=${RUSTC:-$AOSP/prebuilts/rust-toolchain/linux-x86/1.91.1/bin/rustc}
 BINDGEN=${BINDGEN:-$AOSP/prebuilts/clang-tools/linux-x86/bin/bindgen}
 FRAGMENTS=("$HERE/config-doha.fragment")
 [ "${ANDROID:-0}" = 1 ] && FRAGMENTS+=("$HERE/config-android.fragment")
+# Extras (#364; default for ANDROID=1 below), merged last so they win over the fragments above.
+# Space-separated paths or bare names: EXTRA_FRAGMENTS="scs" adds
+# config-scs.fragment, "scs cfi-permissive" both. Unset = no extras, except ANDROID=1 (see below).
+# cfi (enforcing) and cfi-permissive set CONFIG_CFI_PERMISSIVE to opposite
+# values; the later fragment would silently win, so refuse the pair (#364).
+# Names are matched on the resolved file name, so paths count too.
+check_extra_fragments() { # fragment names or paths
+	local f b cfi=0 perm=0
+	for f in "$@"; do
+		b=${f##*/}; b=${b#config-}; b=${b%.fragment}
+		[ "$b" = cfi ] && cfi=1
+		[ "$b" = cfi-permissive ] && perm=1
+	done
+	if [ $cfi = 1 ] && [ $perm = 1 ]; then
+		echo "EXTRA_FRAGMENTS: cfi and cfi-permissive conflict (enforcing vs permissive CFI): pick one"
+		return 2
+	fi
+}
+# Android test images default to "scs cfi" (enforcing kCFI + shadow call
+# stack, #364: p1229-cfi ran ~1340 s clean). Opt out with NO_CFI=1 or an
+# explicitly empty EXTRA_FRAGMENTS=; any other value replaces the default.
+# Non-Android builds keep "no extras".
+default_extra_fragments() { # prints the fragments to merge
+	if [ -n "${EXTRA_FRAGMENTS+x}" ]; then echo "$EXTRA_FRAGMENTS"
+	elif [ "${ANDROID:-0}" = 1 ] && [ "${NO_CFI:-0}" != 1 ]; then echo "scs cfi"
+	fi
+}
+EXTRA_FRAGMENTS=$(default_extra_fragments)
+check_extra_fragments ${EXTRA_FRAGMENTS:-} || exit 2
+for f in ${EXTRA_FRAGMENTS:-}; do
+	[ -f "$f" ] || f="$HERE/config-$f.fragment"
+	[ -f "$f" ] || { echo "no such fragment: $f"; exit 1; }
+	FRAGMENTS+=("$f")
+done
 
 export PATH=$CLANG/bin:$BT/linux-x86/bin:$PATH
 export BISON_PKGDATADIR=$BT/common/bison
 export M4=$BT/linux-x86/bin/m4
 MAKE=(make -C "$KSRC" O="$KOUT" ARCH=arm64 LLVM=1 RUSTC="$RUSTC" BINDGEN="$BINDGEN" -j"$(nproc)")
+# W=1 (or 2, 3, 1e...) as an environment variable is ignored by kbuild: it only
+# reads W from the make command line (KBUILD_EXTRA_WARN from either). So
+# pass it on the command line: "W=1 build.sh kernel" gives the extra warnings
+# (#87: p1223d/p1223e "W=1" builds had none).
+[ -n "${W:-}" ] && MAKE+=(W="$W")
 
+if [ "${1:-}" = selftest ]; then
+	ST=$(mktemp -d); trap 'rm -rf "$ST"' EXIT
+	KSRC=$ST/ksrc KOUT=$ST/out OUTDIR=$ST/o LOGDIR=$ST/o/logs
+fi
 mkdir -p "$KOUT" "$OUTDIR" "$LOGDIR"
+STAMP=$KOUT/.doha-config-stamp
 
 run() { # name, command...
 	local name=$1; shift
@@ -85,32 +152,155 @@ run() { # name, command...
 	echo "ok: $name"
 }
 
+# --- stale-config guard (#363) ---
+stamp_content() {
+	local mk=$KSRC/Makefile ver head
+	ver=$(sed -nE 's/^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION) *= *//p' "$mk" 2>/dev/null | tr -d '\n ' || true)
+	head=$(git -C "$KSRC" rev-parse HEAD 2>/dev/null || echo nogit)
+	echo "kernel=$ver"
+	echo "head=$head"
+	echo "fragments=$(cat "${FRAGMENTS[@]}" | sha256sum | cut -d' ' -f1)"
+	echo "android=${ANDROID:-0}"
+}
+
+stamp_write() { stamp_content > "$STAMP"; }
+
+# Refuse to build from an out dir whose config doesn't match this tree
+# and these fragments.
+stamp_check() {
+	if [ "${FORCE:-0}" = 1 ]; then echo "warning: FORCE=1, config stamp not checked"; return 0; fi
+	if [ ! -f "$STAMP" ]; then
+		echo "FAILED: $KOUT has no config stamp (never configured with this build.sh, or config failed)."
+		echo "  Fix: rerun '${ANDROID:+ANDROID=$ANDROID }$0 config', or FORCE=1 to build anyway."
+		return 1
+	fi
+	local cur; cur=$(stamp_content)
+	if [ "$cur" != "$(cat "$STAMP")" ]; then
+		echo "FAILED: $KOUT was configured for something else than this tree/fragments/ANDROID flag:"
+		diff <(cat "$STAMP") <(echo "$cur") | sed -n 's/^[<>] /  /p;' | sed 's/^/  stamp-vs-now: /' || true
+		echo "  Fix: rerun '$0 config' (same ANDROID/EXTRA_FRAGMENTS), or FORCE=1 to build anyway."
+		return 1
+	fi
+}
+
+# Every fragment line must be in .config with its value. Last fragment
+# wins, as in merge_config.sh; "# CONFIG_X is not set" = n. Returns 1 on a
+# value mismatch; a symbol the kernel doesn't have is only a warning.
+verify_config() {
+	local cfg=$KOUT/.config bad=0 l sym val
+	while IFS= read -r l; do
+		sym=${l%%=*}; val=${l#*=}
+		if [ "$val" = n ]; then
+			if grep -q "^$sym=" "$cfg"; then echo "config: $sym still set"; bad=1; fi
+		elif grep -qx "$sym=$val" "$cfg"; then :
+		elif ! grep -q "^$sym=\|^# $sym is not set" "$cfg"; then
+			echo "config: warning: $sym is not known to this kernel (wanted $l)"
+		else
+			echo "config: wanted $l, got: $(grep "^$sym=\|^# $sym " "$cfg")"; bad=1
+		fi
+	done < <(cat "${FRAGMENTS[@]}" | sed -E 's/^# (CONFIG_[A-Za-z0-9_]+) is not set$/\1=n/' | grep -E '^CONFIG_' | tac | awk -F= '!seen[$1]++')
+	if [ $bad = 1 ]; then
+		if [ "${FORCE:-0}" = 1 ]; then echo "warning: FORCE=1, config mismatches ignored"; return 0; fi
+		echo "FAILED: .config differs from the fragments (listed above)"
+		return 1
+	fi
+}
+
+# Warning lines of a build log that are in a file one of our patches touches
+# (the "+++ b/<path>" lines of mainline/patches/*.patch).
+doha_warnings() { # log
+	local files
+	files=$(mktemp)
+	grep -h '^+++ b/' "$HERE"/patches/*.patch 2>/dev/null | sed 's#^+++ b/##' | sort -u > "$files"
+	grep -n 'warning:' "$1" | grep -F -f "$files" || echo "no warnings in files our patches touch"
+	rm -f "$files"
+}
+
+do_selftest() {
+	local n=0 fail=0 rc
+	t() { # name, expected rc (0/1), command...
+		local name=$1 want=$2; shift 2
+		rc=0; ( "$@" ) > "$ST/out.txt" 2>&1 || rc=$?
+		n=$((n+1))
+		if [ "$rc" != "$want" ]; then
+			echo "FAIL: $name (rc $rc, want $want)"; sed 's/^/    /' "$ST/out.txt"; fail=$((fail+1))
+		else echo "ok: $name"; fi
+	}
+	mkdir -p "$KSRC"
+	printf 'VERSION = 7\nPATCHLEVEL = 4\nSUBLEVEL = 0\nEXTRAVERSION = -rc1\n' > "$KSRC/Makefile"
+	git -C "$KSRC" init -q && git -C "$KSRC" add Makefile &&
+		git -C "$KSRC" -c user.name=t -c user.email=t@t commit -qm init
+	printf 'CONFIG_A=y\nCONFIG_B=m\n# CONFIG_C is not set\n' > "$ST/f1"
+	printf 'CONFIG_D=y\n' > "$ST/f2"
+	FRAGMENTS=("$ST/f1")
+	printf 'CONFIG_A=y\nCONFIG_B=m\n# CONFIG_C is not set\n' > "$KOUT/.config"
+	t "verify ok" 0 verify_config
+	t "no stamp refused" 1 stamp_check
+	stamp_write
+	t "fresh stamp passes" 0 stamp_check
+	( FORCE=1; rm "$STAMP"; stamp_check ) > "$ST/out.txt" 2>&1 && echo "ok: FORCE=1 skips stamp" || { echo "FAIL: FORCE=1 skips stamp"; fail=$((fail+1)); }
+	stamp_write
+	printf 'CONFIG_A=y\nCONFIG_B=y\n# CONFIG_C is not set\n' > "$KOUT/.config"
+	t "value mismatch (B=m wanted, =y)" 1 verify_config
+	printf 'CONFIG_A=y\nCONFIG_B=m\nCONFIG_C=y\n' > "$KOUT/.config"
+	t "n wanted but set" 1 verify_config
+	( FORCE=1; verify_config ) > "$ST/out.txt" 2>&1 && echo "ok: FORCE=1 verify" || { echo "FAIL: FORCE=1 verify"; fail=$((fail+1)); }
+	printf 'CONFIG_A=y\nCONFIG_B=m\n' > "$KOUT/.config"
+	printf '\nCONFIG_UNKNOWN=y\n' >> "$ST/f1"
+	t "unknown symbol only warns" 0 verify_config
+	grep -q 'warning.*CONFIG_UNKNOWN' "$ST/out.txt" || { echo "FAIL: no warning text"; fail=$((fail+1)); }
+	t "fragment changed -> stale" 1 stamp_check
+	stamp_write
+	t "restamped" 0 stamp_check
+	FRAGMENTS+=("$ST/f2")
+	t "extra fragment -> stale" 1 stamp_check
+	FRAGMENTS=("$ST/f1")
+	t "back to same fragments" 0 stamp_check
+	FRAGMENTS+=("$HERE/config-scs.fragment")
+	t "EXTRA_FRAGMENTS=scs -> stale" 1 stamp_check
+	FRAGMENTS=("$ST/f1")
+	( ANDROID=1; stamp_check ) > "$ST/out.txt" 2>&1 && { echo "FAIL: ANDROID flag change"; fail=$((fail+1)); } || echo "ok: ANDROID flag change -> stale"
+	printf 'x\n' > "$KSRC/x"; git -C "$KSRC" add x; git -C "$KSRC" -c user.name=t -c user.email=t@t commit -qm two
+	t "kernel git HEAD changed -> stale" 1 stamp_check
+	stamp_write
+	sed -i 's/PATCHLEVEL = 4/PATCHLEVEL = 5/' "$KSRC/Makefile"
+	t "kernel version changed -> stale" 1 stamp_check
+	local pf; pf=$(grep -h '^+++ b/' "$HERE"/patches/*.patch | sed -n '1s#^+++ b/##p')
+	printf '%s/%s:1:2: warning: x [-Wy]\nother/file.c:3:4: warning: z\n' "$KSRC" "$pf" > "$ST/log"
+	[ "$(doha_warnings "$ST/log" | grep -c 'warning:')" = 1 ] && echo "ok: doha_warnings filter" || { echo "FAIL: doha_warnings filter"; fail=$((fail+1)); }
+	t "EXTRA_FRAGMENTS cfi + cfi-permissive refused" 2 check_extra_fragments scs cfi cfi-permissive
+	t "EXTRA_FRAGMENTS cfi-permissive + paths refused" 2 check_extra_fragments "$HERE/config-cfi.fragment" cfi-permissive
+	t "EXTRA_FRAGMENTS scs cfi ok" 0 check_extra_fragments scs cfi
+	t "EXTRA_FRAGMENTS scs cfi-permissive ok" 0 check_extra_fragments scs cfi-permissive
+	dx() { ( unset EXTRA_FRAGMENTS NO_CFI ANDROID; eval "$1"; default_extra_fragments ); }
+	[ "$(dx 'ANDROID=1')" = "scs cfi" ] && echo "ok: ANDROID=1 defaults to scs cfi" || { echo "FAIL: ANDROID=1 default"; fail=$((fail+1)); }
+	[ -z "$(dx ':')" ] && echo "ok: non-Android has no default extras" || { echo "FAIL: non-Android default"; fail=$((fail+1)); }
+	[ -z "$(dx 'ANDROID=1 NO_CFI=1')" ] && echo "ok: NO_CFI=1 opts out" || { echo "FAIL: NO_CFI=1"; fail=$((fail+1)); }
+	[ -z "$(dx 'ANDROID=1 EXTRA_FRAGMENTS=')" ] && echo "ok: EXTRA_FRAGMENTS= opts out" || { echo "FAIL: empty EXTRA_FRAGMENTS"; fail=$((fail+1)); }
+	[ "$(dx 'ANDROID=1 EXTRA_FRAGMENTS=scs')" = scs ] && echo "ok: EXTRA_FRAGMENTS=scs replaces default" || { echo "FAIL: EXTRA_FRAGMENTS=scs"; fail=$((fail+1)); }
+	[ $fail = 0 ] && echo "selftest: all passed" || { echo "selftest: $fail FAILED"; exit 1; }
+}
+
 do_config() {
 	run defconfig "${MAKE[@]}" defconfig
 	run merge env -C "$KOUT" "$KSRC/scripts/kconfig/merge_config.sh" -m \
 		-O "$KOUT" "$KOUT/.config" "${FRAGMENTS[@]}"
 	run olddefconfig "${MAKE[@]}" olddefconfig
-	# Report fragment lines that did not end up in .config (the last
-	# fragment wins, as in merge_config.sh; "# CONFIG_X is not set" = n)
-	cat "${FRAGMENTS[@]}" | sed -E 's/^# (CONFIG_[A-Za-z0-9_]+) is not set$/\1=n/' | grep -E '^CONFIG_' | tac | awk -F= '!seen[$1]++' | while IFS= read -r l; do
-		sym=${l%%=*}; val=${l#*=}
-		if [ "$val" = n ]; then
-			grep -q "^$sym=" "$KOUT/.config" && echo "config: $sym still set"
-		else
-			grep -qx "$sym=$val" "$KOUT/.config" || echo "config: wanted $l, got: $(grep "^$sym=\|# $sym " "$KOUT/.config" || echo missing)"
-		fi
-	done || true
+	rm -f "$STAMP"
+	verify_config || exit 1
 	# Without rustc/bindgen olddefconfig silently drops RUST and with it
 	# binder; Android can't boot without it, so stop here.
 	if [ "${ANDROID:-0}" = 1 ] && ! grep -qx 'CONFIG_ANDROID_BINDER_IPC_RUST=y' "$KOUT/.config"; then
 		echo "FAILED: no Rust binder in .config (RUSTC=$RUSTC BINDGEN=$BINDGEN)"
 		exit 1
 	fi
+	stamp_write
+	echo "ok: config stamp $STAMP"
 }
 
 do_kernel() {
 	run kernel "${MAKE[@]}" Image.gz qcom/sm6125-motorola-doha.dtb
-	grep -n -i 'warning' "$LOGDIR/kernel.log" | grep -i 'doha' || echo "no doha warnings"
+	doha_warnings "$LOGDIR/kernel.log"
 	# The PMI632 charger is a module (#153): the init loads it in
 	# doha.chgtest runs, after its register dump. A single-module build
 	# needs vmlinux, so after the kernel.
@@ -130,7 +320,7 @@ do_camera() {
 	local m mods out=$KOUT/doha-camera-modules
 	mapfile -t mods < <(grep -v '^#' "$HERE/camera/modules.txt")
 	run camera-modules "${MAKE[@]}" "${mods[@]}"
-	grep -n -i 'warning' "$LOGDIR/camera-modules.log" || echo "no camera module warnings"
+	doha_warnings "$LOGDIR/camera-modules.log"
 	rm -rf "$out"
 	mkdir -p "$out"
 	for m in "${mods[@]}"; do
@@ -145,7 +335,7 @@ do_camera() {
 # touchscreens, variant selector, PMI632 LCDB, doha sound card, TA test,
 # PMI632 charger and the ADC5 channel it needs)
 do_panels() {
-	run panels "${MAKE[@]}" W=1 \
+	run panels "${MAKE[@]}" W="${W:-1}" \
 		drivers/gpu/drm/panel/panel-motorola-doha-ft8719.o \
 		drivers/gpu/drm/panel/panel-motorola-doha-hx83112a.o \
 		drivers/interconnect/qcom/sm6125.o \
@@ -253,6 +443,11 @@ mkimg() { # dir, cmdline, output
 }
 
 case ${1:-all} in
+kernel|camera|panels|headers) stamp_check || exit 1 ;;
+esac
+
+case ${1:-all} in
+selftest) do_selftest ;;
 config) do_config ;;
 kernel) do_kernel ;;
 camera) do_camera ;;
@@ -261,5 +456,5 @@ headers) run headers "${MAKE[@]}" headers ;;
 initramfs) do_initramfs ;;
 bootimg) do_bootimg ;;
 all) do_config; do_kernel; do_panels; run headers "${MAKE[@]}" headers; do_initramfs; do_bootimg ;;
-*) echo "usage: $0 [config|kernel|panels|headers|initramfs|bootimg|all]"; exit 2 ;;
+*) echo "usage: $0 [config|kernel|camera|panels|headers|initramfs|bootimg|all|selftest]"; exit 2 ;;
 esac

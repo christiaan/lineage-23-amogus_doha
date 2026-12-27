@@ -2,7 +2,27 @@
 # modem services and the USB modes start on these.
 get_prop(vendor_init, vendor_doha_modem_prop)
 get_prop(vendor_init, vendor_doha_ro_prop)
+get_prop(vendor_init, vendor_doha_audio_prop)
 get_prop(vendor_init, vendor_doha_usb_prop)
+get_prop(vendor_init, vendor_doha_fps_prop)
 get_prop(vendor_init, vendor_usb_config_prop)
+# init.doha.rc removes its /dev/block/bootdevice link once the boot has
+# completed (#252). AOSP gives vendor_init create, not unlink, on links in
+# /dev.
+allow vendor_init block_device:lnk_file unlink;
+# init.doha.rc turns the hung task detector back on after AOSP's init.rc
+# writes 0 (#252); AOSP lets only init and llkd write proc_hung_task.
+allow vendor_init proc_hung_task:file w_file_perms;
 # PRODUCT_VENDOR_PROPERTIES: vendor.minigbm.debug
 set_prop(vendor_init, vendor_graphics_prop)
+
+# SELINUX-ENFORCING.md row 22 (#231): the vendor build.prop that the LineageOS
+# device tree and device/qcom/common generate carries properties of core
+# classes (ro.lmk.threshold_decay, persist.demo.hdmirotationlock,
+# persist.debug.wfd.enable, ro.product.bevice [sic], bluetooth.profile.{tbs,vc}.
+# server.enabled, ril.subscription.types). init loads it as vendor_init, and
+# AOSP gives vendor_init no set on default_prop, persist_debug_prop,
+# bluetooth_prop or radio_prop. The properties stay unset: nothing here needs
+# them (no LE Audio, CDMA, Miracast or HDMI; lmkd has its defaults). Silence
+# the denials instead of widening vendor_init.
+dontaudit vendor_init { default_prop persist_debug_prop bluetooth_prop radio_prop }:property_service set;

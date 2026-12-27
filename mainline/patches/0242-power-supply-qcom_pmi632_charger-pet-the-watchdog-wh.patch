@@ -1,0 +1,99 @@
+From d34f4d09850b604783d941ec91fbfdd7023407ab Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 23 Dec 2026 16:19:28 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: pet the watchdog while
+ paused
+
+The monitor petted the PMIC charger watchdog only when charging was on,
+so nothing petted it during a pause. Since the previous patch, a battery
+above the float voltage + 0.1 V pauses until it has drained to the float
+voltage on the phone's load, which can take tens of minutes, far past
+the bootloader's bark+bite time (128 s bark; bite field 0, length
+unknown, "bite disables charging").
+So the bite now lands in most of these pauses.
+
+After a bite the PMIC sat in DISABLE (st1 7) with the enable command
+still 1 and stayed there until the reboot (#153 run 1). Later "off" and
+"on" cycles, which write the enable 0 then 1 and pet after each "on",
+did charge again (#302 c17402), but which step brings it back isn't
+known, and a resume does the enable first and the pet after. Rather
+than depend on that, pet during the pause too, after the disable and
+input suspend were read back. A resume is then the same as charging
+that was never paused, the case runs 3 and later showed working.
+
+Safety: while paused, charging is disabled and the input suspended in
+the registers, so the pet keeps nothing charging. If the driver stops,
+nothing pets and the bite still lands. "off", faults and unbind still
+stop the pets.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 31 ++++++++++++++++------
+ 1 file changed, 23 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index 0baea080b..2aedf112c 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -246,10 +246,22 @@ enum {
+  * it on with "bite disables charging" (wd_bb=8c: bark field 3 = 128 s,
+  * bite field 0), so charging stopped about 80 s after we switched it on
+  * (#153, 2026-12-06). It is kept as a safety net: pmi632_check() pets it
+- * only after all its checks passed and pmi632_apply() enabled charging
+- * (read back), so every MONITOR_PERIOD while charging is on. While
+- * paused, after a fault or "off", or if this driver stops running, nothing
+- * pets it and the PMIC stops charging by itself at the bite.
++ * every MONITOR_PERIOD while control is "on", either after all its checks
++ * passed and pmi632_apply() enabled charging (read back), or during a
++ * pause after pmi632_charge_off() disabled charging and suspended the
++ * input (read back). After a fault or "off", or if this driver stops
++ * running, nothing pets it and the PMIC stops charging by itself at the
++ * bite.
++ *
++ * Petting during a pause keeps the bite from landing in one: a pause
++ * above the float voltage lasts until the battery drained to it, tens of
++ * minutes. After a bite (run 1 of #153) the PMIC sat in DISABLE (st1 7)
++ * with the enable command still 1 until the reboot. Later "off" and "on"
++ * cycles (enable 0 then 1, each "on" followed by a pet) charged again
++ * after one (#302 c17402), but which step of that brings it back isn't
++ * known. With the pet kept up a resume is the same as charging that was
++ * never paused. Safety is unchanged: charging is off in the registers
++ * while paused, and a hung driver stops petting.
+  */
+ #define MISC_WDOG_PET		0x643
+ #define  MISC_WDOG_PET_BIT	BIT(0)
+@@ -748,9 +760,10 @@ static int pmi632_apply(struct pmi632_chg *chg, const struct pmi632_zone *z)
+ 
+ /*
+  * Called with chg->lock held, only from pmi632_check() right after
+- * pmi632_apply() succeeded. All callers of pmi632_check() hold the lock
+- * and see CTRL_ON, and "off", faults and pmi632_stop() switch control away
+- * under the same lock, so no pet can follow a disable. A failed pet is
++ * pmi632_apply() succeeded, or after pmi632_charge_off() succeeded for a
++ * pause. All callers of pmi632_check() hold the lock and see CTRL_ON, and
++ * "off", faults and pmi632_stop() switch control away under the same
++ * lock, so no pet can follow them. A failed pet is
+  * only logged: the bite then stops charging, the safe direction.
+  */
+ static void pmi632_wdog_pet(struct pmi632_chg *chg)
+@@ -758,7 +771,7 @@ static void pmi632_wdog_pet(struct pmi632_chg *chg)
+ 	int ret;
+ 
+ 	lockdep_assert_held(&chg->lock);
+-	if (WARN_ON_ONCE(!allow_control || chg->control != CTRL_ON || chg->paused))
++	if (WARN_ON_ONCE(!allow_control || chg->control != CTRL_ON))
+ 		return;
+ 	ret = regmap_write(chg->regmap, chg->base + MISC_WDOG_PET,
+ 			   MISC_WDOG_PET_BIT);
+@@ -866,6 +879,8 @@ static bool pmi632_check(struct pmi632_chg *chg)
+ 				 "paused: battery %d uV above the float voltage %d uV",
+ 				 vbat, fv);
+ 		chg->paused = true;
++		/* Charging is off (read back): keep the bite out of the pause */
++		pmi632_wdog_pet(chg);
+ 		if (!was_paused)
+ 			dev_warn(chg->dev, "charging %s\n", chg->reason);
+ 		return !was_paused;
+-- 
+2.53.0
+

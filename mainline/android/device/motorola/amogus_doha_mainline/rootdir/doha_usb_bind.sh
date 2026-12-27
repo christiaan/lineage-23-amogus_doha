@@ -23,8 +23,35 @@ state() {
     setprop vendor.doha.usb.bound ""
     setprop vendor.doha.usb.bound "$1"
 }
-G=/config/usb_gadget/g1
+# DOHA_USB_GADGET / DOHA_USB_FFS / DOHA_USB_KMSG override paths for the host
+# selftest (mainline/android/tests/doha-usb-bind-selftest.sh); unset on the phone.
+G=${DOHA_USB_GADGET:-/config/usb_gadget/g1}
 C=$G/configs/b.1
+
+# "unbind" mode (#254, backlog 710; drafted, no init.doha.rc trigger calls it
+# yet): the clean UDC unbind. AOSP's `write UDC "none"` fails with EBUSY on
+# mainline: configfs.c's UDC store only unregisters the gadget for an empty
+# name (after dropping one trailing newline), and any other name, "none"
+# included, is taken as a controller to bind and gets -EBUSY while one is
+# bound. So write a bare newline, read the file back, and report. Reports
+# through the log and the exit status (0 unbound, 1 still bound); the
+# vendor.doha.usb.bound state is cleared on success so a later bind of the
+# same mode fires its trigger again.
+unbind() {
+    if echo "" > $G/UDC 2>/dev/null && [ -z "$(cat $G/UDC 2>/dev/null)" ]; then
+        setprop vendor.doha.usb.bound ""
+        log -t doha_usb_bind "unbound"
+        return 0
+    fi
+    msg="UDC unbind FAILED: $G/UDC still reads '$(cat $G/UDC 2>/dev/null)'"
+    log -p e -t doha_usb_bind "$msg"
+    echo "doha_usb_bind: $msg" > ${DOHA_USB_KMSG:-/dev/kmsg} 2>/dev/null
+    return 1
+}
+if [ "$1" = unbind ]; then
+    unbind
+    exit $?
+fi
 
 # "verify" mode (init.doha.rc's ncm actions, which write the UDC from init
 # itself): read the UDC back; sys.usb.state is set only if the bind took,
@@ -35,7 +62,7 @@ if [ "$1" = verify ]; then
     else
         msg="UDC bind FAILED for $(getprop sys.usb.config): $G/UDC reads '$(cat $G/UDC 2>/dev/null)', want '$(getprop sys.usb.controller)'"
         log -p e -t doha_usb_bind "$msg"
-        echo "doha_usb_bind: $msg" > /dev/kmsg 2>/dev/null
+        echo "doha_usb_bind: $msg" > ${DOHA_USB_KMSG:-/dev/kmsg} 2>/dev/null
     fi
     exit 0
 fi
@@ -53,7 +80,7 @@ while :; do
     ffsmtp*) dir=mtp ;;
     *) exit 0 ;;
     esac
-    ep=/dev/usb-ffs/$dir/ep3
+    ep=${DOHA_USB_FFS:-/dev/usb-ffs}/$dir/ep3
     i=0
     while [ ! -e "$ep" ] && [ $i -lt 50 ]; do
         sleep 0.1
@@ -94,7 +121,7 @@ while :; do
     else
         msg="UDC bind FAILED for $cfg: $G/UDC reads '$(cat $G/UDC 2>/dev/null)', want '$(getprop sys.usb.controller)'"
         log -p e -t doha_usb_bind "$msg"
-        echo "doha_usb_bind: $msg" > /dev/kmsg 2>/dev/null
+        echo "doha_usb_bind: $msg" > ${DOHA_USB_KMSG:-/dev/kmsg} 2>/dev/null
     fi
     # a switch that arrived after the check above was ignored by init
     [ "$(getprop sys.usb.config)" = "$cfg" ] && exit 0

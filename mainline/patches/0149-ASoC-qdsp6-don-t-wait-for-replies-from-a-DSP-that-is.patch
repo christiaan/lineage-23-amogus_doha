@@ -19,9 +19,10 @@ audioserver.
 Wait on the service's own queue in the packet router, which ends the wait
 with -ENODEV when the DSP goes down. This replaces the queues per stream,
 COPP and port: a reply now wakes all waiters of its service, at most a few,
-and each still checks for its own result. As another reply can wake a waiter
-halfway through the callback, store the opcode it waits for last, after the
-status, COPP ID, memory map handle or vote handle that it reads next.
+and each still checks for its own result. As another reply can wake a
+waiter halfway through the callback, store the opcode it waits for last,
+after the status, COPP ID, memory map handle or vote handle that it reads
+next.
 
 q6core's ready check took a failed command for a DSP that doesn't know it,
 or tried again until its timeout. Make it return false at once.

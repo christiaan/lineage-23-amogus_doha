@@ -1,0 +1,104 @@
+From bc0f8382c693101bc66c33bf9875e7d1b28b33b3 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 14 Dec 2026 18:20:59 +0000
+Subject: [PATCH 210/211] arm64: dts: qcom: sm6125-motorola-doha: add the NXP
+ PN553 NFC controller
+
+The Moto G8 Plus has an NXP PN553 (the vendor libnfc-nxp.conf loads
+libpn553_fw.so) on I2C address 0x28 of qupv3_se1_i2c (i2c1), driven
+downstream by the qcom,nq-nci driver. Describe it for the mainline
+nxp-nci I2C driver with the same lines: IRQ tlmm 85 (level high), VEN
+tlmm 83 and firmware download tlmm 71. The clock request line (tlmm 95)
+only gets its pin state; neither downstream nor nxp-nci handles a clock
+for it.
+
+Not every doha variant was built with NFC, and the driver does not
+talk to the chip at probe time, so the node can't be made conditional
+here; the variant is told by the bootloader's hardware tag.
+
+The IRQ pin gets a pull-down, not downstream's pull-up: downstream's
+nq-nci keeps the interrupt disabled while the controller is off, but
+nxp-nci requests it at probe with VEN low. The pulled-up line then
+reads high and the level-high interrupt fired 45-50k times a second
+(#235, #232). The PN553 drives the line itself while powered.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 53 +++++++++++++++++++
+ 1 file changed, 53 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index afd1e5eac..5ee79f85a 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -624,6 +624,28 @@ vibrator@5a {
+ 		pinctrl-0 = <&haptics_reset_default>;
+ 		firmware-name = "aw8695_haptic_doha.bin";
+ 	};
++
++	/*
++	 * NXP PN553 NFC controller (downstream trinket-doha-nfc-overlay.dtsi:
++	 * "qcom,nq-nci" at 0x28 on qupv3_se1_i2c; the vendor libnfc-nxp.conf
++	 * loads libpn553_fw.so). IRQ is level high. The downstream clock
++	 * request line (tlmm 95) is an input only watched by the SoC side;
++	 * the nxp-nci driver has no clock handling, and the downstream node
++	 * has no "qcom,clk-src" either. Not every doha was built with NFC;
++	 * the driver doesn't talk to the chip at probe, so on a unit
++	 * without it the node binds anyway and NFC power-on fails later.
++	 * The IRQ pin is pulled down (nfc_default) so that an unpowered or
++	 * missing controller leaves the level-high interrupt quiet.
++	 */
++	nfc@28 {
++		compatible = "nxp,pn553", "nxp,nxp-nci-i2c";
++		reg = <0x28>;
++		interrupts-extended = <&tlmm 85 IRQ_TYPE_LEVEL_HIGH>;
++		enable-gpios = <&tlmm 83 GPIO_ACTIVE_HIGH>;
++		firmware-gpios = <&tlmm 71 GPIO_ACTIVE_HIGH>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&nfc_default>, <&nfc_clk_req>;
++	};
+ };
+ 
+ &lpass_rx_macro {
+@@ -1219,6 +1241,37 @@ amp_spk_irq: amp-spk-irq-state {
+ 		bias-pull-up;
+ 	};
+ 
++	nfc_default: nfc-default-state {
++		/*
++		 * Downstream pulls the IRQ line up, but its nq-nci driver keeps
++		 * the interrupt disabled while the controller is off. With VEN
++		 * low (and on a doha without NFC) the line then reads high, and
++		 * the level-high interrupt fires ~50k times a second. The PN553
++		 * drives its IRQ output while powered, so a pull-down only sets
++		 * the idle level when it is off or absent.
++		 */
++		irq-pins {
++			pins = "gpio85";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-pull-down;
++		};
++
++		ctrl-pins {
++			pins = "gpio71", "gpio83";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++		};
++	};
++
++	nfc_clk_req: nfc-clk-req-state {
++		pins = "gpio95";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-up;
++	};
++
+ 	codec_reset: codec-reset-state {
+ 		pins = "gpio117";
+ 		function = "gpio";
+-- 
+2.53.0
+

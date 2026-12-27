@@ -12,7 +12,8 @@
 # one attached). TOOLS has the static arm64 media-ctl and v4l2-ctl.
 # push refuses modules for another kernel than the running one; FORCE=1
 # pushes them anyway. CAM=rear runs the steps for the rear main camera
-# (#347); pull then needs raw10.py's --width/--height/--stride options.
+# (#347), SIZE=WxH another of its modes (1920x1080); pull then needs
+# raw10.py's --width/--height/--stride options.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -48,7 +49,7 @@ pull)
 	python3 "$HERE/raw10.py" "$out/frames.raw" "$out/frame" "$@"
 	;;
 load|cci|camss|setup|capture|tpg|state|ctrl)
-	"${ADB[@]}" shell "CAM=${CAM:-front} $DIR/camera-phone.sh" "$@" ;;
+	"${ADB[@]}" shell "CAM=${CAM:-front} SIZE=${SIZE:-} $DIR/camera-phone.sh" "$@" ;;
 *)
 	sed -n '2,17s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

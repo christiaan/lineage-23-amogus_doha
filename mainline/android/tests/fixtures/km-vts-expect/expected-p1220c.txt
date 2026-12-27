@@ -1,0 +1,30 @@
+# Expected KeyMint VTS failures on the mainline p1220c image (software KeyMint,
+# unlocked bootloader). Source: PR #450, ANDROID-USERSPACE.md, KeyMint VTS
+# subsection (#230). One normalised gtest name per line (no PerInstance/ prefix,
+# no /N_instance suffix).
+SecureElementProvisioningTest.TeeOnly
+AttestKeyTest.AllRsaSizes
+AttestKeyTest.RsaAttestedAttestKeys
+AttestKeyTest.RsaAttestKeyChaining
+AttestKeyTest.EcAttestKeyChaining
+AttestKeyTest.AlternateAttestKeyChaining
+AttestKeyTest.AllEcCurves
+AttestKeyTest.EcdsaAttestationID
+NewKeyGenerationTest.RsaWithAttestation
+NewKeyGenerationTest.RsaEncryptionWithAttestation
+NewKeyGenerationTest.LimitedUsageRsaWithAttestation
+NewKeyGenerationTest.EcdsaAttestation
+NewKeyGenerationTest.EcdsaAttestationCurve25519
+NewKeyGenerationTest.EcdsaAttestationTags
+NewKeyGenerationTest.EcdsaAttestationIdTags
+NewKeyGenerationTest.EcdsaAttestationIdAllTags
+NewKeyGenerationTest.EcdsaAttestationUniqueIdLargeDates
+NewKeyGenerationTest.EcdsaAttestationUniqueId
+NewKeyGenerationTest.EcdsaAttestationTagNoApplicationId
+NewKeyGenerationTest.AttestationApplicationIDLengthProperlyEncoded
+MlDsaTest.GenerateWithAttestation
+MlDsaTest.AttestToEcdsaKey
+BootloaderStateTest.BootloaderIsUnlocked
+BootloaderStateTest.VbStateIsUnverified
+BootloaderStateTest.VbmetaDigest
+NewKeyGenerationTest.DeviceIdAttestationDisabled

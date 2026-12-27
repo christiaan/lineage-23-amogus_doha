@@ -9,9 +9,9 @@ and each waited 300 ms for a reply that can't come. Wait on the service's
 queue in the packet router like the other q6 drivers, so that the wait ends
 with -ENODEV when the DSP goes down.
 
-Read the result under the session's lock after the wait: with a shared queue
-the waiter can be woken while the callback is still storing it. A reply that
-arrives just at the timeout now counts.
+Read the result under the session's lock after the wait: with a shared
+queue the waiter can be woken while the callback is still storing it. A
+reply that arrives just at the timeout now counts.
 
 Signed-off-by: Christiaan <christiaan@baartse.nl>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

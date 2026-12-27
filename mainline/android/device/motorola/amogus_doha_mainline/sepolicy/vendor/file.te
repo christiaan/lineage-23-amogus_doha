@@ -11,6 +11,8 @@ type vendor_camera_module_file, vendor_file_type, file_type;
 # /data/vendor
 type doha_sensors_data_file, file_type, data_file_type;
 type tqftpserv_data_file, file_type, data_file_type;
+# /data/vendor/nfc: the NXP NFC HAL's config state (#235)
+type nfc_vendor_data_file, file_type, data_file_type;
 # /data/vendor/doha_camera: doha-camera's marker
 type doha_camera_data_file, file_type, data_file_type;
 
@@ -32,6 +34,9 @@ type sysfs_remoteproc_adsp, fs_type, sysfs_type;
 type sysfs_rmtfs, fs_type, sysfs_type;
 # The camera's devices, and the module that switches them on
 type sysfs_camera, fs_type, sysfs_type;
+# The rear flash LED's own directory (PMI632 flash module, #253): the camera
+# provider writes its torch brightness; the other LEDs stay sysfs_leds.
+type sysfs_leds_flash, fs_type, sysfs_type;
 type sysfs_doha_camera, fs_type, sysfs_type;
 # /sys/module/firmware_class/parameters/path
 type sysfs_firmware_path, fs_type, sysfs_type;
@@ -40,3 +45,11 @@ type sysfs_dt_machine, fs_type, sysfs_type;
 
 # /data/vendor/doha: the wall clock's offset (doha_rtc)
 type doha_rtc_data_file, file_type, data_file_type;
+# /data/vendor/doha_battery: the battery level across reboots (doha_battery, #302)
+type doha_battery_data_file, file_type, data_file_type;
+# the charger's cc_saved (#302), written only by doha_battery
+type sysfs_doha_cc, fs_type, sysfs_type;
+# The deep sleep gates (#232, patches 0178/0180/0181): module parameters that
+# init writes at boot. Plain "sysfs" can't be: the platform policy has
+# neverallow init sysfs:file { open write }.
+type sysfs_doha_deepsleep, fs_type, sysfs_type;

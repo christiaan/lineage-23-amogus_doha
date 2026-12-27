@@ -23,3 +23,7 @@ allow doha_audio_init audio_device:dir r_dir_perms;
 allow doha_audio_init audio_device:chr_file rw_file_perms;
 
 set_prop(doha_audio_init, vendor_doha_audio_prop)
+# The speaker route opens only after doha_spk_prot reported (#366): setup
+# sets the state to "pending", the route gate reads it.
+get_prop(doha_audio_init, vendor_doha_spkprot_prop)
+set_prop(doha_audio_init, vendor_doha_spkprot_prop)

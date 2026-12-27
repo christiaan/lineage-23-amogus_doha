@@ -1,0 +1,19 @@
+# synthetic from source (Android 17 AudioService.dump / AudioDeviceBroker.dump); no real dump seen yet
+# Routing
+## AudioDeviceBroker
+  Message handler (watch for unhandled messages):
+
+  Computed Preferred communication device: AudioDeviceAttributes: role:output type:earpiece addr: name: profiles:[] descriptors:[]
+
+  Applied Preferred communication device: AudioDeviceAttributes: role:output type:earpiece addr: name: profiles:[] descriptors:[]
+  Active communication device: AudioDeviceAttributes: role:output type:earpiece addr: name: profiles:[] descriptors:[]
+  mCommunicationStrategyId: 1
+## Audio mode: 
+- Requested mode = MODE_IN_CALL
+- Actual mode = MODE_IN_CALL
+- Mode owner: 
+   None
+- Mode owner stack: 
+## Routing events
+### Phone state changes
+12-23 10:00:00:000 setMode(MODE_NORMAL) from pid 1 req MODE_NORMAL

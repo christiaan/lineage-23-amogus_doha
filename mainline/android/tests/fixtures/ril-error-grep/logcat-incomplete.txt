@@ -1,0 +1,4 @@
+12-22 13:17:43.181  1678  1678 I PhoneGlobals: PhoneGlobal TelephonyServicesInitializer.initialize
+12-22 13:17:44.060   716   716 I radio-hal-open: operating mode online (0)
+12-22 13:17:44.061   716   716 I radio-hal-open: radio state On
+12-22 13:17:44.328  1678  1678 D Telephony: Registering: Handler (GsmCdmaPhone)

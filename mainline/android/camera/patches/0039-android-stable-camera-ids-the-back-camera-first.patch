@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 21 Dec 2026 12:28:56 +0000
+Subject: [PATCH 38/38] android: stable camera ids, the back camera first
+
+CameraHalManager::cameraAdded() gave each internal camera the next free
+id in the order libcamera added them, and that order differs between
+boots (p253k: 0 = back, p347c: 0 = front). Android's convention is id 0
+= back, id 1 = front.
+
+Hold the internal cameras back until init() has returned from
+CameraManager::start(), when libcamera has added all it found, then
+give the ids in the order Location::Back, Location::Front, the others
+(by libcamera id). Cameras added later (hotplug) get the next free id.
+
+The ids are dense, not fixed per location (front always 1): the camera
+provider (LibcameraProvider::initialize) lists the ids 0 .. numCameras()
+- 1 and LibcameraDevice rejects an id beyond that, so a front-only
+configuration (persist.vendor.doha.camera.rear=0) with a front id 1 and
+no id 0 would fail the provider's start. In that case the front camera
+is id 0. Ids are decided once, before any callback or open, and don't
+change while the HAL runs.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ src/android/camera_hal_manager.cpp | 37 ++++++++++++++++++++++++++++++
+ src/android/camera_hal_manager.h   |  4 ++++
+ 2 files changed, 41 insertions(+)
+
+diff --git a/src/android/camera_hal_manager.cpp b/src/android/camera_hal_manager.cpp
+index d5d9717..8621dae 100644
+--- a/src/android/camera_hal_manager.cpp
++++ b/src/android/camera_hal_manager.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "camera_hal_manager.h"
+ 
++#include <algorithm>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/system_properties.h>
+@@ -131,6 +132,38 @@ int CameraHalManager::init()
+ 		return ret;
+ 	}
+ 
++	/*
++	 * start() has returned, so libcamera has added every camera it
++	 * found. Give the internal ones their ids now, the back camera
++	 * first, so that the ids don't depend on the order libcamera
++	 * enumerated them in (doha_android#347). The ids stay dense, from
++	 * 0: the camera provider lists 0 .. numCameras() - 1.
++	 */
++	std::vector<std::shared_ptr<Camera>> pending;
++	{
++		MutexLocker locker(mutex_);
++		started_ = true;
++		pending.swap(pendingInternal_);
++	}
++
++	auto rank = [](const std::shared_ptr<Camera> &cam) {
++		const auto location = cam->properties().get(properties::Location);
++		if (location && *location == properties::LocationBack)
++			return 0;
++		if (location && *location == properties::LocationFront)
++			return 1;
++		return 2;
++	};
++	std::stable_sort(pending.begin(), pending.end(),
++			 [&](const std::shared_ptr<Camera> &a,
++			     const std::shared_ptr<Camera> &b) {
++				 int ra = rank(a), rb = rank(b);
++				 return ra != rb ? ra < rb : a->id() < b->id();
++			 });
++
++	for (const std::shared_ptr<Camera> &cam : pending)
++		cameraAdded(cam);
++
+ 	return 0;
+ }
+ 
+@@ -193,6 +226,10 @@ void CameraHalManager::cameraAdded(std::shared_ptr<Camera> cam)
+ 		if (!location || *location == properties::LocationExternal) {
+ 			isCameraExternal = true;
+ 			id = nextExternalCameraId_;
++		} else if (!started_) {
++			/* Ids are given once init() has seen them all. */
++			pendingInternal_.push_back(cam);
++			return;
+ 		} else {
+ 			id = numInternalCameras_;
+ 		}
+diff --git a/src/android/camera_hal_manager.h b/src/android/camera_hal_manager.h
+index e2d4eac..1b8c7e1 100644
+--- a/src/android/camera_hal_manager.h
++++ b/src/android/camera_hal_manager.h
+@@ -61,6 +61,10 @@ private:
+ 	std::map<std::string, unsigned int> cameraIdsMap_ LIBCAMERA_TSA_GUARDED_BY(mutex_);
+ 	libcamera::Mutex mutex_;
+ 
++	std::vector<std::shared_ptr<libcamera::Camera>> pendingInternal_
++		LIBCAMERA_TSA_GUARDED_BY(mutex_);
++	bool started_ LIBCAMERA_TSA_GUARDED_BY(mutex_) = false;
++
+ 	unsigned int numInternalCameras_;
+ 	unsigned int nextExternalCameraId_;
+ };
+-- 
+2.53.0
+

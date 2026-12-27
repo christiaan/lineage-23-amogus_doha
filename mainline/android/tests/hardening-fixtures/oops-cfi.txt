@@ -1,0 +1,2 @@
+[   30.000000] CFI failure at foo+0x10/0x40 (target: bar+0x0/0x20; expected type: 0x1234abcd)
+[   30.000001] Internal error: Oops - CFI: 0000000074000003 [#1] PREEMPT SMP

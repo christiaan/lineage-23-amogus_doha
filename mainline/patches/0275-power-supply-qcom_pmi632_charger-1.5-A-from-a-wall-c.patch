@@ -1,0 +1,865 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 16:32:44 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: 1.5 A from a wall charger
+
+The driver takes 500 mA from every source. On doha that leaves about
+0.36 A for the battery (4000 mAh), so 0 to 85 % takes about 10 hours.
+Downstream takes 500 mA only from a PC: 1.5 A from a CDP, 2 A from a
+wall charger (DCP), 1.5 or 3 A from a type-C source by its Rp, and 3 A
+from a QC3 charger.
+
+Take up to 1.5 A, at 5 V, from a source that is known to be a wall
+charger, and let the battery have up to 1.5 A then:
+
+ - DCP by the PMIC's own BC1.2 detection, or a type-C source without
+   data lines (BC1.2 "float") that advertises 1.5 or 3 A;
+ - not SDP or CDP, whatever the CC pin says, nor a port on which a USB
+   host reset or configured the gadget. dwc3 reports that through its
+   usb-psy-name supply, so a PC stays at 500 mA even if the BC1.2 result
+   is wrong;
+ - the same source for 10 s, VBUS within 4.3 to 5.6 V, charger below
+   60 C (back at 55 C), AICL on (written and read back, downstream's
+   settings). A VBUS that sags anyway means 500 mA until unplugged, and
+   one that is lost twice soon after a raise means 500 mA until it was
+   gone for a minute, so a weak charger doesn't loop;
+ - 1.5 A into the battery only from 15 to 45 C, where doha's stock zone
+   allows 3 A, and 500 mA in the colder and warmer zones, as before.
+
+HVDCP detection is switched off with it, so a QC charger stays at 5 V.
+The float voltage stays at 4.2 V, and all pauses, faults and the
+watchdog work as before.
+
+The type-C port's supply now triggers a check at each attach and detach,
+so a quick swap from a wall charger to a PC isn't left at 1.5 A until the
+next 5 s check.
+
+All of this is behind the parameter wall_charge, off by default until the
+attended runs have passed. Without it the input limit and the default
+battery current are as before. Two things differ: a request for more than
+500 mA in constant_charge_current is capped at 500 mA (it took up to 1 A),
+and constant_charge_current_max reads 1.5 A instead of 1 A.
+
+At shutdown and reboot the input goes back to 500 mA: the PMIC keeps its
+registers over a warm reboot, and the next boot may be on a PC port. A
+crash or a watchdog reset skips that; the limit then stays until charging
+is switched on at probe, which writes 500 mA first.
+
+The driver can't be unbound any more: dwc3 keeps the supply it found first,
+so after a rebind it would no longer report a USB host.
+
+"regs" also shows the BC1.2 status, the CC and cable
+status, AICL and the thermal regulation registers.
+
+Not run on hardware. Whether the BC1.2 detection sees a DCP while
+mainline's USB PHY drives D+ and D- isn't known; if it doesn't, the
+charger stays at 500 mA.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 411 ++++++++++++++++++++-
+ 1 file changed, 395 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index aa807fb42..558c56b8e 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -14,18 +14,19 @@
+  *  - Charging under this driver's control is switched on at probe when
+  *    allow_control is set (unless charge_on_boot=0), or by writing "on" to
+  *    the charge_control attribute; "off" there stops it. It then programs
+  *    conservative
+  *    limits (float voltage 4.2 V, fast charge 500 mA, USB input 500 mA in
+  *    USB 2.0 mode) and enables the charger, after checking that the battery
+  *    is present and its thermistor reads a plausible temperature.
+  *  - Hard caps that no write can exceed: float voltage 4.2 V (the cell is
+- *    rated 4.4 V; 4.2 V until the step logic is verified), fast charge
+- *    1 A, input 500 mA.
++ *    rated 4.4 V; 4.2 V until the step logic is verified). Input and fast
++ *    charge 500 mA, or 1.5 A each on a source that is known to be a wall
++ *    charger, and only with the wall_charge parameter set (see WALL_ICL_UA).
+  *  - Software temperature zones from doha's stock DT (qcom,mmi-temp-zones)
+  *    limit the float voltage and current further and pause charging below
+  *    0 C and from 60 C, with 2 C hysteresis. Hardware JEITA and the safety
+  *    timer are never touched.
+  *  - A monitor rechecks every few seconds. An unreadable or implausible
+  *    battery temperature, a missing battery, a battery voltage above the
+  *    cell's rating, or limits found changed behind our back switch
+  *    charging off and latch it off until user space asks again. A battery
+@@ -41,16 +42,17 @@
+ #include <linux/bits.h>
+ #include <linux/device.h>
+ #include <linux/iio/consumer.h>
+ #include <linux/kernel.h>
+ #include <linux/minmax.h>
+ #include <linux/module.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/mutex.h>
++#include <linux/notifier.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm.h>
+ #include <linux/pm_wakeup.h>
+ #include <linux/power_supply.h>
+ #include <linux/property.h>
+ #include <linux/ratelimit.h>
+ #include <linux/regmap.h>
+@@ -90,40 +92,69 @@
+ #define CHGR_TERM_CFG			0x06c
+ #define CHGR_FLOAT_VOLTAGE_CFG		0x070
+ #define CHGR_JEITA_EN_CFG		0x090
+ #define CHGR_SAFETY_TIMER_EN_CFG	0x0a0
+ #define CHGR_SAFETY_TIMER_CFG		0x0a2
+ 
+ #define DCDC_ICL_MAX_STATUS		0x106
+ #define DCDC_ICL_STATUS			0x107
++#define DCDC_AICL_ICL_STATUS		0x108
++#define DCDC_AICL_STATUS		0x10a
+ #define DCDC_POWER_PATH_STATUS		0x10b
+ #define DCDC_INT_RT_STS			0x110
+ #define DCDC_INT_LATCHED_STS		0x118
+ 
+ #define BATIF_INT_RT_STS		0x210
+ #define  BATIF_BAT_TERMINAL_MISSING	BIT(5)
+ #define  BATIF_BAT_THERM_OR_ID_MISSING	BIT(4)
+ 
++#define USBIN_APSD_STATUS		0x307
++#define  USBIN_APSD_DONE		BIT(0)
+ #define USBIN_APSD_RESULT		0x308
++#define  USBIN_APSD_QC3			BIT(6)
++#define  USBIN_APSD_QC2			BIT(5)
++#define  USBIN_APSD_FLOAT		BIT(4)
++#define  USBIN_APSD_DCP			BIT(3)
++#define  USBIN_APSD_MASK		GENMASK(6, 0)
+ #define USBIN_INT_RT_STS		0x310
++#define  USBIN_UV_RT_STS		BIT(2)
++#define  USBIN_COLLAPSE_RT_STS		BIT(0)
+ #define  USBIN_PLUGIN_RT_STS		BIT(4)
+ #define USBIN_INT_LATCHED_STS		0x318
+ #define USBIN_CMD_IL			0x340
+ #define  USBIN_SUSPEND_BIT		BIT(0)
+ #define USBIN_CMD_ICL_OVERRIDE		0x342
+ #define  USBIN_ICL_OVERRIDE_BIT		BIT(0)
+ #define USBIN_OPTIONS_1_CFG		0x362
++#define  USBIN_HVDCP_AUTH_ALG_EN	BIT(6)
++#define  USBIN_HVDCP_AUTONOMOUS_EN	BIT(5)
++#define  USBIN_HVDCP_EN			BIT(2)
+ #define USBIN_LOAD_CFG			0x365
+ #define  USBIN_ICL_OVERRIDE_AFTER_APSD	BIT(4)
+ #define USBIN_ICL_OPTIONS		0x366
+ #define  USBIN_CFG_USB3P0_SEL		BIT(2)
+ #define  USBIN_USB51_MODE		BIT(1)
+ #define  USBIN_MODE_CHG			BIT(0)
+ #define USBIN_CURRENT_LIMIT_CFG		0x370
++#define USBIN_AICL_OPTIONS_CFG		0x380
++#define  USBIN_SUSPEND_ON_COLLAPSE	BIT(7)
++#define  USBIN_AICL_RERUN_EN		BIT(4)
++#define  USBIN_AICL_ADC_EN		BIT(3)
++#define  USBIN_AICL_EN			BIT(2)
++#define USBIN_5V_AICL_THRESHOLD		0x381
++
++/* Type-C block, read only here: it belongs to the qcom_pmic_typec driver */
++#define TYPEC_SNK_STATUS		0x506
++#define  TYPEC_SNK_MASK			GENMASK(6, 0)
++#define  TYPEC_SNK_RP_STD		BIT(3)
++#define  TYPEC_SNK_RP_1P5		BIT(2)
++#define  TYPEC_SNK_RP_3P0		BIT(1)
++#define TYPEC_LEGACY_CABLE_STATUS	0x50d
++#define  TYPEC_LEGACY_CABLE_MASK	GENMASK(1, 0)
+ 
+ /*
+  * QGauge (QG) peripheral of the PMI632, same SPMI slave and regmap, at
+  * 0x4800 (no DT node: the TYPE register is checked instead). Offsets and
+  * scaling from downstream qg-reg.h, qg-defs.h and qg-util.c. QG is an ADC
+  * block that samples VBAT and IBAT and averages them over a FIFO period;
+  * it has no hardware coulomb counter (downstream computes the state of
+  * charge in user space). This driver only reads it: no hold bits (0x41,
+@@ -189,26 +220,70 @@ enum {
+ #define FV_MIN_UV		3600000
+ #define FV_STEP_UV		10000
+ #define ICL_STEP_UA		50000
+ 
+ /*
+  * Hard limits of this driver. The battery (Motorola KD40, ATL or SCUD
+  * cell, 4000 mAh) is rated 4.4 V and 3.6 A, but until the stock step logic
+  * is ported and checked, never more than 4.2 V. The input stays at the
+- * USB 2.0 500 mA mode.
++ * USB 2.0 500 mA mode, except on a wall charger (WALL_ICL_UA below).
+  */
+ #define FV_MAX_UV		4200000
+ #define FV_DEFAULT_UV		4200000
+ #define FV_USER_MIN_UV		3600000
+-#define FCC_MAX_UA		1000000
+-#define FCC_DEFAULT_UA		500000
++#define FCC_MAX_UA		1500000
++#define FCC_DEFAULT_UA		FCC_MAX_UA	/* user request: no extra limit */
++#define FCC_USB_UA		500000		/* at the 500 mA input */
+ #define FCC_USER_MIN_UA		50000
+ #define ICL_UA			500000
+ 
++/*
++ * Input current on a wall charger (#302), always at 5 V. One value for all
++ * of them, the lowest that every source counted as one can give:
++ *  - a BC1.2 dedicated charging port (D+ and D- shorted): a device may take
++ *    1.5 A; doha's stock driver takes 2 A (DCP_CURRENT_UA);
++ *  - a type-C source that advertises 1.5 or 3 A on CC and has no data lines
++ *    (stock: 1.5 or 3 A).
++ * A charger rated below it (old 1 A ones) is held by the hardware's AICL,
++ * which lowers the current when VBUS sags to the threshold (4.4 V, the
++ * PMIC's default, also stock's), so no raise unless AICL reads back as on.
++ *
++ * Everything else stays at 500 mA: SDP and CDP (a PC, whatever its CC pin
++ * advertises), "other" chargers with resistors on D+/D-, no or unknown
++ * result, a registered USB host (usb_host), VBUS outside 4.3..5.6 V.
++ *
++ * The battery then gets at most 1.5 A (0.375 C) and only from 15 to 45 C,
++ * where stock's zone allows 3 A; in the colder and warmer zones, where stock
++ * allows 1.94 A, 500 mA as before. Motorola's thermal table has the same
++ * 1.5 A as its fourth of eight steps. The PMIC's own temperature limits stay
++ * on underneath (JEITA_EN 0x1b, reset values: 500 mA less from 45 C, off
++ * from 60 C), and so do its safety timer and its watchdog.
++ */
++#define WALL_ICL_UA		1500000
++#define WALL_FCC_UA		FCC_MAX_UA
++#define WALL_TEMP_MIN		150	/* battery, decidegrees C */
++#define WALL_TEMP_MAX		450	/* exclusive */
++#define WALL_CHG_TEMP_MAX	600	/* charger: back to 500 mA from here */
++#define WALL_CHG_TEMP_RESUME	550
++#define WALL_VBUS_MIN_UV	4300000	/* AICL holds 4.4 V: below, it failed */
++#define WALL_VBUS_MAX_UV	5600000	/* vSafe5V is at most 5.5 V */
++/* The source must read the same this long before the current goes up */
++#define WALL_SETTLE_S		10
++/*
++ * A charger that switches off completely at the wall current loses VBUS, and
++ * comes back as if plugged in again. VBUS gone within WALL_DROP_S of a raise
++ * counts as a drop; after WALL_DROPS_MAX of them it stays at 500 mA. Forgotten
++ * after WALL_DROP_S at the wall current, or without VBUS for WALL_FORGET_S (a
++ * real unplug). Both are longer than the 30 s between checks in suspend.
++ */
++#define WALL_DROP_S		60
++#define WALL_DROPS_MAX		2
++#define WALL_FORGET_S		60
++
+ /* Battery temperature plausibility (decidegrees C) and zone hysteresis */
+ #define TEMP_PLAUSIBLE_MIN	(-250)
+ #define TEMP_PLAUSIBLE_MAX	850
+ #define TEMP_HYST		20
+ /* Charger (SMB) temperature limit, stock qcom,charger-temp-max 80 C */
+ #define CHG_TEMP_MAX		800
+ #define CHG_TEMP_RESUME		700
+ /*
+@@ -231,17 +306,17 @@ enum {
+  * 0 mA in p1223p-aw-1). That is not our charger overcharging: with the
+  * float at 4.2 V it puts nothing in. Yet one reading of 4.313 V, 3 s after
+  * "on" while the battery relaxed after a load, latched "off fault:", and
+  * the fault's own USB input suspend then loaded the battery to 4.24-4.28 V,
+  * so the logs showed a voltage below the one in the fault text, and
+  * charging stayed off until a new "on". A pause stops charging just the
+  * same, but ends by itself once the battery is back at the float voltage.
+  * A charger that ignored its float register would at most bring the cell
+- * to float + 0.1 V plus what one 5 s check lets in (at <= 500 mA into
++ * to float + 0.1 V plus what one 5 s check lets in (at <= 1.5 A into
+  * 4000 mAh, a few mV), and then pause again: below the cell's rating.
+  * VBAT_OV_FAULT_UV is that rating plus 50 mV for the ADC, which a cell
+  * left by stock charging (at most 4.4 V) doesn't reach.
+  */
+ #define VBAT_OV_MARGIN_UV	100000
+ #define VBAT_OV_FAULT_UV	4450000
+ #define VBAT_OV_RESUME_CHECKS	3
+ 
+@@ -284,16 +359,18 @@ enum {
+  * before the timer started at plugin can bark. On battery no alarm is
+  * armed: the timer only runs with input (wd_cfg bit 1, "on plugin").
+  */
+ #define WDOG_WAKE_PERIOD_S	30
+ 
+ #define MISC_WDOG_PET		0x643
+ #define  MISC_WDOG_PET_BIT	BIT(0)
+ #define MISC_INT_RT_STS		0x610
++#define MISC_TEMP_RANGE_STATUS	0x606
++#define MISC_THERMREG_SRC_CFG	0x670
+ #define MISC_WD_CFG		0x651
+ #define MISC_SNARL_BARK_BITE_CFG	0x653
+ 
+ /*
+  * doha's qcom,mmi-temp-zones (trinket-doha-common-overlay.dtsi):
+  * <0 4200 776 0> <10 4200 1940 776> <15 0 1940 1940> <45 4200 3000 2500>
+  * <60 4200 1940 0>. Each row's temperature is the zone's upper bound
+  * (mmi_find_temp_zone()); the second field is the step voltage up to which
+@@ -590,16 +667,42 @@ MODULE_PARM_DESC(allow_control, "Accept charge control from user space (default:
+  * qcom_pmi632_charger.charge_on_boot=0 keeps the old behaviour, where
+  * only a write of "on" starts it. Read-only at run time; "off" in
+  * charge_control stops charging in a running system.
+  */
+ static bool charge_on_boot = true;
+ module_param(charge_on_boot, bool, 0444);
+ MODULE_PARM_DESC(charge_on_boot, "With allow_control, switch charging on at probe (default: yes)");
+ 
++/*
++ * More than 500 mA from a wall charger (WALL_ICL_UA). Off until the attended
++ * runs have passed (#302); writable, so a test script can drop back to
++ * 500 mA at once. Takes effect at the next check (within 5 s).
++ * When off, one thing differs from before it existed: the battery current is
++ * at most 500 mA, also if constant_charge_current asks for more (it used to
++ * accept up to 1 A), and constant_charge_current_max reads 1.5 A.
++ */
++static bool wall_charge;
++module_param(wall_charge, bool, 0644);
++MODULE_PARM_DESC(wall_charge, "Take up to 1.5 A from a wall charger instead of 500 mA (default: no)");
++
++enum pmi632_source {
++	SRC_NONE,	/* no VBUS */
++	SRC_USB,	/* a PC, or anything not known to be a wall charger */
++	SRC_DCP,	/* BC1.2 dedicated charging port, QC chargers included */
++	SRC_TYPEC,	/* type-C source without data lines, 1.5 or 3 A */
++};
++
++static const char *const pmi632_source_names[] = {
++	[SRC_NONE] = "none",
++	[SRC_USB] = "USB",
++	[SRC_DCP] = "wall charger (DCP)",
++	[SRC_TYPEC] = "type-C charger",
++};
++
+ struct pmi632_chg {
+ 	struct device *dev;
+ 	struct regmap *regmap;
+ 	u32 base;
+ 	struct iio_channel *bat_therm;
+ 	struct iio_channel *vbat;
+ 	struct iio_channel *usbin_v;
+ 	struct iio_channel *usbin_i;
+@@ -621,16 +724,29 @@ struct pmi632_chg {
+ 
+ 	struct mutex lock;	/* control state, register writes, capacity */
+ 	enum pmi632_control control;
+ 	bool paused;		/* CTRL_ON, but charging off for a zone */
+ 	bool chg_hot;		/* paused for the charger temperature */
+ 	bool vbat_high;		/* paused: battery above the float voltage */
+ 	int vbat_ok_checks;	/* checks in a row at or below it since */
+ 	bool applied;		/* our limits have been written since "on" */
++	enum pmi632_source source;	/* at the last check */
++	time64_t source_since;	/* boottime it was first seen */
++	bool usb_host;		/* a host reset or configured us since the plug-in */
++	bool wall_weak;		/* VBUS failed at the wall current: 500 mA until unplugged */
++	int wall_drops;		/* times VBUS went away soon after a raise */
++	time64_t wall_raised_at;	/* last raise, 0: none to watch */
++	time64_t vbus_gone_at;	/* first check without VBUS, 0: present */
++	bool wall_set;		/* the PMIC may hold the wall mode and current */
++	bool wall_chg_hot;	/* 500 mA for the charger temperature */
++	bool wall_bat_slow;	/* 500 mA into the battery for its temperature */
++	int icl_ua;		/* input limit in force */
++	struct notifier_block psy_nb;	/* type-C attach and detach */
++	bool psy_nb_on;
+ 	bool dying;		/* unbind or shutdown: no more "on" */
+ 	int fcc_ua;		/* user request, clamped */
+ 	int fv_uv;		/* user request, clamped */
+ 	int capacity;		/* last one reported, 0 = none yet or empty */
+ 	time64_t empty_since;	/* boottime of the first low read, 0 = none */
+ 
+ 	/* coulomb counter, under lock; cc_valid false: level from VBAT */
+ 	bool cc_valid;
+@@ -832,40 +948,218 @@ static void pmi632_fault(struct pmi632_chg *chg, const char *why, int val)
+ 
+ 	chg->control = CTRL_OFF;
+ 	chg->paused = false;
+ 	snprintf(chg->reason, sizeof(chg->reason), "fault: %s (%d)", why, val);
+ 	dev_err(chg->dev, "charging switched off: %s (%d)%s\n", why, val,
+ 		ret ? ", and the disable write failed" : "");
+ }
+ 
+-/*
+- * Called with chg->lock held, control == CTRL_ON: program the limits for
+- * this zone and enable. Each write is read back.
+- */
+-static int pmi632_apply(struct pmi632_chg *chg, const struct pmi632_zone *z)
++/* Input: USB 2.0 500 mA mode, forced (as downstream for an SDP) */
++static int pmi632_input_usb(struct pmi632_chg *chg)
+ {
+-	int fv = min3(chg->fv_uv, z->fv_uv, FV_MAX_UV);
+-	int fcc = min3(chg->fcc_ua, z->fcc_ua, FCC_MAX_UA);
+ 	int ret;
+ 
+-	/* Input: USB 2.0 500 mA mode, forced (as downstream for an SDP) */
++	/* The current first, so leaving the wall mode never raises it */
+ 	ret = pmi632_write_check(chg, USBIN_CURRENT_LIMIT_CFG, 0xff,
+ 				 ICL_UA / ICL_STEP_UA);
+ 	if (!ret)
+ 		ret = pmi632_write_check(chg, USBIN_ICL_OPTIONS,
+ 					 USBIN_CFG_USB3P0_SEL | USBIN_USB51_MODE |
+ 					 USBIN_MODE_CHG, USBIN_USB51_MODE);
+ 	if (!ret)
+ 		ret = pmi632_write_check(chg, USBIN_LOAD_CFG,
+ 					 USBIN_ICL_OVERRIDE_AFTER_APSD, 0);
+ 	if (!ret)
+ 		ret = pmi632_write_check(chg, USBIN_CMD_ICL_OVERRIDE,
+ 					 USBIN_ICL_OVERRIDE_BIT,
+ 					 USBIN_ICL_OVERRIDE_BIT);
++	return ret;
++}
++
++/*
++ * Input: high-current mode at WALL_ICL_UA, downstream's
++ * SW_OVERRIDE_HC_MODE, with AICL as downstream sets it on doha (on, rerun
++ * periodically, no suspend on a collapse).
++ */
++static int pmi632_input_wall(struct pmi632_chg *chg)
++{
++	int ret;
++
++	ret = pmi632_write_check(chg, USBIN_AICL_OPTIONS_CFG,
++				 USBIN_SUSPEND_ON_COLLAPSE | USBIN_AICL_RERUN_EN |
++				 USBIN_AICL_ADC_EN | USBIN_AICL_EN,
++				 USBIN_AICL_RERUN_EN | USBIN_AICL_EN);
++	if (!ret)
++		ret = pmi632_write_check(chg, USBIN_ICL_OPTIONS, USBIN_MODE_CHG,
++					 USBIN_MODE_CHG);
++	if (!ret)
++		ret = pmi632_write_check(chg, USBIN_LOAD_CFG,
++					 USBIN_ICL_OVERRIDE_AFTER_APSD,
++					 USBIN_ICL_OVERRIDE_AFTER_APSD);
++	if (!ret)
++		ret = pmi632_write_check(chg, USBIN_CMD_ICL_OVERRIDE,
++					 USBIN_ICL_OVERRIDE_BIT, 0);
++	/* The current last: until here the limit is the old 500 mA */
++	if (!ret)
++		ret = pmi632_write_check(chg, USBIN_CURRENT_LIMIT_CFG, 0xff,
++					 WALL_ICL_UA / ICL_STEP_UA);
++	return ret;
++}
++
++/*
++ * What is plugged in, from the PMIC's own BC1.2 detection (it runs by itself
++ * at each plug-in) and the current advertised on CC. Anything unreadable,
++ * unfinished or not clearly a wall charger is SRC_USB: 500 mA.
++ */
++static enum pmi632_source pmi632_get_source(struct pmi632_chg *chg)
++{
++	unsigned int stat, res, snk, cable;
++	int online = pmi632_usb_online(chg);
++
++	if (!online)
++		return SRC_NONE;
++	if (online < 0 || chg->usb_host ||
++	    pmi632_read(chg, USBIN_APSD_STATUS, &stat) ||
++	    pmi632_read(chg, USBIN_APSD_RESULT, &res) ||
++	    pmi632_read(chg, TYPEC_SNK_STATUS, &snk) ||
++	    pmi632_read(chg, TYPEC_LEGACY_CABLE_STATUS, &cable))
++		return SRC_USB;
++	if (!(stat & USBIN_APSD_DONE))
++		return SRC_USB;
++	res &= USBIN_APSD_MASK;
++	snk &= TYPEC_SNK_MASK;
++
++	/* Not a sink (OTG), a debug accessory or a bad cable */
++	if (snk != TYPEC_SNK_RP_STD && snk != TYPEC_SNK_RP_1P5 &&
++	    snk != TYPEC_SNK_RP_3P0)
++		return SRC_USB;
++	if (res == USBIN_APSD_DCP ||
++	    res == (USBIN_APSD_DCP | USBIN_APSD_QC2) ||
++	    res == (USBIN_APSD_DCP | USBIN_APSD_QC3))
++		return SRC_DCP;
++	/* An A-to-C cable's resistor says nothing about the charger */
++	if (res == USBIN_APSD_FLOAT && snk != TYPEC_SNK_RP_STD &&
++	    !(cable & TYPEC_LEGACY_CABLE_MASK))
++		return SRC_TYPEC;
++	return SRC_USB;
++}
++
++/*
++ * Called with chg->lock held, before pmi632_apply(): choose the input limit.
++ * temp is the battery's, ctemp the charger's (decidegrees C) if ctemp_ok.
++ */
++static void pmi632_choose_input(struct pmi632_chg *chg, int temp, int ctemp,
++				bool ctemp_ok)
++{
++	enum pmi632_source src;
++	time64_t now = ktime_get_boottime_seconds();
++	int icl = ICL_UA, uv = 0;
++	unsigned int rt;
++
++	/* Unplugged: forget what was learned about the last source */
++	if (!pmi632_vbus_maybe_present(chg)) {
++		chg->usb_host = false;
++		chg->wall_weak = false;
++	}
++
++	src = pmi632_get_source(chg);
++	if (src != chg->source) {
++		chg->source = src;
++		chg->source_since = now;
++	}
++
++	/* Did the raise make the charger switch off? See WALL_DROP_S */
++	if (chg->wall_raised_at && now - chg->wall_raised_at >= WALL_DROP_S) {
++		if (src != SRC_NONE && chg->icl_ua > ICL_UA)
++			chg->wall_drops = 0;
++		chg->wall_raised_at = 0;
++	}
++	if (src == SRC_NONE) {
++		if (!chg->vbus_gone_at)
++			chg->vbus_gone_at = now;
++		if (chg->wall_raised_at) {
++			chg->wall_raised_at = 0;
++			if (++chg->wall_drops == WALL_DROPS_MAX)
++				dev_warn(chg->dev, "USB input lost %d times soon after a raise: 500 mA until unplugged for %d s\n",
++					 WALL_DROPS_MAX, WALL_FORGET_S);
++		}
++	}
++	if (chg->vbus_gone_at && now - chg->vbus_gone_at >= WALL_FORGET_S)
++		chg->wall_drops = 0;
++	if (src != SRC_NONE)
++		chg->vbus_gone_at = 0;
++
++	if (!ctemp_ok || ctemp >= WALL_CHG_TEMP_MAX)
++		chg->wall_chg_hot = true;
++	else if (ctemp < WALL_CHG_TEMP_RESUME)
++		chg->wall_chg_hot = false;
++
++	if (temp < WALL_TEMP_MIN || temp >= WALL_TEMP_MAX)
++		chg->wall_bat_slow = true;
++	else if (temp >= WALL_TEMP_MIN + TEMP_HYST &&
++		 temp < WALL_TEMP_MAX - TEMP_HYST)
++		chg->wall_bat_slow = false;
++
++	if (READ_ONCE(wall_charge) && (src == SRC_DCP || src == SRC_TYPEC) &&
++	    now - chg->source_since >= WALL_SETTLE_S && !chg->wall_chg_hot &&
++	    !pmi632_iio(chg->usbin_v, &uv) && uv <= WALL_VBUS_MAX_UV &&
++	    !pmi632_read(chg, USBIN_INT_RT_STS, &rt)) {
++		if (uv < WALL_VBUS_MIN_UV ||
++		    (rt & (USBIN_UV_RT_STS | USBIN_COLLAPSE_RT_STS))) {
++			if (chg->icl_ua > ICL_UA && !chg->wall_weak) {
++				chg->wall_weak = true;
++				dev_warn(chg->dev, "weak charger: USB input at %d uV, status %#x; 500 mA until unplugged\n",
++					 uv, rt);
++			}
++		} else if (!chg->wall_weak && chg->wall_drops < WALL_DROPS_MAX) {
++			icl = WALL_ICL_UA;
++		}
++	}
++
++	if (icl != chg->icl_ua)
++		dev_info(chg->dev, "input limit %d uA: source %s, USB input %d uV, battery %d.%d C, charger %d.%d C%s\n",
++			 icl, pmi632_source_names[src], uv, temp / 10,
++			 abs(temp % 10), ctemp / 10, abs(ctemp % 10),
++			 chg->usb_host ? ", USB host" : "");
++	if (icl > chg->icl_ua)
++		chg->wall_raised_at = now;
++	chg->icl_ua = icl;
++}
++
++/*
++ * Called with chg->lock held, control == CTRL_ON: program the limits for
++ * this zone and enable. Each write is read back.
++ */
++static int pmi632_apply(struct pmi632_chg *chg, const struct pmi632_zone *z)
++{
++	int fv = min3(chg->fv_uv, z->fv_uv, FV_MAX_UV);
++	bool wall = chg->icl_ua > ICL_UA;
++	int fcc = min3(chg->fcc_ua, z->fcc_ua,
++		       wall && !chg->wall_bat_slow ? WALL_FCC_UA : FCC_USB_UA);
++	int ret = 0;
++
++	/*
++	 * 5 V only: without HVDCP detection a QC charger is never asked for
++	 * more (stock's hvdcp_disable does the same). Before any raise, but
++	 * not without wall_charge: then nothing is written that wasn't before.
++	 */
++	if (wall || READ_ONCE(wall_charge))
++		ret = pmi632_write_check(chg, USBIN_OPTIONS_1_CFG,
++					 USBIN_HVDCP_AUTH_ALG_EN |
++					 USBIN_HVDCP_AUTONOMOUS_EN |
++					 USBIN_HVDCP_EN, 0);
++	if (!ret && wall) {
++		chg->wall_set = true;	/* also if a write fails halfway */
++		ret = pmi632_input_wall(chg);
++	} else if (!ret) {
++		ret = pmi632_input_usb(chg);
++		if (!ret)
++			chg->wall_set = false;
++	}
+ 	/* Limits before the enable */
+ 	if (!ret)
+ 		ret = pmi632_write_check(chg, CHGR_FLOAT_VOLTAGE_CFG, 0xff,
+ 					 (fv - FV_MIN_UV) / FV_STEP_UV);
+ 	if (!ret)
+ 		ret = pmi632_write_check(chg, CHGR_FAST_CHARGE_CURRENT_CFG, 0xff,
+ 					 fcc / FCC_STEP_UA);
+ 	if (!ret)
+@@ -902,16 +1196,17 @@ static void pmi632_wdog_pet(struct pmi632_chg *chg)
+  * Called with chg->lock held, control == CTRL_ON. Returns true if the state
+  * changed (for power_supply_changed()).
+  */
+ static bool pmi632_check(struct pmi632_chg *chg)
+ {
+ 	const struct pmi632_zone *z;
+ 	bool was_paused = chg->paused;
+ 	int temp, ctemp = 0, vbat, fv, ret;
++	bool ctemp_ok = false;
+ 	unsigned int fv_raw;
+ 
+ 	ret = pmi632_bat_present(chg);
+ 	if (ret <= 0) {
+ 		pmi632_fault(chg, "battery missing or unreadable", ret);
+ 		return true;
+ 	}
+ 	ret = pmi632_bat_temp(chg, &temp);
+@@ -962,22 +1257,25 @@ static bool pmi632_check(struct pmi632_chg *chg)
+ 	 * so it is skipped only while VBUS is clearly gone
+ 	 * (pmi632_vbus_maybe_present()). chg_hot is then kept as it was: a
+ 	 * charger paused for its temperature stays paused until a reading
+ 	 * below 70 C with VBUS back. (A bogus hot reading at the unplug
+ 	 * thus only shows as the pause reason while unplugged.)
+ 	 */
+ 	if (pmi632_vbus_maybe_present(chg) && !pmi632_iio(chg->chg_temp, &ctemp)) {
+ 		ctemp /= 100;
++		ctemp_ok = true;
+ 		if (ctemp >= CHG_TEMP_MAX)
+ 			chg->chg_hot = true;
+ 		else if (ctemp < CHG_TEMP_RESUME)
+ 			chg->chg_hot = false;
+ 	}
+ 
++	pmi632_choose_input(chg, temp, ctemp, ctemp_ok);
++
+ 	/* Zones, with hysteresis at the pause boundaries */
+ 	z = pmi632_zone(temp);
+ 	if (chg->paused && !chg->chg_hot &&
+ 	    (temp < ZONE_TEMP_MIN + TEMP_HYST || temp >= ZONE_TEMP_MAX - TEMP_HYST))
+ 		z = NULL;
+ 
+ 	if (!z || chg->chg_hot || chg->vbat_high) {
+ 		ret = pmi632_charge_off(chg);
+@@ -1065,16 +1363,35 @@ static void pmi632_monitor(struct work_struct *work)
+ 	mutex_unlock(&chg->lock);
+ 	if (changed) {
+ 		power_supply_changed(chg->chg_psy);
+ 		power_supply_changed(chg->bat_psy);
+ 	}
+ 	__pm_relax(chg->ws);
+ }
+ 
++/*
++ * The type-C port's supply (TCPM) changes at every attach and detach. Check
++ * at once then: after a quick swap from a wall charger to a PC the input
++ * limit must not stay up until the next 5 s check. Only that supply, since
++ * the monitor itself signals changes of ours.
++ */
++static int pmi632_psy_notify(struct notifier_block *nb, unsigned long event,
++			     void *data)
++{
++	struct pmi632_chg *chg = container_of(nb, struct pmi632_chg, psy_nb);
++	struct power_supply *psy = data;
++
++	if (event == PSY_EVENT_PROP_CHANGED &&
++	    str_has_prefix(psy->desc->name, "tcpm-source-psy-") &&
++	    READ_ONCE(chg->control) == CTRL_ON)
++		mod_delayed_work(system_wq, &chg->monitor, 0);
++	return NOTIFY_OK;
++}
++
+ /* Called with chg->lock held */
+ static int pmi632_control_on(struct pmi632_chg *chg)
+ {
+ 	const struct pmi632_zone *z;
+ 	int temp, vbat, ret;
+ 
+ 	if (chg->dying)
+ 		return -ENODEV;
+@@ -1113,23 +1430,27 @@ static int pmi632_control_on(struct pmi632_chg *chg)
+ 	}
+ 
+ 	chg->control = CTRL_ON;
+ 	chg->paused = false;
+ 	chg->chg_hot = false;
+ 	chg->vbat_high = false;
+ 	chg->vbat_ok_checks = 0;
+ 	chg->applied = false;
++	chg->source = SRC_NONE;		/* settle anew, at 500 mA */
++	chg->source_since = ktime_get_boottime_seconds();
++	chg->icl_ua = ICL_UA;
++	chg->wall_bat_slow = false;
+ 	chg->reason[0] = 0;
+ 	pmi632_check(chg);
+ 	if (chg->control != CTRL_ON)
+ 		return -EIO;	/* pmi632_check() switched it off again */
+ 	dev_info(chg->dev, "charging on: %d.%d C, %d uV, limits %d uV %d uA, input %d uA%s%s\n",
+ 		 temp / 10, abs(temp % 10), vbat, min3(chg->fv_uv, z->fv_uv, FV_MAX_UV),
+-		 min3(chg->fcc_ua, z->fcc_ua, FCC_MAX_UA), ICL_UA,
++		 min3(chg->fcc_ua, z->fcc_ua, FCC_USB_UA), chg->icl_ua,
+ 		 chg->paused ? ", " : "", chg->paused ? chg->reason : "");
+ 	schedule_delayed_work(&chg->monitor, MONITOR_PERIOD);
+ 	pmi632_wdog_wake_arm(chg);
+ 	return 0;
+ }
+ 
+ static const char *const pmi632_control_names[] = {
+ 	[CTRL_HANDS_OFF] = "hands-off",
+@@ -1241,16 +1562,25 @@ static ssize_t regs_show(struct device *dev, struct device_attribute *attr,
+ 		{ "apsd", USBIN_APSD_RESULT },
+ 		{ "usb_rt", USBIN_INT_RT_STS },
+ 		{ "usb_opt1", USBIN_OPTIONS_1_CFG },
+ 		{ "usb_il", USBIN_CMD_IL },
+ 		{ "icl_ovr", USBIN_CMD_ICL_OVERRIDE },
+ 		{ "load", USBIN_LOAD_CFG },
+ 		{ "icl_opt", USBIN_ICL_OPTIONS },
+ 		{ "icl_cfg", USBIN_CURRENT_LIMIT_CFG },
++		{ "apsd_st", USBIN_APSD_STATUS },
++		{ "snk", TYPEC_SNK_STATUS },
++		{ "cable", TYPEC_LEGACY_CABLE_STATUS },
++		{ "aicl", USBIN_AICL_OPTIONS_CFG },
++		{ "aicl_mv", USBIN_5V_AICL_THRESHOLD },
++		{ "aicl_st", DCDC_AICL_STATUS },
++		{ "aicl_icl", DCDC_AICL_ICL_STATUS },
++		{ "temp_st", MISC_TEMP_RANGE_STATUS },
++		{ "thermreg", MISC_THERMREG_SRC_CFG },
+ 	};
+ 	/* Each entry prints at most name + "=xx " (4) */
+ 	static_assert(ARRAY_SIZE(r) * (sizeof(r[0].name) + 4) < PAGE_SIZE);
+ 	struct pmi632_chg *chg = power_supply_get_drvdata(to_power_supply(dev));
+ 	unsigned int v;
+ 	ssize_t n = 0;
+ 	int i;
+ 
+@@ -1368,16 +1698,38 @@ static int pmi632_chg_get(struct power_supply *psy,
+  * change when charging is on, at the next check. Reads show the registers.
+  */
+ static int pmi632_chg_set(struct power_supply *psy,
+ 			  enum power_supply_property psp,
+ 			  const union power_supply_propval *val)
+ {
+ 	struct pmi632_chg *chg = power_supply_get_drvdata(psy);
+ 
++	/*
++	 * Not writable from user space: dwc3's gadget side (usb-psy-name)
++	 * reports how much the USB host lets us draw. The amount isn't used,
++	 * only that there is a host: 100 mA after a bus reset, up to 500 mA
++	 * once configured or resumed. A wall charger never resets the bus (0
++	 * at a disconnect, 2 mA when the bus goes quiet), so 100 mA or more
++	 * means a PC, also if the BC1.2 detection got it wrong. Kept until
++	 * VBUS is gone.
++	 */
++	if (psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT) {
++		if (val->intval < 100000)
++			return 0;
++		mutex_lock(&chg->lock);
++		if (!chg->usb_host) {
++			chg->usb_host = true;
++			if (chg->control == CTRL_ON && !chg->dying)
++				mod_delayed_work(system_wq, &chg->monitor, 0);
++		}
++		mutex_unlock(&chg->lock);
++		return 0;
++	}
++
+ 	if (!allow_control)
+ 		return -EPERM;
+ 	mutex_lock(&chg->lock);
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+ 		chg->fcc_ua = clamp(val->intval, FCC_USER_MIN_UA, FCC_MAX_UA);
+ 		break;
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+@@ -2486,20 +2838,35 @@ static void pmi632_stop(void *data)
+ 
+ 	mutex_lock(&chg->lock);
+ 	if (chg->cc_valid)
+ 		dev_info(chg->dev, "coulomb counter at stop: %d %%\n",
+ 			 pmi632_cc_pct(chg));
+ 	chg->dying = true;
+ 	if (chg->control == CTRL_ON && pmi632_charge_off(chg))
+ 		dev_err(chg->dev, "stop: the disable write failed\n");
++	/*
++	 * The PMIC keeps its registers over a warm reboot, and the next boot
++	 * may be on a PC port: don't leave the wall current to the bootloader.
++	 * wall_set and not icl_ua: "off" and a fault keep the registers. A
++	 * crash or a watchdog reset skips this; then the limit stays until the
++	 * next "on" (at probe with charge_on_boot), which writes 500 mA before
++	 * it enables anything.
++	 */
++	if (chg->wall_set && pmi632_input_usb(chg))
++		dev_err(chg->dev, "stop: the input limit write failed\n");
++	else
++		chg->wall_set = false;
+ 	if (chg->control != CTRL_HANDS_OFF)
+ 		chg->control = CTRL_OFF;
+ 	mutex_unlock(&chg->lock);
+-	/* The alarm first: its callback queues the monitor */
++	/* Both of these queue the monitor, so they go first */
++	if (chg->psy_nb_on)
++		power_supply_unreg_notifier(&chg->psy_nb);
++	chg->psy_nb_on = false;
+ 	alarm_cancel(&chg->wdog_alarm);
+ 	cancel_delayed_work_sync(&chg->monitor);
+ 	cancel_delayed_work_sync(&chg->notify);
+ 	cancel_delayed_work_sync(&chg->cc_work);
+ 	wakeup_source_unregister(chg->ws);
+ 	chg->ws = NULL;
+ }
+ 
+@@ -2512,16 +2879,17 @@ static int pmi632_chg_probe(struct platform_device *pdev)
+ 	int ret;
+ 
+ 	chg = devm_kzalloc(dev, sizeof(*chg), GFP_KERNEL);
+ 	if (!chg)
+ 		return -ENOMEM;
+ 	chg->dev = dev;
+ 	chg->control = CTRL_HANDS_OFF;
+ 	chg->fcc_ua = FCC_DEFAULT_UA;
++	chg->icl_ua = ICL_UA;
+ 	chg->fv_uv = FV_DEFAULT_UV;
+ 	chg->cc_saved_nah = -1;
+ 	ratelimit_state_init(&chg->cc_rs, CC_LOG_INTERVAL, CC_LOG_BURST);
+ 	ret = devm_mutex_init(dev, &chg->lock);
+ 	if (ret)
+ 		return ret;
+ 	INIT_DELAYED_WORK(&chg->monitor, pmi632_monitor);
+ 	alarm_init(&chg->wdog_alarm, ALARM_BOOTTIME, pmi632_wdog_alarm);
+@@ -2590,16 +2958,22 @@ static int pmi632_chg_probe(struct platform_device *pdev)
+ 				     "failed to register the battery\n");
+ 	/* NULL on failure: the wake still pets, but may suspend before it */
+ 	chg->ws = wakeup_source_register(dev, "pmi632_charge");
+ 	if (!chg->ws)
+ 		dev_warn(dev, "no wakeup source: suspend may race the watchdog pet\n");
+ 	ret = devm_add_action_or_reset(dev, pmi632_stop, chg);
+ 	if (ret)
+ 		return ret;
++	/* Without it a detach is only seen at the next 5 s check */
++	chg->psy_nb.notifier_call = pmi632_psy_notify;
++	ret = power_supply_reg_notifier(&chg->psy_nb);
++	chg->psy_nb_on = !ret;
++	if (ret)
++		dev_warn(dev, "no power supply notifier (%d)\n", ret);
+ 	if (allow_control && charge_on_boot) {
+ 		mutex_lock(&chg->lock);
+ 		ret = pmi632_control_on(chg);
+ 		mutex_unlock(&chg->lock);
+ 		if (ret)
+ 			dev_warn(dev, "charge_on_boot: not switched on (%d); write \"on\" to charge_control to retry\n",
+ 				 ret);
+ 		power_supply_changed(chg->chg_psy);
+@@ -2651,16 +3025,21 @@ static const struct of_device_id pmi632_chg_of_match[] = {
+ MODULE_DEVICE_TABLE(of, pmi632_chg_of_match);
+ 
+ static struct platform_driver pmi632_chg_driver = {
+ 	.probe = pmi632_chg_probe,
+ 	.shutdown = pmi632_chg_shutdown,
+ 	.driver = {
+ 		.name = "qcom-pmi632-charger",
+ 		.of_match_table = pmi632_chg_of_match,
++		/*
++		 * dwc3 looks its usb-psy-name supply up once. After a rebind
++		 * it would hold the old one, and usb_host would never be set again.
++		 */
++		.suppress_bind_attrs = true,
+ 		.pm = pm_sleep_ptr(&pmi632_chg_pm_ops),
+ 	},
+ };
+ module_platform_driver(pmi632_chg_driver);
+ 
+ MODULE_DESCRIPTION("Qualcomm PMI632 charger, minimal and off by default");
+ MODULE_LICENSE("GPL");
+ MODULE_IMPORT_NS("IIO_CONSUMER");
+-- 
+2.53.0
+

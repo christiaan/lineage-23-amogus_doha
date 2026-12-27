@@ -1,0 +1,6 @@
+ADSP was running, now running
+sound card Motoroladoha is card 0
+test: forcing the digital cap write to fail
+failed: SPK Digital PCM Volume (forced failure) = 769
+ERROR: gain cap not set; speaker route left off
+mixer on card 0 set (capfail), setup 1

@@ -1,0 +1,1 @@
+12-22 08:57:28.000   460   466 D NxpHal  : FW Version: 12.50.9 (synthetic, selftest only)

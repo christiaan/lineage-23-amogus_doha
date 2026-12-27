@@ -1,0 +1,27 @@
+snxxx: wait 10 ms before an I2C write is tried again
+
+doha's PN553 answers the first I2C write with a NACK while it wakes from
+standby. The HAL retries at once, so all retries land inside the wake-up
+time and the HAL aborts. The pn8x HAL waits 10 ms; do the same here.
+
+doha_android#87, #235: this is doha-lineage's patches/hardware/nxp/nfc.patch
+(branch lineage-24.0). The mainline tree already had it, because it is a
+reflink copy of the 4.14 tree; carried here so that a fresh tree gets it
+too. Mainline's /dev/nq-nci (kernel patch 0214) already sends a write once
+more itself, 110 ms after a NACK, so here it only matters if that fails too.
+---
+diff --git a/snxxx/halimpl/hal/phNxpNciHal.cc b/snxxx/halimpl/hal/phNxpNciHal.cc
+index 9a232f5..7c4024d 100644
+--- a/snxxx/halimpl/hal/phNxpNciHal.cc
++++ b/snxxx/halimpl/hal/phNxpNciHal.cc
+@@ -1326,6 +1326,10 @@ retry:
+     if (nxpncihal_ctrl.retry_cnt++ < MAX_RETRY_COUNT) {
+       NXPLOG_NCIHAL_D(
+           "write_unlocked failed - NFCC Maybe in Standby Mode - Retry");
++      /* doha (PN553 on nq-nci): NFCC NACKs the first I2C write while
++       * waking from standby. Without a delay all retries land inside the
++       * wake-up window and the HAL abort()s. Same 10ms as the pn8x HAL. */
++      usleep(1000 * 10);
+       goto retry;
+     } else {
+       NXPLOG_NCIHAL_E(

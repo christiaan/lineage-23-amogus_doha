@@ -1,0 +1,207 @@
+From 05529ca32537edc2fd016073f482e801878abeca Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 15:27:56 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: keep and show the saved
+ level before the count starts
+
+The level saved across a reboot (cc_saved) waits in the driver until
+the coulomb count's first start, about a minute after boot (the start
+waits for a valid S2 sample). Two gaps in that minute (#302, p1222e):
+
+- A restart before the start loses the level: cc_saved reads "none"
+  until a count runs, so doha_battery.sh's save removes the file, and
+  the next boot starts from the PON OCV the save was made to correct.
+- Android shows the VBAT table level until the start, 4-6 points low
+  under the boot load (89-91 % before the count takes over at 95 %).
+
+While a written level waits, cc_saved now reads "pending <uAh> <age s>",
+the age being the written age plus the time since the write, so user
+space can save it again with its real age. The age only grows across
+restarts, so CC_SAVED_MAX_AGE_S still ends a chain of quick restarts,
+and the start still judges the level as before.
+
+In the same minute capacity reports the waiting level, and
+charge_counter its charge, if within CC_SAVED_TOL_PCT of the VBAT level
+and within CC_SAVED_MAX_BOOT_S of boot; empty handling (VBAT_EMPTY_UV)
+still wins. If the start then takes it while it was shown, the count
+moves to it at once instead of one point per poll, which would have
+dipped to the start value and climbed back. Rejected or dropped, the
+level steps to the start value once. "Shown" means within
+CC_SAVED_TOL_PCT of the VBAT level, not of the start value (PON OCV or
+S2 estimate), so that step can be about twice that, ~20 points.
+
+Side effects: low-battery warnings (15 %, 5 %) can come up to
+CC_SAVED_TOL_PCT (10) points late for at most 600 s after boot, as the
+shown level may be above the VBAT level. CHARGE_COUNTER now also calls
+pmi632_bat_capacity() when cc_valid, an extra VBAT read; a behaviour
+change, harmless.
+
+No register is written. Refs doha_android#302.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 84 ++++++++++++++++++----
+ 1 file changed, 72 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index cb99bf45c..22d7729a9 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -399,6 +399,14 @@ static const struct {
+  * at most one point (CC_SAVED_STEP_NAH) per poll, from the start value, so
+  * charge counted since the start stays counted. Charged while off: the
+  * saved level is low, which errs on the safe side and the window bounds.
++ *
++ * Until the first start (about a minute after boot) the waiting level is
++ * read back as "pending <uAh> <age s>", so a restart in that minute hands
++ * it on with its real age instead of losing it; the age only grows, so
++ * CC_SAVED_MAX_AGE_S still ends a chain of quick restarts. In that minute
++ * it is also the reported capacity, if within CC_SAVED_TOL_PCT of the VBAT
++ * level (VBAT under the boot load reads 4-6 points low); a start that then
++ * takes it moves the count to it at once, so the level doesn't dip.
+  */
+ #define CC_SAVED_MAX_BOOT_S	600
+ #define CC_SAVED_MAX_AGE_S	1800
+@@ -491,7 +499,9 @@ struct pmi632_chg {
+ 	int cc_start_pct;
+ 	s64 cc_start_nah;
+ 	s64 cc_saved_nah;	/* saved level waiting for the first start, -1: none */
+-	int cc_saved_age;	/* its age in seconds, for the log */
++	int cc_saved_age;	/* its age in seconds when written */
++	time64_t cc_saved_at;	/* ktime_get_boottime_seconds() when written */
++	bool cc_saved_shown;	/* the last capacity read reported it */
+ 	bool cc_saved_taken;	/* cc_saved was written this boot (once only) */
+ 	s64 cc_adj_nah;		/* taken saved level still to move, see CC_SAVED_STEP_NAH */
+ 	char reason[96];	/* why paused or switched off */
+@@ -1458,9 +1468,11 @@ static int pmi632_s3_ref(int raw)
+ static void pmi632_cc_saved_check(struct pmi632_chg *chg)
+ {
+ 	s64 saved = chg->cc_saved_nah;
++	bool shown = chg->cc_saved_shown;
+ 	int pct, duv;
+ 
+ 	chg->cc_saved_nah = -1;
++	chg->cc_saved_shown = false;
+ 	if (saved < 0)
+ 		return;
+ 	/* the first start can come late: the level is then too old to use */
+@@ -1484,10 +1496,34 @@ static void pmi632_cc_saved_check(struct pmi632_chg *chg)
+ 			 chg->cc_start_uv, duv);
+ 		return;
+ 	}
+-	chg->cc_adj_nah = saved - chg->cc_start_nah;
+-	dev_info(chg->dev, "coulomb counter: saved level %d %% (%d s old) taken: start %d %% at %d uV, saved level's OCV %d uV from it, moving at most 1 point per poll\n",
++	if (shown) {
++		/* already the reported level: a gradual move would dip */
++		chg->cc_nah = clamp_t(s64, chg->cc_nah + saved - chg->cc_start_nah,
++				      0, BAT_DESIGN_NAH);
++		chg->cc_adj_nah = 0;
++	} else {
++		chg->cc_adj_nah = saved - chg->cc_start_nah;
++	}
++	dev_info(chg->dev, "coulomb counter: saved level %d %% (%d s old) taken: start %d %% at %d uV, saved level's OCV %d uV from it, %s\n",
+ 		 pct, chg->cc_saved_age, chg->cc_start_pct, chg->cc_start_uv,
+-		 duv);
++		 duv, shown ? "already shown, applied at once" :
++		 "moving at most 1 point per poll");
++}
++
++/*
++ * Under lock: the saved level waiting for the first start in %, if it may
++ * be reported instead of vbat_pct (see CC_SAVED_MAX_AGE_S), else -1.
++ */
++static int pmi632_cc_pending_pct(struct pmi632_chg *chg, int vbat_pct)
++{
++	int pct;
++
++	if (chg->cc_started || chg->cc_saved_nah < 0 ||
++	    ktime_get_boottime_seconds() > CC_SAVED_MAX_BOOT_S)
++		return -1;
++	pct = clamp_t(int, DIV_ROUND_CLOSEST_ULL(chg->cc_saved_nah * 100,
++						 BAT_DESIGN_NAH), 0, 100);
++	return abs(pct - vbat_pct) <= CC_SAVED_TOL_PCT ? pct : -1;
+ }
+ 
+ /*
+@@ -1746,7 +1782,8 @@ static void pmi632_cc_poll(struct work_struct *work)
+ 
+ /*
+  * cc_saved (charger's sysfs), see CC_SAVED_MAX_AGE_S. Read: the count in
+- * uAh with any taken saved level still to move, or "none" without a count.
++ * uAh with any taken saved level still to move; before the first start
++ * "pending <uAh> <age s>" while a written level waits, else "none".
+  * Write: "<uAh> <age s>", once per boot (any write counts, even a bad one).
+  */
+ static ssize_t cc_saved_show(struct device *dev, struct device_attribute *attr,
+@@ -1760,6 +1797,11 @@ static ssize_t cc_saved_show(struct device *dev, struct device_attribute *attr,
+ 		n = sysfs_emit(buf, "%lld\n",
+ 			       div_s64(clamp_t(s64, chg->cc_nah + chg->cc_adj_nah,
+ 					       0, BAT_DESIGN_NAH), 1000));
++	else if (!chg->cc_started && chg->cc_saved_nah >= 0)
++		n = sysfs_emit(buf, "pending %lld %lld\n",
++			       div_s64(chg->cc_saved_nah, 1000),
++			       (long long)chg->cc_saved_age +
++			       ktime_get_boottime_seconds() - chg->cc_saved_at);
+ 	else
+ 		n = sysfs_emit(buf, "none\n");
+ 	mutex_unlock(&chg->lock);
+@@ -1804,6 +1846,7 @@ static ssize_t cc_saved_store(struct device *dev, struct device_attribute *attr,
+ 	} else {
+ 		chg->cc_saved_nah = uah * 1000;
+ 		chg->cc_saved_age = age;
++		chg->cc_saved_at = ktime_get_boottime_seconds();
+ 		/* before the first start pmi632_cc_start() checks it */
+ 		if (chg->cc_started)
+ 			pmi632_cc_saved_check(chg);
+@@ -1835,8 +1878,20 @@ static int pmi632_bat_capacity(struct pmi632_chg *chg)
+ 				     ret, cap);
+ 	} else if (uv >= VBAT_EMPTY_UV) {
+ 		chg->empty_since = 0;
+-		cap = max(chg->cc_valid ? pmi632_cc_pct(chg) : pmi632_capacity(uv), 1);
++		if (chg->cc_valid) {
++			cap = pmi632_cc_pct(chg);
++		} else {
++			int pend;
++
++			cap = pmi632_capacity(uv);
++			pend = pmi632_cc_pending_pct(chg, cap);
++			chg->cc_saved_shown = pend >= 0;
++			if (pend >= 0)
++				cap = pend;
++		}
++		cap = max(cap, 1);
+ 	} else {
++		chg->cc_saved_shown = false;
+ 		if (!chg->empty_since)
+ 			chg->empty_since = max(now, 1);
+ 		cap = now - chg->empty_since >= VBAT_EMPTY_SECS ? 0 : 1;
+@@ -1905,15 +1960,20 @@ static int pmi632_bat_get(struct power_supply *psy,
+ 		return 0;
+ 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+ 		/*
+-		 * The software coulomb counter's charge left; without it the
+-		 * level times the design capacity, as downstream reports it
+-		 * (full_soc x charge_full).
++		 * The software coulomb counter's charge left, or the saved
++		 * level while capacity reports it; else the level times the
++		 * design capacity, as downstream reports it (full_soc x
++		 * charge_full).
+ 		 */
++		ret = pmi632_bat_capacity(chg);
+ 		mutex_lock(&chg->lock);
+-		ret = chg->cc_valid ? (int)div_s64(chg->cc_nah, 1000) : -1;
++		if (chg->cc_valid)
++			val->intval = (int)div_s64(chg->cc_nah, 1000);
++		else if (chg->cc_saved_shown)
++			val->intval = (int)div_s64(chg->cc_saved_nah, 1000);
++		else
++			val->intval = ret * (BAT_DESIGN_UAH / 100);
+ 		mutex_unlock(&chg->lock);
+-		val->intval = ret >= 0 ? ret :
+-			      pmi632_bat_capacity(chg) * (BAT_DESIGN_UAH / 100);
+ 		return 0;
+ 	case POWER_SUPPLY_PROP_TEMP:
+ 		return pmi632_bat_temp(chg, &val->intval);
+-- 
+2.53.0
+

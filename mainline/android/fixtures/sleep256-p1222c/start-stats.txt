@@ -1,0 +1,6 @@
+boottime 374 monotonic 374 date 1797613920
+success 0
+fail 0
+failed_suspend 0
+last_failed_dev 
+wake_lock 

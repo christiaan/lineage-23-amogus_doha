@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 19:36:13 +0000
+Subject: [PATCH 48/48] ipa: softisp: gamma, contrast and saturation from the
+ tuning file
+
+The Adjust algorithm has these three as controls, but the Android HAL
+never sets them and the tuning file could not, so the picture got gamma
+2.2 and nothing else: no contrast curve, colours as measured. Next to the
+pictures of a finished phone camera that looks flat (doha_android#347).
+
+Read their defaults from the tuning file, and set them for the S5KGM1:
+contrast 1.2, gamma 2.5, and saturation 1.15 with the colour matrix.
+On a recorded frame the darkest percent goes from L 13 to 8 and the mean
+chroma from 15 to 20. Chosen by eye, there is no colour chart
+of this sensor. They cost nothing per frame: contrast and gamma are in the
+lookup table, the saturation is in the matrix.
+
+Other tuning files are unchanged.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/ipa/softisp/algorithms/adjust.cpp     | 24 +++++++++++++++++------
+ src/ipa/softisp/algorithms/adjust.h       |  4 ++++
+ src/ipa/softisp/data/s5kgm1-nocolour.yaml |  5 +++++
+ src/ipa/softisp/data/s5kgm1.yaml          |  6 ++++++
+ 4 files changed, 33 insertions(+), 6 deletions(-)
+
+diff --git a/src/ipa/softisp/algorithms/adjust.cpp b/src/ipa/softisp/algorithms/adjust.cpp
+index 56e2cf0..f989fef 100644
+--- a/src/ipa/softisp/algorithms/adjust.cpp
++++ b/src/ipa/softisp/algorithms/adjust.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "adjust.h"
+ 
++#include <algorithm>
++
+ #include <libcamera/base/log.h>
+ #include <libcamera/base/utils.h>
+ 
+@@ -24,24 +26,34 @@ constexpr float kDefaultSaturation = 1.0f;
+ 
+ LOG_DEFINE_CATEGORY(IPASoftIspAdjust)
+ 
+-int Adjust::init(IPAContext &context, [[maybe_unused]] const ValueNode &tuningData)
++int Adjust::init(IPAContext &context, const ValueNode &tuningData)
+ {
++	/* The look of the camera, used unless a request asks for another */
++	defaultGamma_ = std::clamp(tuningData["gamma"].get<float>(kDefaultGamma),
++				   0.1f, 10.0f);
++	defaultContrast_ = std::clamp(tuningData["contrast"].get<float>(kDefaultContrast),
++				      0.0f, 2.0f);
++	defaultSaturation_ = std::clamp(tuningData["saturation"].get<float>(kDefaultSaturation),
++					0.0f, 2.0f);
++
+ 	context.ctrlMap[&controls::Gamma] =
+-		ControlInfo(0.1f, 10.0f, kDefaultGamma);
++		ControlInfo(0.1f, 10.0f, defaultGamma_);
+ 	context.ctrlMap[&controls::Contrast] =
+-		ControlInfo(0.0f, 2.0f, kDefaultContrast);
++		ControlInfo(0.0f, 2.0f, defaultContrast_);
+ 	if (context.ccmEnabled)
+ 		context.ctrlMap[&controls::Saturation] =
+-			ControlInfo(0.0f, 2.0f, kDefaultSaturation);
++			ControlInfo(0.0f, 2.0f, defaultSaturation_);
+ 	return 0;
+ }
+ 
+ int Adjust::configure(IPAContext &context,
+ 		      [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
+-	context.activeState.knobs.gamma = kDefaultGamma;
+-	context.activeState.knobs.contrast = std::optional<float>();
++	context.activeState.knobs.gamma = defaultGamma_;
++	context.activeState.knobs.contrast = defaultContrast_;
+ 	context.activeState.knobs.saturation = std::optional<float>();
++	if (defaultSaturation_ != kDefaultSaturation)
++		context.activeState.knobs.saturation = defaultSaturation_;
+ 
+ 	return 0;
+ }
+diff --git a/src/ipa/softisp/algorithms/adjust.h b/src/ipa/softisp/algorithms/adjust.h
+index 1acf7cd..ca9513d 100644
+--- a/src/ipa/softisp/algorithms/adjust.h
++++ b/src/ipa/softisp/algorithms/adjust.h
+@@ -43,6 +43,10 @@ public:
+ 
+ private:
+ 	void applySaturation(Matrix<float, 3, 3> &ccm, float saturation);
++
++	float defaultGamma_ = kDefaultGamma;
++	float defaultContrast_ = 1.0f;
++	float defaultSaturation_ = 1.0f;
+ };
+ 
+ } /* namespace ipa::softisp::algorithms */
+diff --git a/src/ipa/softisp/data/s5kgm1-nocolour.yaml b/src/ipa/softisp/data/s5kgm1-nocolour.yaml
+index c21408d..c7a82e6 100644
+--- a/src/ipa/softisp/data/s5kgm1-nocolour.yaml
++++ b/src/ipa/softisp/data/s5kgm1-nocolour.yaml
+@@ -11,6 +11,11 @@ algorithms:
+       # 64 at 10 bits, as a 16-bit value
+       blackLevel: 4096
+   - Awb:
++  # The look, chosen by eye on recorded frames, not a calibration: without
++  # these the picture is flat. The contrast curve darkens what is below half
++  # of the linear range, the higher gamma keeps the middle from getting too dark.
+   - Adjust:
++      gamma: 2.5
++      contrast: 1.2
+   - Agc:
+ ...
+diff --git a/src/ipa/softisp/data/s5kgm1.yaml b/src/ipa/softisp/data/s5kgm1.yaml
+index b369b26..8668edc 100644
+--- a/src/ipa/softisp/data/s5kgm1.yaml
++++ b/src/ipa/softisp/data/s5kgm1.yaml
+@@ -33,6 +33,12 @@ algorithms:
+           ccm: [  1.52972, -0.35168, -0.17804,
+                  -0.28309,  1.67098, -0.38788,
+                   0.01695, -0.57209,  1.55515 ]
++  # The look, chosen by eye on recorded frames, not a calibration: without
++  # these the picture is flat. The contrast curve darkens what is below half
++  # of the linear range, the higher gamma keeps the middle from getting too dark.
+   - Adjust:
++      gamma: 2.5
++      contrast: 1.2
++      saturation: 1.15
+   - Agc:
+ ...
+-- 
+2.53.0
+

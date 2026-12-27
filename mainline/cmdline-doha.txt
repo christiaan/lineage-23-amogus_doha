@@ -1,1 +1,1 @@
-fbcon=font:TER16x32 ignore_loglevel printk.devkmsg=on clk_ignore_unused pd_ignore_unused regulator_ignore_unused panic=10 rdinit=/init ssbd=force-off
+fbcon=font:TER16x32 ignore_loglevel printk.devkmsg=on clk_ignore_unused pd_ignore_unused regulator_ignore_unused panic=10 rdinit=/init ssbd=force-off rng_core.default_quality=0

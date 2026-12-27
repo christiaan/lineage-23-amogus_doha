@@ -1,0 +1,4 @@
+item                   p1222c   p1222c-mod
+wifi                   SKIP     -         <- changed
+cameras                PASS     FAIL      <- changed
+nfc                    -        PASS      <- changed

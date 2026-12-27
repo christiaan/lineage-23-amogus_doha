@@ -1,0 +1,4 @@
+# For drafts 0244/0245 (#232). Must be built in while cpufreq-hw is, or
+# cpufreq-hw's per-policy dcvsh-irq lookup defers, every policy fails and
+# the cpufreq core gives up (-ENODEV, no retry). Inert without 0245's node.
+CONFIG_QCOM_LMH=y

@@ -1,0 +1,56 @@
+From 0c50eb741a4d32a937b8ac448c2af78c40a5c2a4 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 21 Dec 2026 19:33:05 +0000
+Subject: [PATCH 206/206] media: i2c: s5kgm1: keep the frame rate on a repeated
+ set_fmt, restore the mode on error
+
+set_fmt reset vblank to its default on every active call, so a user-set
+lower frame rate was lost when the same format was set again. Update the
+controls only when the mode changes. The mode must be stored before the
+control updates, as vblank's handler reads it, so a failed range update
+now restores the old mode instead of leaving mode and ranges apart.
+The control handler's lock is the subdev state lock (state_lock is set
+from it in probe), which the __v4l2_ctrl_* calls rely on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/i2c/s5kgm1.c | 23 +++++++++++++++++------
+ 1 file changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/media/i2c/s5kgm1.c b/drivers/media/i2c/s5kgm1.c
+index 8ac42d6ab..240fcf78e 100644
+--- a/drivers/media/i2c/s5kgm1.c
++++ b/drivers/media/i2c/s5kgm1.c
+@@ -450,12 +450,23 @@ static int s5kgm1_set_fmt(struct v4l2_subdev *sd,
+ 		if (v4l2_subdev_is_streaming(sd))
+ 			return -EBUSY;
+ 
+-		/* Before vblank's handler, which uses it */
+-		s5kgm1->mode = mode;
+-
+-		ret = s5kgm1_update_controls(s5kgm1, mode);
+-		if (ret)
+-			return ret;
++		/*
++		 * Same mode: keep the controls, so that a lower frame rate
++		 * set through vblank survives a repeated set_fmt.
++		 */
++		if (mode != s5kgm1->mode) {
++			const struct s5kgm1_mode *old_mode = s5kgm1->mode;
++
++			/* Before vblank's handler, which uses it */
++			s5kgm1->mode = mode;
++
++			ret = s5kgm1_update_controls(s5kgm1, mode);
++			if (ret) {
++				/* Don't leave the mode and the ranges apart */
++				s5kgm1->mode = old_mode;
++				return ret;
++			}
++		}
+ 	}
+ 
+ 	s5kgm1_fill_format(mode, &fmt->format);
+-- 
+2.53.0
+

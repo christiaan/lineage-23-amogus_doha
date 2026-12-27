@@ -1,0 +1,29 @@
+From: Christiaan <christiaan@baartse.nl>
+Subject: [PATCH] sensorservice: userdebug check ignores the spoofed ro.build.type
+
+SensorService refuses the REPLAY and HAL_BYPASS data injection modes
+when ro.build.type is "user". LineageOS's init sets ro.build.type to
+"user" at every boot (SetSafetyNetProps), so userdebug builds were
+refused too (dumpsys sensorservice: INVALID_OPERATION). Read
+ro.system.build.type instead, which is not spoofed: still "user" on
+user builds.
+
+---
+ services/sensorservice/SensorServiceUtils.cpp | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/services/sensorservice/SensorServiceUtils.cpp b/services/sensorservice/SensorServiceUtils.cpp
+--- a/services/sensorservice/SensorServiceUtils.cpp
++++ b/services/sensorservice/SensorServiceUtils.cpp
+@@ -79,7 +79,10 @@ bool isUserBuild() {
+ }
+ 
+ bool isUserBuild() {
+-    std::string buildType = android::base::GetProperty("ro.build.type", "user");
++    // Not ro.build.type: LineageOS's init rewrites it to "user" on every
++    // build (SetSafetyNetProps), so userdebug builds would refuse the
++    // data injection modes. ro.system.build.type is left alone.
++    std::string buildType = android::base::GetProperty("ro.system.build.type", "user");
+     return "user" == buildType;
+ }
+ 

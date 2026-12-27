@@ -1,0 +1,4 @@
+02-18 23:18:00.938     0     0 E F2FS-fs (mmcblk0p80): Failed to get valid F2FS checkpoint
+02-18 23:18:00.942     0     0 I init    : [libfs_mgr] __mount(source=/dev/block/by-name/userdata,target=/data,type=f2fs)=-1: Structure needs cleaning
+02-18 23:18:01.049     0     0 E F2FS-fs (mmcblk0p80): Failed to get valid F2FS checkpoint
+02-18 23:18:01.053     0     0 I init    : [libfs_mgr] __mount(source=/dev/block/by-name/userdata,target=/data,type=f2fs)=-1: Structure needs cleaning

@@ -13,7 +13,18 @@
 # .p7s must be signed by a key in net/wireless/certs (sforshee or wens);
 # upstream's release is, and a pinned version makes the image reproducible.
 # The database is open data (ISC licence), not firmware from the phone.
+#
+# The pin is only as strong as the environment: REGDB_VERSION, REGDB_SHA256
+# and REGDB_URL can be overridden from the environment (the selftest does,
+# with a fake curl). An override that changes the version or URL but keeps
+# the old hash fails the check; one that sets all three to a tarball of the
+# caller's choice is trusted as given, so don't export them in a release
+# build. A run that overrides any of them prints a warning on stderr.
 set -euo pipefail
+
+if [ -n "${REGDB_VERSION+x}${REGDB_SHA256+x}${REGDB_URL+x}" ]; then
+	echo "fetch-regdb: warning: REGDB_VERSION/REGDB_SHA256/REGDB_URL overridden from the environment; the built-in pin is not used" >&2
+fi
 
 REGDB_VERSION=${REGDB_VERSION:-2026.09.03}
 # sha256 of wireless-regdb-$REGDB_VERSION.tar.xz, as in kernel.org's

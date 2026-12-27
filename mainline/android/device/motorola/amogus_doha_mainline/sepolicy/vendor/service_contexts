@@ -6,3 +6,6 @@ android.hardware.security.sharedsecret.ISharedSecret/gatekeeper    u:object_r:ha
 # libcamera's provider (#239). The platform only knows internal/0 and virtual/0,
 # and without a label the provider can't register.
 android.hardware.camera.provider.ICameraProvider/libcamera/0    u:object_r:hal_camera_service:s0
+# The NXP NFC HAL's extension service (#235). The HAL aborts when it can't
+# register it.
+vendor.nxp.nxpnfc_aidl.INxpNfc/default    u:object_r:hal_nxpnfc_service:s0

@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 18:23:22 +0000
+Subject: [PATCH] ASoC: codecs: lpass-tx-macro: start analog captures without a
+ thump
+
+A capture from an analog microphone that has just been powered begins
+with up to 0.1 s of noise and, 0.3 s in, a step to about -2000 of 32768
+that takes a second to fade.
+
+Bias and coupling capacitor settle with a time constant of about 0.3 s,
+over more than the ADC's full scale. The decimator starts with its high-
+pass at 150 Hz, which turns that into an offset of about -100, and goes
+to 4 Hz after 300 ms, much too early. From the slope just before the
+change, a 4 Hz first-order high-pass gives a peak of -1520 to -2160
+after 90 to 96 ms; five recordings have -1501 to -2115 after 90 ms.
+Applied to the same recordings, a change at 1 s leaves 70 to 120, at 1.5
+s up to 19 and at 2 s 10 or less, about the noise. So wait 2 s.
+Qualcomm's 4.14 driver passes its 300 ms to the workqueue as jiffies,
+which is 3 s at HZ=100.
+
+The noise is there because the 100 ms mute at the start does nothing:
+mute_stream(0) comes right after DAPM powered the decimator, and ends
+it. Leave the unmute to the delayed work if that is still pending.
+Without pending work, as on a second prepare, unmute at once as before.
+This holds for digital microphones too: their mute of 40 ms, which covers
+their start, was ended the same way. Only the 2 s are for analog ones.
+
+Not tested on hardware (doha #224), only built (W=1 KCFLAGS=-Werror).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/soc/codecs/lpass-tx-macro.c | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+index e8389cda9..4f6eefcf2 100644
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -206,7 +206,12 @@
+ #define TX_MACRO_DMIC_UNMUTE_DELAY_MS	40
+ #define TX_MACRO_AMIC_UNMUTE_DELAY_MS	100
+ #define TX_MACRO_DMIC_HPF_DELAY_MS	300
+-#define TX_MACRO_AMIC_HPF_DELAY_MS	300
++/*
++ * An analog mic's bias and coupling capacitor settle with a time constant of
++ * about 0.3 s, over more than the ADC's full scale. The 150 Hz corner hides
++ * that; at 4 Hz it is a thump unless it has died out.
++ */
++#define TX_MACRO_AMIC_HPF_DELAY_MS	2000
+ #define MCLK_FREQ		19200000
+ 
+ enum {
+@@ -1201,6 +1206,13 @@ static int tx_macro_digital_mute(struct snd_soc_dai *dai, int mute, int stream)
+ 
+ 	decimator = tx->active_decimator[dai->id];
+ 
++	/*
++	 * This is called right after the decimator is powered up. It must not
++	 * end the mute that covers the start of the microphone.
++	 */
++	if (!mute && delayed_work_pending(&tx->tx_mute_dwork[decimator].dwork))
++		return 0;
++
+ 	if (mute)
+ 		snd_soc_component_write_field(component,
+ 					      CDC_TXn_TX_PATH_CTL(decimator),
+-- 
+2.53.0
+

@@ -1,0 +1,647 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 06:37:04 +0000
+Subject: [PATCH] NFC: add an NQ-compatible /dev/nq-nci for Android's NXP HAL
+
+Android's NXP NFC HAL (hardware/nxp/nfc/snxxx, the AIDL
+android.hardware.nfc-service.nxp that LineageOS builds) runs its own
+NCI stack in userspace. It needs a character device that passes raw NCI
+frames to the controller, /dev/nq-nci on Qualcomm phones, plus a power
+ioctl. The upstream nxp-nci driver hands the chip to the kernel NCI
+core instead, and neither its netlink interface nor the NFC raw socket
+carries NCI control packets, so the HAL can't run on top of it.
+
+Add a small I2C driver for the PN553 that offers exactly that device:
+read (blocks until the level-high IRQ is pending, then one I2C read;
+the HAL reads header and payload separately), write (one I2C write,
+retried once on a NACK while the chip wakes from standby), poll, and the
+ioctls on magic 0xE9 with the HAL's numbers: NFC_SET_PWR with modes
+0 off, 1 on, 2 firmware download through a VEN pulse, 4 firmware line
+high, 5 VEN reset, 6 firmware line low; NFC_SET_RESET_READ_PENDING as a
+no-op (it only orders reads against an eSE, doha has none);
+NFC_GET_GPIO_STATUS from the VEN and firmware lines; ESE_* get -ENOTTY.
+
+The interrupt is requested with IRQF_NO_AUTOEN and only enabled while
+VEN is high, as in the nxp-nci fix before it: an unpowered or missing
+controller does not drive the line. The last close powers the chip off.
+Power-off (ioctl or last close) wakes a blocked reader, which then gets
+-EIO, so the HAL can join its reader thread on NFC off; a reset or a
+firmware-download pulse drops a pending frame and the reader goes on
+waiting. A zero-length read returns 0 without touching the bus. While
+powered the IRQ is a wakeup source (device_init_wakeup() at probe,
+enable_irq_wake()/disable_irq_wake() balanced with power on/off), so
+field detection and HCE wake the phone from s2idle, as downstream
+nq-nci does.
+
+At probe the driver raises VEN and sends CORE_RESET_CMD; if nothing
+ACKs address 0x28 (a doha built without NFC), it creates no device and
+the HAL finds no controller.
+
+This driver matches "nxp,pn553" and nxp-nci the node's fallback
+"nxp,nxp-nci-i2c", so both would bind; Kconfig makes them exclusive:
+the Android image builds this one, a plain Linux image keeps nxp-nci.
+An Android compatibility shim, not meant for upstream (#235).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Review fixes (#235): a reader that waits in poll() now wakes when the
+controller is powered off after a power-on (EPOLLIN|EPOLLHUP), and a read
+before the first NFC_SET_PWR ON waits (-EAGAIN if non-blocking) instead of
+failing with -EIO: the NXP HAL starts its reader thread before it powers
+the chip, and -EIO is meant only to end a session. The last close resets
+that state for the next session.
+---
+ drivers/nfc/Kconfig  |  13 ++
+ drivers/nfc/Makefile |   1 +
+ drivers/nfc/nq-nci.c | 543 +++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 557 insertions(+)
+ create mode 100644 drivers/nfc/nq-nci.c
+
+diff --git a/drivers/nfc/Kconfig b/drivers/nfc/Kconfig
+index 288c6f1c6..2852bc8df 100644
+--- a/drivers/nfc/Kconfig
++++ b/drivers/nfc/Kconfig
+@@ -60,6 +60,19 @@ config NFC_VIRTUAL_NCI
+ 
+ 	  If unsure, say N.
+ 
++config NFC_NQ_NCI
++	bool "NQ-compatible character device for NXP PN553 (Android)"
++	depends on I2C=y && OF && GPIOLIB
++	depends on NFC_NXP_NCI_I2C=n
++	help
++	  Exposes an NXP PN553 NFC controller on I2C as /dev/nq-nci, the
++	  raw NCI character device that Android's NXP NFC HAL expects, with
++	  the NFC_SET_PWR ioctl for power and firmware download mode.
++	  It bypasses the kernel NCI core, so it can't be used together with
++	  the nxp-nci I2C driver; both bind to the PN553 node.
++
++	  Say N unless you run Android's NXP NFC HAL.
++
+ source "drivers/nfc/fdp/Kconfig"
+ source "drivers/nfc/pn544/Kconfig"
+ source "drivers/nfc/pn533/Kconfig"
+diff --git a/drivers/nfc/Makefile b/drivers/nfc/Makefile
+index 7b1bfde1d..ad44db8ab 100644
+--- a/drivers/nfc/Makefile
++++ b/drivers/nfc/Makefile
+@@ -15,6 +15,7 @@ obj-$(CONFIG_NFC_TRF7970A)	+= trf7970a.o
+ obj-$(CONFIG_NFC_ST21NFCA)  	+= st21nfca/
+ obj-$(CONFIG_NFC_ST_NCI)	+= st-nci/
+ obj-$(CONFIG_NFC_NXP_NCI)	+= nxp-nci/
++obj-$(CONFIG_NFC_NQ_NCI)	+= nq-nci.o
+ obj-$(CONFIG_NFC_S3FWRN5)	+= s3fwrn5/
+ obj-$(CONFIG_NFC_ST95HF)	+= st95hf/
+ obj-$(CONFIG_NFC_VIRTUAL_NCI)	+= virtual_ncidev.o
+diff --git a/drivers/nfc/nq-nci.c b/drivers/nfc/nq-nci.c
+new file mode 100644
+index 000000000..3a333aaab
+--- /dev/null
++++ b/drivers/nfc/nq-nci.c
+@@ -0,0 +1,543 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * NQ-compatible character device for NXP PN553 NFC controllers on I2C
++ *
++ * Android's NXP NFC HAL (hardware/nxp/nfc, "snxxx") does not use the
++ * kernel NCI core: it runs its own NCI stack and talks raw frames to a
++ * character device, /dev/nq-nci on Qualcomm platforms, with blocking
++ * read/write, poll and a few ioctls on magic 0xE9. This driver offers that
++ * device and nothing more, so the stock HAL works on a mainline kernel.
++ *
++ * It is an Android compatibility shim, not meant for upstream: the upstream
++ * way is drivers/nfc/nxp-nci and the NCI core, which can't be bound at the
++ * same time (Kconfig keeps them apart).
++ *
++ * The interrupt is level high and only enabled while the controller is
++ * powered: with VEN low the line is not driven, and on a unit without NFC
++ * an enabled interrupt could fire without end.
++ */
++
++#include <linux/delay.h>
++#include <linux/fs.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/miscdevice.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/poll.h>
++#include <linux/pm_wakeup.h>
++#include <linux/spinlock.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
++
++/* Same numbers as NfccI2cTransport.h in the NXP HAL */
++#define NQ_NCI_MAGIC			0xE9
++#define NQ_NCI_SET_PWR			_IOW(NQ_NCI_MAGIC, 0x01, u32)
++#define NQ_NCI_ESE_SET_PWR		_IOW(NQ_NCI_MAGIC, 0x02, u32)
++#define NQ_NCI_ESE_GET_PWR		_IOR(NQ_NCI_MAGIC, 0x03, u32)
++#define NQ_NCI_SET_READ_PENDING		_IOW(NQ_NCI_MAGIC, 0x04, u32)
++#define NQ_NCI_GET_GPIO_STATUS		_IOR(NQ_NCI_MAGIC, 0x05, u32)
++
++/* NQ_NCI_SET_PWR arguments (NfccResetType in the HAL) */
++enum nq_nci_pwr {
++	NQ_NCI_PWR_OFF,
++	NQ_NCI_PWR_ON,
++	NQ_NCI_PWR_FW_DWNLD_WITH_VEN,
++	NQ_NCI_PWR_ISO_RST,
++	NQ_NCI_PWR_FW_DWNLD_HIGH,
++	NQ_NCI_PWR_RESET,
++	NQ_NCI_PWR_FW_GPIO_LOW,
++};
++
++/* NQ_NCI_GET_GPIO_STATUS: 2-bit fields, 0 low, 1 high, 2 (-2) unknown */
++#define NQ_NCI_GPIO_IRQ_SHIFT		0
++#define NQ_NCI_GPIO_VEN_SHIFT		2
++#define NQ_NCI_GPIO_FW_SHIFT		4
++#define NQ_NCI_GPIO_UNKNOWN		2
++
++/* Largest HAL write is a 554-byte firmware fragment, reads are smaller */
++#define NQ_NCI_MAX_BUF			1024
++
++/*
++ * Nobody has approved flashing NFC controller firmware from this driver yet:
++ * the FW line stays low unless this is set on the kernel command line
++ * (nq_nci.allow_fw_dl=1), which needs the owner's go-ahead.
++ */
++static bool allow_fw_dl;
++module_param(allow_fw_dl, bool, 0444);
++MODULE_PARM_DESC(allow_fw_dl, "Allow NQ_NCI_SET_PWR modes that raise the firmware download line (default: no)");
++
++struct nq_nci {
++	struct i2c_client *client;
++	struct miscdevice misc;
++	struct gpio_desc *gpiod_en;
++	struct gpio_desc *gpiod_fw;
++	wait_queue_head_t read_wq;
++	struct mutex read_lock;		/* rx_buf, I2C reads, VEN pulses */
++	struct mutex write_lock;	/* tx_buf */
++	struct mutex pwr_lock;		/* powered, open_count, the GPIOs */
++	spinlock_t irq_lock;		/* irq_enabled, irq_pending */
++	bool irq_enabled;
++	bool irq_pending;
++	bool powered;
++	bool was_on;			/* powered on since the last first open */
++	bool stopped;			/* powered off after was_on: reads fail */
++	bool irq_wake;			/* enable_irq_wake() done */
++	unsigned int open_count;
++	u8 rx_buf[NQ_NCI_MAX_BUF];
++	u8 tx_buf[NQ_NCI_MAX_BUF];
++};
++
++static irqreturn_t nq_nci_irq(int irq, void *data)
++{
++	struct nq_nci *nq = data;
++
++	/* Level triggered: keep it masked until the frame has been read */
++	spin_lock(&nq->irq_lock);
++	if (nq->irq_enabled) {
++		disable_irq_nosync(irq);
++		nq->irq_enabled = false;
++	}
++	nq->irq_pending = true;
++	spin_unlock(&nq->irq_lock);
++
++	/* A frame (field detect, HCE) must also end a suspend in progress */
++	pm_wakeup_dev_event(&nq->client->dev, 1000, true);
++	wake_up_interruptible(&nq->read_wq);
++	return IRQ_HANDLED;
++}
++
++static bool nq_nci_pending(struct nq_nci *nq)
++{
++	unsigned long flags;
++	bool pending;
++
++	spin_lock_irqsave(&nq->irq_lock, flags);
++	pending = nq->irq_pending;
++	spin_unlock_irqrestore(&nq->irq_lock, flags);
++	return pending;
++}
++
++/* Unmask the interrupt if the chip is on; optionally drop a pending frame */
++static void nq_nci_irq_on(struct nq_nci *nq, bool clear_pending)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&nq->irq_lock, flags);
++	if (clear_pending)
++		nq->irq_pending = false;
++	if (READ_ONCE(nq->powered) && !nq->irq_enabled) {
++		nq->irq_enabled = true;
++		enable_irq(nq->client->irq);
++	}
++	spin_unlock_irqrestore(&nq->irq_lock, flags);
++}
++
++static void nq_nci_irq_off(struct nq_nci *nq)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&nq->irq_lock, flags);
++	if (nq->irq_enabled) {
++		disable_irq_nosync(nq->client->irq);
++		nq->irq_enabled = false;
++	}
++	nq->irq_pending = false;
++	spin_unlock_irqrestore(&nq->irq_lock, flags);
++	synchronize_irq(nq->client->irq);
++
++	/*
++	 * A reader that saw EPOLLIN may now be about to sleep on a frame
++	 * that was dropped: let it recheck, so it fails with -EIO if the
++	 * controller is off instead of blocking the HAL's shutdown.
++	 */
++	wake_up_interruptible(&nq->read_wq);
++}
++
++/*
++ * Field detection and HCE must wake the phone from suspend while NFC is
++ * on, as with the downstream nq-nci driver; never while the chip is off.
++ */
++static void nq_nci_set_wake(struct nq_nci *nq, bool on)
++{
++	struct device *dev = &nq->client->dev;
++
++	if (on && !nq->irq_wake && device_may_wakeup(dev))
++		nq->irq_wake = !enable_irq_wake(nq->client->irq);
++	else if (!on && nq->irq_wake)
++		nq->irq_wake = disable_irq_wake(nq->client->irq) != 0;
++}
++
++static void nq_nci_settle(void)
++{
++	usleep_range(10000, 15000);
++}
++
++static int nq_nci_set_power(struct nq_nci *nq, u32 mode)
++{
++	lockdep_assert_held(&nq->pwr_lock);
++
++	if (!allow_fw_dl && (mode == NQ_NCI_PWR_FW_DWNLD_WITH_VEN ||
++			     mode == NQ_NCI_PWR_FW_DWNLD_HIGH)) {
++		dev_warn_once(&nq->client->dev,
++			      "firmware download refused (nq_nci.allow_fw_dl=0)\n");
++		return -EPERM;
++	}
++
++	switch (mode) {
++	case NQ_NCI_PWR_OFF:
++		WRITE_ONCE(nq->powered, false);
++		/* Only a power-off that follows a power-on ends the readers */
++		if (nq->was_on)
++			WRITE_ONCE(nq->stopped, true);
++		nq_nci_set_wake(nq, false);
++		nq_nci_irq_off(nq);
++		gpiod_set_value_cansleep(nq->gpiod_fw, 0);
++		gpiod_set_value_cansleep(nq->gpiod_en, 0);
++		nq_nci_settle();
++		return 0;
++	case NQ_NCI_PWR_ON:
++		gpiod_set_value_cansleep(nq->gpiod_fw, 0);
++		gpiod_set_value_cansleep(nq->gpiod_en, 1);
++		break;
++	case NQ_NCI_PWR_FW_DWNLD_WITH_VEN:
++		/* Download mode is entered on a VEN pulse with the FW line high */
++		/* No read may rearm the IRQ in the middle of the VEN pulse */
++		mutex_lock(&nq->read_lock);
++		nq_nci_irq_off(nq);
++		gpiod_set_value_cansleep(nq->gpiod_en, 1);
++		gpiod_set_value_cansleep(nq->gpiod_fw, 1);
++		nq_nci_settle();
++		gpiod_set_value_cansleep(nq->gpiod_en, 0);
++		nq_nci_settle();
++		gpiod_set_value_cansleep(nq->gpiod_en, 1);
++		mutex_unlock(&nq->read_lock);
++		break;
++	case NQ_NCI_PWR_FW_DWNLD_HIGH:
++		gpiod_set_value_cansleep(nq->gpiod_fw, 1);
++		break;
++	case NQ_NCI_PWR_RESET:
++		mutex_lock(&nq->read_lock);
++		nq_nci_irq_off(nq);
++		gpiod_set_value_cansleep(nq->gpiod_en, 0);
++		nq_nci_settle();
++		gpiod_set_value_cansleep(nq->gpiod_en, 1);
++		mutex_unlock(&nq->read_lock);
++		break;
++	case NQ_NCI_PWR_FW_GPIO_LOW:
++		gpiod_set_value_cansleep(nq->gpiod_fw, 0);
++		break;
++	default:
++		/* NQ_NCI_PWR_ISO_RST is for SN1xx chips with an eSE */
++		return -EINVAL;
++	}
++
++	nq_nci_settle();
++	if (gpiod_get_value_cansleep(nq->gpiod_en)) {
++		nq->was_on = true;
++		WRITE_ONCE(nq->stopped, false);
++		WRITE_ONCE(nq->powered, true);
++		nq_nci_irq_on(nq, false);
++		nq_nci_set_wake(nq, true);
++	}
++	return 0;
++}
++
++static struct nq_nci *nq_nci_from_file(struct file *file)
++{
++	return file->private_data;
++}
++
++static int nq_nci_open(struct inode *inode, struct file *file)
++{
++	struct nq_nci *nq = container_of(file->private_data, struct nq_nci,
++					 misc);
++
++	file->private_data = nq;
++	mutex_lock(&nq->pwr_lock);
++	nq->open_count++;
++	mutex_unlock(&nq->pwr_lock);
++	return stream_open(inode, file);
++}
++
++static int nq_nci_release(struct inode *inode, struct file *file)
++{
++	struct nq_nci *nq = nq_nci_from_file(file);
++
++	/* The HAL opens a second handle to flush; power off on the last one */
++	mutex_lock(&nq->pwr_lock);
++	if (!--nq->open_count) {
++		nq_nci_set_power(nq, NQ_NCI_PWR_OFF);
++		/* No reader is left: the next session starts before power-on */
++		nq->was_on = false;
++		WRITE_ONCE(nq->stopped, false);
++	}
++	mutex_unlock(&nq->pwr_lock);
++	return 0;
++}
++
++/*
++ * Something to read, or nothing will ever come because the chip was
++ * powered off after it had been on. Before the first NFC_SET_PWR ON there
++ * is nothing to report: the HAL starts its reader thread (a select() with
++ * a 2 s timeout, retried on error with a growing delay) before it powers
++ * the chip, so a read waits (-EAGAIN if non-blocking) rather than fails.
++ */
++static bool nq_nci_read_ready(struct nq_nci *nq)
++{
++	return nq_nci_pending(nq) || READ_ONCE(nq->stopped);
++}
++
++static ssize_t nq_nci_read(struct file *file, char __user *buf, size_t count,
++			   loff_t *ppos)
++{
++	struct nq_nci *nq = nq_nci_from_file(file);
++	int ret;
++
++	if (!count)
++		return 0;
++	count = min_t(size_t, count, NQ_NCI_MAX_BUF);
++
++	/*
++	 * Wait without read_lock, which a reset or download pulse takes: a
++	 * reader asleep on it would block the ioctl for good. Recheck under
++	 * the lock, as another reader or a reset may have taken the frame.
++	 */
++	for (;;) {
++		if (!nq_nci_read_ready(nq)) {
++			if (file->f_flags & O_NONBLOCK)
++				return -EAGAIN;
++			ret = wait_event_interruptible(nq->read_wq,
++						       nq_nci_read_ready(nq));
++			if (ret)
++				return ret;
++		}
++		mutex_lock(&nq->read_lock);
++		if (nq_nci_pending(nq))
++			break;
++		/*
++		 * Powered off after a power-on (NQ_NCI_SET_PWR or the last
++		 * close): the HAL's reader thread gets an error and can be
++		 * joined, as with downstream nq-nci. Otherwise a reset
++		 * dropped the frame: wait again.
++		 */
++		if (READ_ONCE(nq->stopped)) {
++			ret = -EIO;
++			goto out;
++		}
++		mutex_unlock(&nq->read_lock);
++		if (file->f_flags & O_NONBLOCK)
++			return -EAGAIN;
++	}
++
++	/*
++	 * The HAL reads the header and the payload separately. The line
++	 * stays high until the whole frame is read, so after the header the
++	 * rearmed level interrupt fires again at once.
++	 */
++	ret = i2c_master_recv(nq->client, nq->rx_buf, count);
++	nq_nci_irq_on(nq, true);
++	if (ret < 0)
++		goto out;
++	if (copy_to_user(buf, nq->rx_buf, ret))
++		ret = -EFAULT;
++out:
++	mutex_unlock(&nq->read_lock);
++	return ret;
++}
++
++static ssize_t nq_nci_write(struct file *file, const char __user *buf,
++			    size_t count, loff_t *ppos)
++{
++	struct nq_nci *nq = nq_nci_from_file(file);
++	int ret;
++
++	if (count > NQ_NCI_MAX_BUF)
++		return -EMSGSIZE;
++
++	mutex_lock(&nq->write_lock);
++	if (copy_from_user(nq->tx_buf, buf, count)) {
++		ret = -EFAULT;
++		goto out;
++	}
++
++	ret = i2c_master_send(nq->client, nq->tx_buf, count);
++	if (ret == -ENXIO || ret == -EREMOTEIO) {
++		/* The controller NACKs while it wakes up from standby */
++		usleep_range(110000, 120000);
++		ret = i2c_master_send(nq->client, nq->tx_buf, count);
++	}
++	if (ret >= 0 && ret != (int)count)
++		ret = -EIO;
++out:
++	mutex_unlock(&nq->write_lock);
++	return ret;
++}
++
++static __poll_t nq_nci_poll(struct file *file, poll_table *wait)
++{
++	struct nq_nci *nq = nq_nci_from_file(file);
++	__poll_t mask = EPOLLOUT | EPOLLWRNORM;
++
++	poll_wait(file, &nq->read_wq, wait);
++	if (nq_nci_pending(nq))
++		mask |= EPOLLIN | EPOLLRDNORM;
++	/* Powered off after a power-on: wake a poll-based reader, read fails */
++	if (READ_ONCE(nq->stopped))
++		mask |= EPOLLIN | EPOLLRDNORM | EPOLLHUP;
++	return mask;
++}
++
++static long nq_nci_ioctl(struct file *file, unsigned int cmd,
++			 unsigned long arg)
++{
++	struct nq_nci *nq = nq_nci_from_file(file);
++	u32 status;
++	int ret;
++
++	switch (cmd) {
++	case NQ_NCI_SET_PWR:
++		mutex_lock(&nq->pwr_lock);
++		ret = nq_nci_set_power(nq, arg);
++		mutex_unlock(&nq->pwr_lock);
++		return ret;
++	case NQ_NCI_SET_READ_PENDING:
++		/* Only orders NFC reads against an eSE; there is none here */
++		return 0;
++	case NQ_NCI_GET_GPIO_STATUS:
++		mutex_lock(&nq->pwr_lock);
++		status = NQ_NCI_GPIO_UNKNOWN << NQ_NCI_GPIO_IRQ_SHIFT;
++		status |= (gpiod_get_value_cansleep(nq->gpiod_en) > 0) <<
++			  NQ_NCI_GPIO_VEN_SHIFT;
++		if (nq->gpiod_fw)
++			status |= (gpiod_get_value_cansleep(nq->gpiod_fw) > 0) <<
++				  NQ_NCI_GPIO_FW_SHIFT;
++		else
++			status |= NQ_NCI_GPIO_UNKNOWN << NQ_NCI_GPIO_FW_SHIFT;
++		mutex_unlock(&nq->pwr_lock);
++		return put_user(status, (u32 __user *)arg);
++	default:
++		/* Includes the eSE ioctls: no eSE behind this controller */
++		return -ENOTTY;
++	}
++}
++
++static const struct file_operations nq_nci_fops = {
++	.owner = THIS_MODULE,
++	.open = nq_nci_open,
++	.release = nq_nci_release,
++	.read = nq_nci_read,
++	.write = nq_nci_write,
++	.poll = nq_nci_poll,
++	.unlocked_ioctl = nq_nci_ioctl,
++	.compat_ioctl = compat_ptr_ioctl,
++};
++
++/*
++ * Power the controller up and send CORE_RESET_CMD. Not every board with
++ * this node was fitted with an NFC chip: if nothing ACKs the address, no
++ * device node is created and the HAL finds no controller.
++ */
++static int nq_nci_detect(struct nq_nci *nq)
++{
++	static const u8 core_reset[] = { 0x20, 0x00, 0x01, 0x00 };
++	int ret;
++
++	gpiod_set_value_cansleep(nq->gpiod_fw, 0);
++	gpiod_set_value_cansleep(nq->gpiod_en, 1);
++	nq_nci_settle();
++
++	ret = i2c_master_send(nq->client, core_reset, sizeof(core_reset));
++	if (ret < 0) {
++		usleep_range(110000, 120000);
++		ret = i2c_master_send(nq->client, core_reset,
++				      sizeof(core_reset));
++	}
++
++	gpiod_set_value_cansleep(nq->gpiod_en, 0);
++	nq_nci_settle();
++	return ret < 0 ? ret : 0;
++}
++
++static int nq_nci_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct nq_nci *nq;
++	int ret;
++
++	if (client->irq <= 0)
++		return dev_err_probe(dev, -EINVAL, "no interrupt\n");
++
++	nq = devm_kzalloc(dev, sizeof(*nq), GFP_KERNEL);
++	if (!nq)
++		return -ENOMEM;
++
++	nq->client = client;
++	init_waitqueue_head(&nq->read_wq);
++	mutex_init(&nq->read_lock);
++	mutex_init(&nq->write_lock);
++	mutex_init(&nq->pwr_lock);
++	spin_lock_init(&nq->irq_lock);
++
++	nq->gpiod_en = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
++	if (IS_ERR(nq->gpiod_en))
++		return dev_err_probe(dev, PTR_ERR(nq->gpiod_en),
++				     "no enable GPIO\n");
++
++	nq->gpiod_fw = devm_gpiod_get_optional(dev, "firmware",
++					       GPIOD_OUT_LOW);
++	if (IS_ERR(nq->gpiod_fw))
++		return dev_err_probe(dev, PTR_ERR(nq->gpiod_fw),
++				     "no firmware GPIO\n");
++
++	ret = nq_nci_detect(nq);
++	if (ret) {
++		dev_info(dev, "no NFC controller answers (%d)\n", ret);
++		return -ENODEV;
++	}
++
++	ret = devm_request_irq(dev, client->irq, nq_nci_irq, IRQF_NO_AUTOEN,
++			       "nq-nci", nq);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot request IRQ\n");
++
++	/* Wakeup source while powered; see nq_nci_set_wake() */
++	device_init_wakeup(dev, true);
++
++	nq->misc.minor = MISC_DYNAMIC_MINOR;
++	nq->misc.name = "nq-nci";
++	nq->misc.fops = &nq_nci_fops;
++	nq->misc.parent = dev;
++
++	ret = misc_register(&nq->misc);
++	if (ret) {
++		device_init_wakeup(dev, false);
++		return dev_err_probe(dev, ret, "cannot register /dev/nq-nci\n");
++	}
++
++	i2c_set_clientdata(client, nq);
++	return 0;
++}
++
++static const struct of_device_id nq_nci_of_match[] = {
++	{ .compatible = "nxp,pn553" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, nq_nci_of_match);
++
++static struct i2c_driver nq_nci_driver = {
++	.driver = {
++		.name = "nq-nci",
++		.of_match_table = nq_nci_of_match,
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
++		/* An open file holds the device: no unbind, no remove */
++		.suppress_bind_attrs = true,
++	},
++	.probe = nq_nci_probe,
++};
++builtin_i2c_driver(nq_nci_driver);
++
++MODULE_DESCRIPTION("NQ-compatible character device for NXP PN553 NFC");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

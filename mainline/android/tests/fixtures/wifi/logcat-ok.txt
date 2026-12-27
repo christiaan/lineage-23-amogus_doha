@@ -1,0 +1,2 @@
+12-17 19:38:03.443   881  1042 E SupplicantStaIfaceHalAidlBase: ISupplicantStaIface.setSuspendModeEnabled failed with service specific exception: 
+12-17 19:38:03.445   881  1042 E SupplicantStaIfaceHalAidlBase: ISupplicantStaIface.setSuspendModeEnabled failed with service specific exception: 

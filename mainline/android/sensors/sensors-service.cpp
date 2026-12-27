@@ -21,7 +21,7 @@ int main() {
     ABinderProcess_setThreadPoolMaxThreadCount(0);
     auto hal = ndk::SharedRefBase::make<SscSensors>();
     int waitS = android::base::GetIntProperty("ro.vendor.doha.sensors.wait_s", 30, 1, 300);
-    if (!hal->start(waitS * 1000)) ALOGE("no SSC sensors found; serving an empty list");
+    if (!hal->start(waitS * 1000)) ALOGE("no SSC sensors found (or start failed); serving an empty list");
     const std::string name = std::string(SscSensors::descriptor) + "/default";
     binder_status_t st = AServiceManager_addService(hal->asBinder().get(), name.c_str());
     LOG_ALWAYS_FATAL_IF(st != STATUS_OK, "addService %s: %d", name.c_str(), st);

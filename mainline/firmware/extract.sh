@@ -52,13 +52,18 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT= VENDORS=() MODEM= BT= LF=/lib/firmware TATEST=0 ALLOW_MISSING=0
 SKIP_V=0 SKIP_M=0 SKIP_B=0
+# ${2:?} would exit 1 with a bash message; a usage error is exit 2
+arg() { [ -n "${2:-}" ] || { echo "extract: $1 needs a non-empty value (see --help)" >&2; exit 2; }; }
 while [ $# -gt 0 ]; do
 	case $1 in
-	--out) OUT=${2:?}; shift 2 ;;
-	--vendor) VENDORS+=("${2:?}"); shift 2 ;;
-	--modem) MODEM=${2:?}; shift 2 ;;
-	--bt) BT=${2:?}; shift 2 ;;
-	--linux-firmware) LF=${2:?}; shift 2 ;;
+	--out|--vendor|--modem|--bt|--linux-firmware) arg "$1" "${2:-}" ;;
+	esac
+	case $1 in
+	--out) OUT=$2; shift 2 ;;
+	--vendor) VENDORS+=("$2"); shift 2 ;;
+	--modem) MODEM=$2; shift 2 ;;
+	--bt) BT=$2; shift 2 ;;
+	--linux-firmware) LF=$2; shift 2 ;;
 	--tatest) TATEST=1; shift ;;
 	--skip-vendor) SKIP_V=1; shift ;;
 	--skip-modem) SKIP_M=1; shift ;;
@@ -213,7 +218,7 @@ else
 	done
 	fetch_vendor cs48l32-dsp1-aox.wmfw cs48l32-dsp1-aox.wmfw P 'cs48l32 always-on DSP (#155)' 'Cirrus Logic proprietary: not redistributable'
 	mkdir -p "$OUT/qcom"
-	fetch_vendor a630_sqe.fw qcom/a630_sqe.fw LF 'A610 GPU SQE microcode (#180)' 'Qualcomm; linux-firmware may ship qcom/a630_sqe.fw (LICENSE.qcom; licence unverified: check WHENCE), a different build: a candidate only, untested on doha'
+	fetch_vendor a630_sqe.fw qcom/a630_sqe.fw LF 'A610 GPU SQE microcode (#180)' 'Qualcomm; linux-firmware may ship qcom/a630_sqe.fw (LICENSE.qcom = Qualcomm agreement in linux-firmware 20260319 copyright, Redistributable-qcom: binary only, Qualcomm chipsets only, agreement .txt kept; no WHENCE on this host), a different build: a candidate only, untested on doha'
 fi
 
 # Modem partition: split ELF images and tqftpserv files
@@ -260,7 +265,7 @@ else
 	for need in cmbtfw12.tlv cmnv12.bin; do grep -qx $need <<< "$names" || miss "$need in bluetooth source"; done
 	for n in $names; do
 		src_get "$BT_SRC" "$n" "$OUT/qca/$n" || { drop "qca/$n"; miss "$n"; continue; }
-		put "qca/$n" "$(src_label "$BT_SRC")/$n" LF 'WCN3950 Bluetooth patch/NVM (#152)' 'Qualcomm; linux-firmware may ship qca/cmbtfw12.tlv, cmnv12.bin (LICENSE.qcom; licence unverified: check WHENCE); the phone copy differs from it (checked 2026-12-14); a candidate only, untested on doha'
+		put "qca/$n" "$(src_label "$BT_SRC")/$n" LF 'WCN3950 Bluetooth patch/NVM (#152)' 'Qualcomm; linux-firmware may ship qca/cmbtfw12.tlv, cmnv12.bin (LICENSE.qcom = Qualcomm agreement in linux-firmware 20260319 copyright, Redistributable-qcom: binary only, Qualcomm chipsets only, agreement .txt kept; no WHENCE on this host); the phone copy differs from it (checked 2026-12-14); a candidate only, untested on doha'
 	done
 fi
 
@@ -292,11 +297,11 @@ lf_get() {
 if [ -n "$MODEM_SRC" ]; then
 	ath=ath10k/WCN3990/hw1.0
 	if s=$(lf_get $ath/firmware-5.bin $ath/firmware-5.bin ath10k); then
-		put $ath/firmware-5.bin "$s" O 'ath10k feature flags for WCN3990 family (#151)' 'linux-firmware, LICENSE.QualcommAtheros_ath10k: believed redistributable, licence unverified (check linux-firmware WHENCE)'
+		put $ath/firmware-5.bin "$s" O 'ath10k feature flags for WCN3990 family (#151)' 'linux-firmware, LICENSE.QualcommAtheros_ath10k = Redistributable-QualcommAtheros_ath10k in linux-firmware 20260319 copyright: binary, unmodified, Qualcomm Atheros chipsets only; no WHENCE on this host'
 	else miss "$LF/$ath/firmware-5.bin"; fi
 	for f in regulatory.db regulatory.db.p7s; do
 		case $f in *.p7s) chk=p7s ;; *) chk=rgdb ;; esac
-		if s=$(lf_get $f $f $chk); then put $f "$s" O 'cfg80211 regulatory database (#186)' 'wireless-regdb, ISC licence: believed redistributable, licence unverified (check linux-firmware WHENCE)'
+		if s=$(lf_get $f $f $chk); then put $f "$s" O 'cfg80211 regulatory database (#186)' 'wireless-regdb, ISC licence = wireless-regdb copyright file: copies must keep the copyright and permission notice; no WHENCE on this host'
 		else miss "$LF/$f"; fi
 	done
 fi

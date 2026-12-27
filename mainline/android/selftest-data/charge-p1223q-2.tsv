@@ -1,0 +1,98 @@
+uptime	adb	status	charge_control	behaviour	start_thr	end_thr	limit	online	voltage_now	current_now	capacity	health	st1	screen
+1	ok	Charging	on	-	-	-	-	1	4231596	-317535	95	Good	4	Dozing
+2	ok	Charging	on	-	-	-	-	1	4240158	-94299	95	Good	4	Asleep
+4	ok	Charging	on	-	-	-	-	1	4259232	-54779	95	Good	4	Asleep
+5	ok	Charging	on	-	-	-	-	1	4255728	-41656	95	Good	4	Asleep
+7	ok	Charging	on	-	-	-	-	1	4266435	-55084	95	Good	4	Asleep
+9	ok	Charging	on	-	-	-	-	1	4257480	-194244	95	Good	4	Asleep
+10	ok	Charging	on	-	-	-	-	1	4269159	-148315	95	Good	4	Asleep
+12	ok	Charging	on	-	-	-	-	1	4267992	-161743	95	Good	4	Asleep
+13	ok	Charging	on	-	-	-	-	1	4266630	-223388	95	Good	4	Asleep
+15	ok	Charging	on	-	-	-	-	1	4258455	-44860	95	Good	4	Asleep
+16	ok	Charging	on	-	-	-	-	1	4255146	-148315	95	Good	4	Asleep
+18	ok	Charging	on	-	-	-	-	1	4268382	-208587	95	Good	4	Asleep
+20	ok	Charging	on	-	-	-	-	1	4263321	-68206	95	Good	4	Asleep
+21	ok	Charging	on	-	-	-	-	1	4254366	-42114	95	Good	4	Asleep
+23	ok	Charging	on	-	-	-	-	1	4269744	-137939	95	Good	4	Asleep
+24	ok	Charging	on	-	-	-	-	1	4273053	-184784	95	Good	4	Asleep
+26	ok	Charging	on	-	-	-	-	1	4268382	-113372	95	Good	4	Asleep
+27	ok	Charging	on	-	-	-	-	1	4256313	-273742	95	Good	4	Asleep
+29	ok	Charging	on	-	-	-	-	1	4264683	-192718	95	Good	4	Asleep
+30	ok	Charging	on	-	-	-	-	1	4270134	-78735	95	Good	4	Asleep
+32	ok	Charging	on	-	-	-	-	1	4267797	-41503	95	Good	4	Asleep
+33	ok	Charging	on	-	-	-	-	1	4270134	-62561	95	Good	4	Asleep
+35	ok	Charging	on	-	-	-	-	1	4267212	-41809	95	Good	4	Asleep
+37	ok	Not charging	off	-	-	-	-	1	4266435	-133972	95	Good	7	Asleep
+38	ok	Not charging	off	-	-	-	-	1	4263321	-122070	95	Good	7	Asleep
+40	ok	Not charging	off	-	-	-	-	1	4258455	-164032	95	Good	7	Asleep
+41	ok	Not charging	off	-	-	-	-	1	4262736	-177612	95	Good	7	Asleep
+43	ok	Not charging	off	-	-	-	-	1	4256313	-150299	95	Good	7	Asleep
+44	ok	Not charging	off	-	-	-	-	1	4267212	-179748	95	Good	7	Asleep
+46	ok	Not charging	off	-	-	-	-	1	4253199	-222473	95	Good	7	Asleep
+47	ok	Not charging	off	-	-	-	-	1	4268187	-42114	95	Good	7	Asleep
+49	ok	Not charging	off	-	-	-	-	1	4269159	-41351	95	Good	7	Asleep
+50	ok	Not charging	off	-	-	-	-	1	4269549	-155181	95	Good	7	Asleep
+52	ok	Not charging	off	-	-	-	-	1	4270134	-138702	95	Good	7	Asleep
+53	ok	Not charging	off	-	-	-	-	1	4269549	-188293	95	Good	7	Asleep
+55	ok	Not charging	off	-	-	-	-	1	4270716	-223694	95	Good	7	Asleep
+57	ok	Not charging	off	-	-	-	-	1	4266630	-99945	95	Good	7	Asleep
+58	ok	Not charging	off	-	-	-	-	1	4270326	-40588	95	Good	7	Asleep
+60	ok	Not charging	off	-	-	-	-	1	4250475	-63781	95	Good	7	Asleep
+61	ok	Not charging	off	-	-	-	-	1	4268964	-41046	95	Good	7	Asleep
+63	ok	Not charging	off	-	-	-	-	1	4267992	-162048	95	Good	7	Asleep
+64	ok	Not charging	off	-	-	-	-	1	4246776	-284576	95	Good	7	Asleep
+66	ok	Not charging	off	-	-	-	-	1	4257093	-148315	95	Good	7	Asleep
+67	ok	Not charging	off	-	-	-	-	1	4256703	-199127	95	Good	7	Asleep
+69	ok	Not charging	off	-	-	-	-	1	4257288	-77362	95	Good	7	Asleep
+70	ok	Not charging	off	-	-	-	-	1	4269939	-46997	95	Good	7	Asleep
+72	ok	Not charging	off	-	-	-	-	1	4267992	-205383	95	Good	7	Asleep
+74	ok	Not charging	off	-	-	-	-	1	4269159	-166778	95	Good	7	Asleep
+75	ok	Not charging	off	-	-	-	-	1	4262931	-139007	95	Good	7	Asleep
+77	ok	Charging	on	-	-	-	-	1	4270326	-124511	95	Good	4	Asleep
+78	ok	Charging	on	-	-	-	-	1	4260012	-214996	95	Good	4	Asleep
+80	ok	Charging	on	-	-	-	-	1	4269159	-69732	95	Good	4	Asleep
+81	ok	Charging	on	-	-	-	-	1	4269549	-41503	95	Good	4	Asleep
+83	ok	Charging	on	-	-	-	-	1	4270521	-41198	95	Good	4	Asleep
+84	ok	Charging	on	-	-	-	-	1	4270911	-161285	95	Good	4	Asleep
+86	ok	Charging	on	-	-	-	-	1	4264878	-133667	95	Good	4	Asleep
+87	ok	Charging	on	-	-	-	-	1	4268382	-238037	95	Good	4	Asleep
+89	ok	Charging	on	-	-	-	-	1	4266630	-221252	95	Good	4	Asleep
+91	ok	Charging	on	-	-	-	-	1	4268964	-171051	95	Good	4	Asleep
+92	ok	Charging	on	-	-	-	-	1	4268187	-43487	95	Good	4	Asleep
+94	ok	Charging	on	-	-	-	-	1	4270911	-207367	95	Good	4	Asleep
+95	ok	Charging	on	-	-	-	-	1	4267602	-205536	95	Good	4	Asleep
+97	ok	Charging	on	-	-	-	-	1	4264293	-94299	95	Good	4	Asleep
+98	ok	Charging	on	-	-	-	-	1	4264878	-245514	95	Good	4	Asleep
+100	ok	Charging	on	-	-	-	-	1	4267602	-40740	95	Good	4	Asleep
+101	ok	Charging	on	-	-	-	-	1	4269354	-83313	95	Good	4	Asleep
+103	ok	Charging	on	-	-	-	-	1	4267992	-206146	95	Good	4	Asleep
+105	ok	Charging	on	-	-	-	-	1	4265655	-179290	95	Good	4	Asleep
+106	ok	Charging	on	-	-	-	-	1	4270326	-76751	95	Good	4	Asleep
+108	ok	Charging	on	-	-	-	-	1	4264878	-168762	95	Good	4	Asleep
+109	ok	Charging	on	-	-	-	-	1	4257288	-222473	95	Good	4	Asleep
+111	ok	Charging	on	-	-	-	-	1	4256508	-147705	95	Good	4	Asleep
+112	ok	Charging	on	-	-	-	-	1	4263321	-41961	95	Good	4	Asleep
+114	ok	Charging	on	-	-	-	-	1	4267992	-178985	95	Good	4	Asleep
+116	ok	Charging	on	-	-	-	-	1	4268187	-41503	95	Good	4	Asleep
+117	ok	Charging	on	-	-	-	-	1	4266045	-166473	95	Good	4	Asleep
+119	ok	Charging	on	-	-	-	-	1	4262931	-231781	95	Good	4	Asleep
+120	ok	Charging	on	-	-	-	-	1	4269744	-43182	95	Good	4	Asleep
+122	ok	Charging	on	-	-	-	-	1	4267797	-41503	95	Good	4	Asleep
+123	ok	Charging	on	-	-	-	-	1	4270326	-56304	95	Good	4	Asleep
+125	ok	Charging	on	-	-	-	-	1	4270134	-209503	95	Good	4	Asleep
+127	ok	Charging	on	-	-	-	-	1	4259817	-155181	95	Good	4	Asleep
+128	ok	Charging	on	-	-	-	-	1	4268382	-170440	95	Good	4	Asleep
+130	ok	Charging	on	-	-	-	-	1	4264878	-133056	95	Good	4	Asleep
+131	ok	Charging	on	-	-	-	-	1	4255536	-83770	95	Good	4	Asleep
+133	ok	Charging	on	-	-	-	-	1	4269159	-41351	95	Good	4	Asleep
+135	ok	Charging	on	-	-	-	-	1	4273053	-160675	95	Good	4	Asleep
+136	ok	Charging	on	-	-	-	-	1	4263516	-49591	95	Good	4	Asleep
+138	ok	Charging	on	-	-	-	-	1	4257093	-42877	95	Good	4	Asleep
+139	ok	Charging	on	-	-	-	-	1	4269549	-54626	95	Good	4	Asleep
+141	ok	Charging	on	-	-	-	-	1	4267407	-211334	95	Good	4	Asleep
+142	ok	Charging	on	-	-	-	-	1	4266045	-157775	95	Good	4	Asleep
+144	ok	Charging	on	-	-	-	-	1	4264488	-205841	95	Good	4	Asleep
+146	ok	Charging	on	-	-	-	-	1	4267797	-80108	95	Good	4	Asleep
+147	ok	Charging	on	-	-	-	-	1	4267212	-41351	95	Good	4	Asleep
+149	ok	Charging	on	-	-	-	-	1	4262151	-399322	95	Good	4	Asleep
+150	ok	Charging	on	-	-	-	-	1	4266825	-62713	95	Good	4	Asleep

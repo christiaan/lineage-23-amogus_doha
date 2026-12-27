@@ -1,0 +1,7 @@
+# Allowlist of binary files check-no-firmware.sh may pass (#259).
+# A file that is not text (UTF-8, no NUL) and not PNG/JPEG/GIF/PDF is refused
+# unless its sha256 is listed here. One entry per line:
+#   <sha256>  <path in the package>  # why it is ours and not firmware
+# An entry only lifts the "unknown binary" rule: images, archives, ELF,
+# firmware names/paths and known firmware hashes stay refused. Never add a
+# Qualcomm/Motorola/Cirrus file or anything lifted from an image. Empty today.

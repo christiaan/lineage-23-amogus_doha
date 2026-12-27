@@ -1,0 +1,111 @@
+From d0a9d0de3bd6a65a0a4b0a604a664cd65ec8903f Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 06:14:18 +0000
+Subject: [PATCH 211/211] NFC: nxp-nci: i2c: keep the IRQ disabled while the
+ controller is off
+
+The driver requests its interrupt at probe and leaves it enabled, but
+the controller stays off (VEN low) until the NCI core opens it. Its
+IRQ output is then not driven. On the Moto G8 Plus (PN553, level-high
+interrupt, pulled up like downstream) the line reads high, the handler
+finds the controller in cold mode, logs "Read failed with error -121"
+once and returns IRQ_HANDLED, and the interrupt fires again at once:
+45-50k interrupts a second on cpu0 from boot on, with as many IPIs, a
+battery drain on every unit and on units built without NFC.
+
+Downstream's nq-nci keeps the IRQ disabled until the device is opened. Do
+the same: request it with IRQF_NO_AUTOEN before the NCI device is
+registered, enable it in set_mode() after powering the controller and
+disable it again when going back to cold mode. set_mode() runs under
+info_lock, which the IRQ thread takes too, so the disable doesn't wait for
+a running handler. Because of that, a handler that was already running when
+disable_irq_nosync() is called in set_mode can still read the powered-off
+chip once, log an I2C error (-121) and exit; this is harmless.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/nfc/nxp-nci/i2c.c | 35 +++++++++++++++++++++++++++--------
+ 1 file changed, 27 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/nfc/nxp-nci/i2c.c b/drivers/nfc/nxp-nci/i2c.c
+index 9eec67c10..f85f567dd 100644
+--- a/drivers/nfc/nxp-nci/i2c.c
++++ b/drivers/nfc/nxp-nci/i2c.c
+@@ -41,6 +41,7 @@ struct nxp_nci_i2c_phy {
+ 			 * < 0 if hardware error occurred (e.g. i2c err)
+ 			 * and prevents normal operation.
+ 			 */
++	bool irq_enabled; /* the IRQ is only enabled while powered */
+ };
+ 
+ static int nxp_nci_i2c_set_mode(void *phy_id,
+@@ -48,12 +49,25 @@ static int nxp_nci_i2c_set_mode(void *phy_id,
+ {
+ 	struct nxp_nci_i2c_phy *phy = (struct nxp_nci_i2c_phy *) phy_id;
+ 
++	/*
++	 * Callers hold info_lock, which the IRQ thread takes too, so
++	 * don't wait for a running handler here.
++	 */
++	if (mode == NXP_NCI_MODE_COLD && phy->irq_enabled) {
++		disable_irq_nosync(phy->i2c_dev->irq);
++		phy->irq_enabled = false;
++	}
++
+ 	gpiod_set_value_cansleep(phy->gpiod_fw, (mode == NXP_NCI_MODE_FW) ? 1 : 0);
+ 	gpiod_set_value_cansleep(phy->gpiod_en, (mode != NXP_NCI_MODE_COLD) ? 1 : 0);
+ 	usleep_range(10000, 15000);
+ 
+-	if (mode == NXP_NCI_MODE_COLD)
++	if (mode == NXP_NCI_MODE_COLD) {
+ 		phy->hard_fault = 0;
++	} else if (!phy->irq_enabled) {
++		enable_irq(phy->i2c_dev->irq);
++		phy->irq_enabled = true;
++	}
+ 
+ 	return 0;
+ }
+@@ -307,11 +321,6 @@ static int nxp_nci_i2c_probe(struct i2c_client *client)
+ 		return PTR_ERR(phy->gpiod_fw);
+ 	}
+ 
+-	r = nxp_nci_probe(phy, &client->dev, &i2c_phy_ops,
+-			  NXP_NCI_I2C_MAX_PAYLOAD, &phy->ndev);
+-	if (r < 0)
+-		return r;
+-
+ 	/*
+ 	 * ACPI platforms may report incorrect IRQ trigger types
+ 	 * (e.g. level-high), which can lead to interrupt storms.
+@@ -329,15 +338,25 @@ static int nxp_nci_i2c_probe(struct i2c_client *client)
+ 			irqflags = IRQF_TRIGGER_RISING;
+ 	}
+ 
++	/*
++	 * The controller is off (VEN low) until the NCI core opens it, and
++	 * its IRQ line is then undriven: a level-triggered interrupt would
++	 * fire without end. set_mode() enables it only while powered.
++	 */
+ 	r = request_threaded_irq(client->irq, NULL,
+ 				 nxp_nci_i2c_irq_thread_fn,
+-				 irqflags | IRQF_ONESHOT,
++				 irqflags | IRQF_ONESHOT | IRQF_NO_AUTOEN,
+ 				 NXP_NCI_I2C_DRIVER_NAME, phy);
+ 	if (r < 0) {
+ 		nfc_err(&client->dev, "Unable to register IRQ handler\n");
+-		nxp_nci_remove(phy->ndev);
++		return r;
+ 	}
+ 
++	r = nxp_nci_probe(phy, &client->dev, &i2c_phy_ops,
++			  NXP_NCI_I2C_MAX_PAYLOAD, &phy->ndev);
++	if (r < 0)
++		free_irq(client->irq, phy);
++
+ 	return r;
+ }
+ 
+-- 
+2.53.0
+

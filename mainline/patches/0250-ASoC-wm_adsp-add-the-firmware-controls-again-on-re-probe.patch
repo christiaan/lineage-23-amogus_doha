@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 24 Dec 2026 12:00:00 +0000
+Subject: [PATCH] ASoC: wm_adsp: add the firmware controls again when the
+ component is re-probed
+
+The ALSA controls of a cs_dsp coefficient control are added only once,
+by wm_adsp_control_add() when cs_dsp first creates the control while it
+parses the firmware. The snd_kcontrol belongs to the sound card; the
+cs_dsp_coeff_ctl and its wm_coeff_ctl belong to the codec device and
+outlive the card.
+
+When the card is unbound without the codec going away, the snd_card is
+freed with every control on it (soc_cleanup_card_resources() ->
+snd_card_free()) and wm_adsp2_component_remove() only clears the
+debugfs and dsp->component. When the card binds again:
+
+ - the firmware is still loaded (cs_dsp.booted) and dsp->preloaded is
+   still set, so writing "DSP1 Preload Switch" 1 is no change and
+   wm_adsp2_preloader_put() returns at once; cs35l41_dsp_preload_ev()
+   would skip the load anyway because booted is set;
+ - and even after a forced reload (Preload 0 then 1),
+   cs_dsp_create_control() finds every control already in ctl_list and
+   only sets ctl->enabled, so control_add is not called again.
+
+So the new card never gets the firmware's controls back. On a Qualcomm
+board this happens on every audio DSP restart: the q6afe/q6asm DAI
+components are children of the APR services and are unregistered with
+them, which unbinds the card; the CS35L41 amps on I2C stay probed and
+keep their firmware.
+
+Schedule each control's add work again from wm_adsp2_component_probe()
+(a no-op on the first probe, when the list is empty), and cancel the
+work in wm_adsp2_component_remove() so it never runs against a removed
+component. The values come back from the cs_dsp cache, which survived
+with the control.
+
+Seen on the Motorola Moto G8 Plus (sm6125, two CS35L41 with the
+speaker-protection firmware): after an ADSP restart the card registers
+again but "SPK DSP1 Protection cd CAL_R" never reappears and no firmware
+load is logged.
+
+Drafted only, untested on hardware.
+---
+ sound/soc/codecs/wm_adsp.c | 52 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 52 insertions(+)
+
+diff --git a/sound/soc/codecs/wm_adsp.c b/sound/soc/codecs/wm_adsp.c
+index 7740a9c..bc158dd 100644
+--- a/sound/soc/codecs/wm_adsp.c
++++ b/sound/soc/codecs/wm_adsp.c
+@@ -1151,6 +1151,54 @@ int wm_adsp_event(struct snd_soc_dapm_widget *w,
+ }
+ EXPORT_SYMBOL_GPL(wm_adsp_event);
+ 
++/*
++ * The ALSA controls of a cs_dsp_coeff_ctl are added once, when cs_dsp first
++ * creates the control while it parses the firmware. They belong to the sound
++ * card, but the cs_dsp_coeff_ctl belongs to the codec device and outlives the
++ * card: when the card is unbound (for example because the machine driver's
++ * other components went away during a DSP subsystem restart) the snd_card is
++ * freed with all its controls, and when it binds again cs_dsp still has the
++ * firmware loaded (booted) or, after a reload, finds each control already in
++ * its list and only enables it (cs_dsp_create_control()). Either way
++ * control_add is never called again and the firmware controls are gone from
++ * the new card. Queue the add again for every control that has one, so a
++ * re-probed component gets the same controls as before. The values are the
++ * cs_dsp cache, which survived with the cs_dsp_coeff_ctl.
++ */
++static void wm_adsp_readd_controls(struct wm_adsp *dsp)
++{
++	struct cs_dsp_coeff_ctl *cs_ctl;
++	struct wm_coeff_ctl *ctl;
++
++	mutex_lock(&dsp->cs_dsp.pwr_lock);
++	list_for_each_entry(cs_ctl, &dsp->cs_dsp.ctl_list, list) {
++		ctl = cs_ctl->priv;
++		if (ctl)
++			schedule_work(&ctl->work);
++	}
++	mutex_unlock(&dsp->cs_dsp.pwr_lock);
++}
++
++/*
++ * No control work may run against a component that is being removed. Not
++ * under pwr_lock: the work takes the card's controls_rwsem, and a control
++ * put holds that while it waits for pwr_lock. The card is already
++ * disconnected here, so once boot_work is flushed nothing adds to ctl_list.
++ */
++static void wm_adsp_cancel_control_work(struct wm_adsp *dsp)
++{
++	struct cs_dsp_coeff_ctl *cs_ctl;
++	struct wm_coeff_ctl *ctl;
++
++	flush_work(&dsp->boot_work);
++
++	list_for_each_entry(cs_ctl, &dsp->cs_dsp.ctl_list, list) {
++		ctl = cs_ctl->priv;
++		if (ctl)
++			cancel_work_sync(&ctl->work);
++	}
++}
++
+ int wm_adsp2_component_probe(struct wm_adsp *dsp, struct snd_soc_component *component)
+ {
+ 	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
+@@ -1165,6 +1213,8 @@ int wm_adsp2_component_probe(struct wm_adsp *dsp, struct snd_soc_component *comp
+ 
+ 	dsp->component = component;
+ 
++	wm_adsp_readd_controls(dsp);
++
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(wm_adsp2_component_probe);
+@@ -1177,6 +1227,8 @@ int wm_adsp2_component_remove(struct wm_adsp *dsp, struct snd_soc_component *com
+ 	if (!dsp->component)
+ 		return 0;
+ 
++	wm_adsp_cancel_control_work(dsp);
++
+ 	cs_dsp_cleanup_debugfs(&dsp->cs_dsp);
+ 	dsp->component = NULL;
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,274 @@
+From 5d55343bdb545e0ed9d58358d922d4139e0f6733 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 06:50:04 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: make the coulomb count's
+ hold and restart robust
+
+A review of the hold and start paths (#302 comment 12803) found four
+ways they go wrong on a misbehaving QG:
+
+- The hold state, its 30-min cap and its drift base reset on every
+  switch between hold and no hold, so a QG that gives a valid S2
+  sample now and then never reaches the cap and moves the drift base
+  each time. The hold now ends only after CC_HOLD_CLEAR_POLLS (9, more
+  than one 80 s FIFO period) valid polls in a row; valid polls in
+  between are counted with their own current but keep the hold's start
+  time and drift base. A not-ready read (-EAGAIN) neither starts nor
+  ends a hold and doesn't break the run.
+- The quiet-boot start from VBAT at 0 mA excluded only Charging. With
+  the cable in and the status Not charging or Full, VBAT is above the
+  OCV, so the count would start high. It now starts from VBAT only when
+  Discharging and stays pending otherwise.
+- A QG that flaps while charging stops the count at once each time
+  (by design), and each restart re-anchored to the S2 estimate and
+  logged two lines. A count anchored less than CC_REANCHOR_MS (10 min,
+  boottime, so a long sleep makes it older) before now resumes where it
+  stopped, with the gap integrated from the last current like any poll;
+  the stop, resume, hold and "back" lines share one ratelimit (6 per
+  10 min). An S3 reset counts as an anchor.
+- The 30-min cap counted polls (180 x 10 s), which drift from wall time
+  when the work is delayed. It now uses the monotonic clock the count
+  integrates with, so suspend doesn't count (QG in S3 during suspend is
+  the healthy case), as the "30 min awake" in the comment meant.
+
+The cc_saved logic is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 114 +++++++++++++++------
+ 1 file changed, 84 insertions(+), 30 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index 548ad9f5f..cb99bf45c 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -44,6 +44,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/power_supply.h>
+ #include <linux/property.h>
++#include <linux/ratelimit.h>
+ #include <linux/regmap.h>
+ #include <linux/sysfs.h>
+ #include <linux/timekeeping.h>
+@@ -338,24 +339,49 @@ static const struct {
+  * fills the S2 FIFO): log "start pending" after CC_START_LOG_POLLS polls
+  * and start from ADC5 VBAT with 0 mA (a quiet battery: VBAT is the OCV,
+  * the window is CC_START_VBAT_TOL_UV) after CC_START_WAIT_POLLS. Only for
+- * the first start of a boot and not while charging (VBAT above the OCV).
++ * the first start of a boot and only on battery (status Discharging): with
++ * a USB input VBAT is above the OCV while charging, and also when paused
++ * (Not charging) or Full, so the start stays pending there.
+  */
+ #define CC_START_LOG_POLLS	6
+ #define CC_START_WAIT_POLLS	30
+ #define CC_START_VBAT_TOL_UV	50000
+ /*
+- * A hold (no QG current, counting 0 mA) lasts at most CC_HOLD_MAX_POLLS
++ * A hold (no QG current, counting 0 mA) lasts at most CC_HOLD_MAX_MS
+  * (30 min awake): a quiet awake phone below 15 mA that long is unlikely,
+  * so QG has stopped and the count stops ("coulomb counter stops"; the
+  * level is the VBAT estimate until QG currents come back, then the count
+- * restarts from the S2 estimate). While held, the rest re-anchor moves the
+- * count at most CC_HOLD_MAX_DRIFT points from where the hold began, so a
+- * QG that stopped under load can't pull it all the way to loaded VBAT.
++ * restarts, see CC_REANCHOR_MS). The time is the monotonic clock, the one
++ * the count integrates with: suspend doesn't count, as QG in S3 during a
++ * suspend is the healthy case, and the work doesn't run then anyway. While
++ * held, the rest re-anchor moves the count at most CC_HOLD_MAX_DRIFT points
++ * from where the hold began, so a QG that stopped under load can't pull it
++ * all the way to loaded VBAT.
++ * The hold ends only after CC_HOLD_CLEAR_POLLS valid polls in a row (more
++ * than one 80 s FIFO period); a valid poll in between is counted with its
++ * own current, but keeps the hold's start time and drift base, so a QG
++ * that flaps (valid now and then) still reaches the cap and can't move the
++ * drift base. A poll that is not ready (-EAGAIN) neither ends nor starts a
++ * hold and doesn't break the run of valid polls.
+  * While charging there is no hold at all: S3 needs a quiet battery, so
+  * frozen samples while charging are a fault and the count stops at once.
+  */
+-#define CC_HOLD_MAX_POLLS	180
++#define CC_HOLD_MAX_MS		(30 * 60 * 1000)
+ #define CC_HOLD_MAX_DRIFT	5
++#define CC_HOLD_CLEAR_POLLS	9
++/*
++ * Restart after a stop: a count anchored (started from the PON OCV or the
++ * S2 estimate, or reset by S3) less than CC_REANCHOR_MS before, by the
++ * boottime clock (suspend counts: a long sleep makes the count older), goes
++ * on from where it stopped, with the gap integrated like any poll from the
++ * last current (at most CC_REANCHOR_MS of it); an older one starts again
++ * from the S2 estimate. So a QG that flaps while charging re-anchors at
++ * most once per CC_REANCHOR_MS. The stop, resume, hold and "back" lines
++ * share one log ratelimit (CC_LOG_BURST per CC_LOG_INTERVAL).
++ */
++#define CC_REANCHOR_MS		(10 * 60 * 1000)
++#define CC_LOG_INTERVAL		(10 * 60 * HZ)
++#define CC_LOG_BURST		6
+ /*
+  * Level saved across a reboot (#302 p302z): a PON OCV taken about a minute
+  * after 20 min of load reads 6 points low, as the cell hasn't relaxed, and
+@@ -454,8 +480,11 @@ struct pmi632_chg {
+ 	int cc_rest;		/* polls in a row at rest */
+ 	int cc_s3_raw;		/* S3 good OCV raw at the last poll, -1: not read yet */
+ 	bool cc_hold;		/* no QG current: counting 0 mA, see pmi632_cc_update() */
+-	int cc_hold_polls;	/* polls in the current hold */
++	s64 cc_hold_ns;		/* ktime_get_ns() when the hold began */
++	int cc_hold_valid;	/* valid polls in a row while held, see CC_HOLD_CLEAR_POLLS */
+ 	s64 cc_hold_nah;	/* count when the hold began (or at its last S3 reset) */
++	u64 cc_anchor_ns;	/* ktime_get_boottime_ns() of the last start or S3 reset */
++	struct ratelimit_state cc_rs;	/* stop/resume/hold log lines */
+ 	int cc_wait;		/* polls without a valid S2 sample before the first start */
+ 	bool cc_first;		/* running from the boot's first start: no stop or S3 reset since */
+ 	int cc_start_uv;	/* the voltage the first start took its level from */
+@@ -1503,6 +1532,7 @@ static void pmi632_cc_start(struct pmi632_chg *chg, int avg_uv, int ua,
+ 	chg->cc_rest = 0;
+ 	chg->cc_hold = false;
+ 	chg->cc_adj_nah = 0;
++	chg->cc_anchor_ns = ktime_get_boottime_ns();
+ 	if (pmi632_qg_read16(chg, QG_S3_GOOD_OCV_V, false, &raw))
+ 		chg->cc_s3_raw = -1;
+ 	else
+@@ -1519,8 +1549,9 @@ static void pmi632_cc_start(struct pmi632_chg *chg, int avg_uv, int ua,
+ /* Under lock: back to the VBAT level until QG currents come back */
+ static void pmi632_cc_stop(struct pmi632_chg *chg, const char *why)
+ {
+-	dev_warn(chg->dev, "coulomb counter stops at %d %%: %s, level from VBAT\n",
+-		 pmi632_cc_pct(chg), why);
++	if (__ratelimit(&chg->cc_rs))
++		dev_warn(chg->dev, "coulomb counter stops at %d %%: %s, level from VBAT\n",
++			 pmi632_cc_pct(chg), why);
+ 	chg->cc_valid = false;
+ 	chg->cc_hold = false;
+ 	chg->cc_first = false;
+@@ -1537,8 +1568,8 @@ static void pmi632_cc_stop(struct pmi632_chg *chg, const char *why)
+  * S2 and stops filling the FIFO, so the battery is quiet and 0 mA is right
+  * to within the S3 exit current (35 mA). If QG has really stopped, the rest
+  * re-anchor (held polls count as rest) pulls the count towards VBAT on
+- * battery, by at most CC_HOLD_MAX_DRIFT points, and the hold ends after
+- * CC_HOLD_MAX_POLLS. No hold while charging, see CC_HOLD_MAX_POLLS.
++ * battery, by at most CC_HOLD_MAX_DRIFT points, and the count stops after
++ * CC_HOLD_MAX_MS. No hold while charging, see CC_HOLD_MAX_MS.
+  *
+  * A poll whose S2 sample is not ready (-EAGAIN) integrates the last current
+  * over at most one period and moves the time stamp, so the next good poll
+@@ -1548,7 +1579,6 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ {
+ 	s64 now = ktime_get_ns(), dt_ms, target;
+ 	int ua, last_ua, avg_uv = 0, raw, uv, ret, status;
+-	bool hold;
+ 
+ 	if (!chg->qg_na_per_lsb)
+ 		return;
+@@ -1567,10 +1597,27 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 		 * 0x8000); until then the level is the VBAT estimate. A
+ 		 * quiet first boot may never fill S2: see CC_START_WAIT_POLLS.
+ 		 */
+-		if (!ret) {
++		if (!ret && !chg->cc_started) {
+ 			pmi632_cc_start(chg, avg_uv, ua, false);
+ 			goto stamp;
+ 		}
++		if (!ret) {
++			u64 age = ktime_get_boottime_ns() - chg->cc_anchor_ns;
++
++			if (age >= (u64)CC_REANCHOR_MS * NSEC_PER_MSEC) {
++				pmi632_cc_start(chg, avg_uv, ua, false);
++				goto stamp;
++			}
++			/* see CC_REANCHOR_MS: the gap is counted below */
++			if (__ratelimit(&chg->cc_rs))
++				dev_info(chg->dev, "coulomb counter resumes at %d %%: anchored %llu s ago\n",
++					 pmi632_cc_pct(chg),
++					 div_u64(age, NSEC_PER_SEC));
++			chg->cc_valid = true;
++			chg->cc_rest = 0;
++			chg->cc_hold = false;
++			goto count;
++		}
+ 		if (chg->cc_started)
+ 			goto out;
+ 		chg->cc_wait++;
+@@ -1578,7 +1625,7 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 			dev_info(chg->dev, "coulomb counter start pending (%d): no valid S2 sample yet, level from VBAT\n",
+ 				 ret);
+ 		if (chg->cc_wait >= CC_START_WAIT_POLLS &&
+-		    status != POWER_SUPPLY_STATUS_CHARGING &&
++		    status == POWER_SUPPLY_STATUS_DISCHARGING &&
+ 		    !pmi632_iio(chg->vbat, &uv) && pmi632_uv_plausible(uv)) {
+ 			ua = 0;
+ 			pmi632_cc_start(chg, uv, 0, true);
+@@ -1587,6 +1634,7 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 		goto out;
+ 	}
+ 
++count:
+ 	dt_ms = div_s64(now - chg->cc_last_ns, NSEC_PER_MSEC);
+ 	if (ret == -EAGAIN) {
+ 		ua = chg->cc_last_ua;
+@@ -1596,28 +1644,32 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 		goto stamp;
+ 	}
+ 
+-	hold = ret != 0;
+-	if (hold && status == POWER_SUPPLY_STATUS_CHARGING) {
++	/* see CC_HOLD_MAX_MS */
++	if (ret && status == POWER_SUPPLY_STATUS_CHARGING) {
+ 		pmi632_cc_stop(chg, "no QG current while charging");
+ 		goto out;
+ 	}
+-	if (hold && chg->cc_hold && ++chg->cc_hold_polls >= CC_HOLD_MAX_POLLS) {
+-		pmi632_cc_stop(chg, "no QG current for 30 min");
+-		goto out;
+-	}
+-	if (hold != chg->cc_hold) {
+-		if (hold) {
+-			dev_warn(chg->dev, "coulomb counter holds (%d): no QG current, counting 0 mA\n",
+-				 ret);
+-			chg->cc_hold_polls = 0;
++	if (ret) {
++		if (!chg->cc_hold) {
++			if (__ratelimit(&chg->cc_rs))
++				dev_warn(chg->dev, "coulomb counter holds (%d): no QG current, counting 0 mA\n",
++					 ret);
++			chg->cc_hold = true;
++			chg->cc_hold_ns = now;
+ 			chg->cc_hold_nah = chg->cc_nah;
+-		} else {
+-			dev_info(chg->dev, "coulomb counter: QG currents back\n");
++		} else if (now - chg->cc_hold_ns >=
++			   (s64)CC_HOLD_MAX_MS * NSEC_PER_MSEC) {
++			pmi632_cc_stop(chg, "no QG current for 30 min awake");
++			goto out;
+ 		}
+-		chg->cc_hold = hold;
+-	}
+-	if (hold)
++		chg->cc_hold_valid = 0;
+ 		ua = last_ua = 0;
++	} else if (chg->cc_hold &&
++		   ++chg->cc_hold_valid >= CC_HOLD_CLEAR_POLLS) {
++		if (__ratelimit(&chg->cc_rs))
++			dev_info(chg->dev, "coulomb counter: QG currents back\n");
++		chg->cc_hold = false;
++	}
+ 
+ 	chg->cc_nah += div_s64(((s64)ua + chg->cc_last_ua) * dt_ms, 2 * 3600);
+ 	/* a taken saved level, at most one point per poll */
+@@ -1647,6 +1699,7 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 			chg->cc_nah = pmi632_cc_nah(pct);
+ 			chg->cc_s3_raw = raw;
+ 			chg->cc_hold_nah = chg->cc_nah;
++			chg->cc_anchor_ns = ktime_get_boottime_ns();
+ 			/* a rested OCV beats a saved level */
+ 			chg->cc_first = false;
+ 			chg->cc_adj_nah = 0;
+@@ -2093,6 +2146,7 @@ static int pmi632_chg_probe(struct platform_device *pdev)
+ 	chg->fcc_ua = FCC_DEFAULT_UA;
+ 	chg->fv_uv = FV_DEFAULT_UV;
+ 	chg->cc_saved_nah = -1;
++	ratelimit_state_init(&chg->cc_rs, CC_LOG_INTERVAL, CC_LOG_BURST);
+ 	ret = devm_mutex_init(dev, &chg->lock);
+ 	if (ret)
+ 		return ret;
+-- 
+2.53.0
+

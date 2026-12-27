@@ -220,6 +220,27 @@ compiled in.
 
 ## 6. Steps, with stop conditions
 
+Host-only packaging scripts (#257, `mainline/android/package/`, selftest in
+`run-host-tests.sh`): `make-set.sh` builds the image set and MANIFEST from a
+built image dir (labels for build type and variants; copies and reads files
+only), and `check-no-firmware.sh` refuses a folder or archive that holds an
+image or firmware (the set itself is private by design and fails it). Neither
+calls fastboot or adb. Both fail closed (#259 review c18969): the check
+refuses anything it cannot read (mode-000 files, unreadable dirs or archive
+members), an empty input, image and container magic under any name (ext4,
+erofs, sparse, LP/super, boot, vendor_boot, lz4, gzip, xz, zstd, cpio, tar,
+zip; nested ones are refused, not unpacked), `firmware*`/`image` dirs, and
+any binary that is not text (pictures and PDFs included: firmware can hide behind their header) unless its sha256 is in
+`package/ALLOWED-BLOBS.sha256` (empty; one line per blob with a reason, only
+for files we wrote). `make-set.sh` needs SHA256SUMS to list every file it
+copies, refuses an outdir inside a git work tree or under `~/doha_android`,
+and writes `PRIVATE-CONTAINS-FIRMWARE` before any image. The installer is `mainline/flash/install-set.sh` (merged as
+PR 461 on 2026-12-24, selftest `install-set-selftest.sh`), and `docs/mainline/WRITE-AUDIT.md` lists every write verb in the mainline
+scripts.
+Limit: the check catches firmware as it ships (binary, images, archives,
+known hashes), not deliberately disguised copies; a base64 or Intel HEX dump
+saved as .txt passes as text. Review what goes into a set.
+
 Each step is one session. Stop and report when its condition holds or when
 the named unknown comes out badly.
 
@@ -258,6 +279,31 @@ the named unknown comes out badly.
 - Who the first package is for: the test unit only, a few testers, or a
   public preview (also decides the release flavour and wording; calls and
   SMS are not finished).
+  Decided 2026-12-22 for `flash/install-set.sh`: any Moto G8 Plus (product
+  `doha`, typed confirmation of the serial before anything is written; no
+  serial pin).
+  Release flavour and wording: decided (orchestrator, 2026-12-25, #257).
+  Reason: calls and SMS are unfinished (`SM6125-STATUS.md` rows "Modem
+  (MPSS)": SIM registration unchecked, SMS and data not done; "Call audio":
+  incoming calls, VoLTE not started), firmware may not be shared
+  (`FIRMWARE.md`: extract only, nothing bundled), and the owner publishes no
+  mainline images. Flavour: **developer preview, recipe plus scripts, no
+  firmware, no images.** Fixed text for the README and for a banner printed
+  before `flash/install-set.sh`'s typed-confirmation prompt (not added to the
+  script yet; a script change needs its own selftest):
+
+      Moto G8 Plus mainline Linux: DEVELOPER PREVIEW, not a daily-driver OS.
+      Works: display, touch (FocalTech panels), Wi-Fi, Bluetooth, speaker
+      audio, GPU, H.264 video, USB, a front camera.
+      Not finished: calls and SMS (2G test calls only, no incoming calls, no
+      VoLTE, SMS and mobile data not done), fingerprint, Himax-panel units
+      untested, battery charging off by default, haptics not yet felt.
+      This writes boot_b. Back up your phone first; a wipe or brick is
+      possible. No firmware is included: you extract it from your own phone.
+      No support is promised.
+
+  Publishing any such package, or a release of it, stays the owner's call;
+  nothing is published by this decision.
 - Publish firmware-free images, or only the recipe and scripts; whether
   owners pull firmware from their own phone with root adb or from a ROM
   zip (FIRMWARE.md question 2).

@@ -227,7 +227,8 @@ kernel (patch 0015), and QRTR's name service is in the kernel too.
   differs from the input only inside `/dtbo-sink`, `__symbols__` and
   the fixup nodes (0 lines elsewhere).
 - Series check: `git am` of `0001`-`0015` onto `693c2e04e3f1` gives a
-  tree identical to branch `doha`.
+  tree identical to branch `doha`. Checked against v7.4 on 2026-12-22
+  (#363): `git am` of `0001`-`0015` onto v7.4 applies clean.
 
 ## Deferred
 

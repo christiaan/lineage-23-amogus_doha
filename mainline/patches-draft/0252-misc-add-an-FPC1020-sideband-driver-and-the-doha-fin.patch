@@ -1,0 +1,547 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 24 Dec 2026 13:10:50 +0000
+Subject: [PATCH] misc: add an FPC1020 sideband driver and the doha fingerprint
+ node
+
+The Moto G8 Plus (doha) has an FPC1020 or an Egis ET516 fingerprint
+sensor. Its SPI bus belongs to the TrustZone: a trusted application
+talks to the sensor, Linux never does. Linux still owns the sideband
+lines, and the trusted application and the fingerprint HAL need them:
+two supply switches (tlmm 128 and 127), the reset line (tlmm 93) and
+the interrupt line (tlmm 92), which tells userspace a finger is on the
+sensor and has to wake the system.
+
+Add a small platform driver that powers the sensor, releases reset,
+and gives userspace the interface the vendor FPC HAL opens:
+/sys/class/fingerprint/fpc1020/ with irq (the line's level, notified
+on every rising edge so poll() with POLLPRI wakes), irq_cnt, hw_reset
+(a write pulses reset: 100 us released, 5 ms asserted, 5 ms released),
+modalias ("fpc1020") and vendor ("fpc"). The interrupt is a wake IRQ.
+The driver is written from the interface description in doha_android's
+docs/clean-room/fingerprint-fpc.md, not from the vendor driver.
+Motorola's dev_enable attribute (a notifier to the touch driver) is left
+out: nothing on mainline listens to it.
+
+In the doha DT, model the two switches as fixed regulators and add the
+sensor node. The boot loader doesn't say which sensor is fitted, so the
+node is enabled on every unit and the driver is meant to be a module
+that userspace loads only when the hw partition's fps_id tag says fpc
+(doha_android docs/clean-room/fingerprint-mainline.md, "Variant
+ident"). On Egis units nothing binds to it.
+
+Draft: untested on hardware. The compatible and the "fpc" vendor
+prefix are new; a binding is included, not checked with dtschema.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../devicetree/bindings/misc/fpc,fpc1020.yaml |  55 ++++
+ .../devicetree/bindings/vendor-prefixes.yaml  |   2 +
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    |  74 +++++
+ drivers/misc/Kconfig                          |  18 ++
+ drivers/misc/Makefile                         |   1 +
+ drivers/misc/fpc1020-tee.c                    | 284 ++++++++++++++++++
+ 6 files changed, 434 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/misc/fpc,fpc1020.yaml
+ create mode 100644 drivers/misc/fpc1020-tee.c
+
+diff --git a/Documentation/devicetree/bindings/misc/fpc,fpc1020.yaml b/Documentation/devicetree/bindings/misc/fpc,fpc1020.yaml
+new file mode 100644
+index 000000000..f47784ea3
+--- /dev/null
++++ b/Documentation/devicetree/bindings/misc/fpc,fpc1020.yaml
+@@ -0,0 +1,55 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/misc/fpc,fpc1020.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Fingerprint Cards FPC1020 sensor behind a TrustZone-owned SPI bus
++
++maintainers:
++  - Christiaan <christiaan@baartse.nl>
++
++description:
++  An FPC1020-series fingerprint sensor whose SPI bus is owned by the
++  TrustZone, so Linux never talks to it. The node describes only the lines
++  Linux owns - supplies, reset and interrupt - which a trusted application
++  needs powered and which tell userspace that a finger is on the sensor.
++
++properties:
++  compatible:
++    const: fpc,fpc1020
++
++  irq-gpios:
++    maxItems: 1
++    description: Interrupt line from the sensor, active high, rising edge.
++
++  reset-gpios:
++    maxItems: 1
++    description: Reset line of the sensor, active low.
++
++  vddio-supply:
++    description: 1.8 V supply.
++
++  vcc-supply:
++    description: 3.3 V supply.
++
++required:
++  - compatible
++  - irq-gpios
++  - reset-gpios
++  - vddio-supply
++  - vcc-supply
++
++additionalProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/gpio/gpio.h>
++
++    fingerprint {
++        compatible = "fpc,fpc1020";
++        irq-gpios = <&tlmm 92 GPIO_ACTIVE_HIGH>;
++        reset-gpios = <&tlmm 93 GPIO_ACTIVE_LOW>;
++        vddio-supply = <&vreg_fp_1p8>;
++        vcc-supply = <&vreg_fp_3p3>;
++    };
+diff --git a/Documentation/devicetree/bindings/vendor-prefixes.yaml b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+index 5471a06f9..f0153a5f0 100644
+--- a/Documentation/devicetree/bindings/vendor-prefixes.yaml
++++ b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+@@ -628,6 +628,8 @@ patternProperties:
+     description: Shanghai FourSemi Semiconductor Co.,Ltd.
+   "^foxlink,.*":
+     description: Foxlink Group
++  "^fpc,.*":
++    description: Fingerprint Cards AB
+   "^freebox,.*":
+     description: Freebox SAS
+   "^freecom,.*":
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index cd491e941..675bf118f 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -164,6 +164,52 @@ vreg_cam_dvdd: regulator-cam-dvdd {
+ 		pinctrl-names = "default";
+ 	};
+ 
++	/*
++	 * Supplies of the fingerprint sensor: two LDOs or load switches that
++	 * tlmm 128 and 127 turn on. Their voltages are from the downstream
++	 * pinctrl names (ldo18_en, ldo33_en); their inputs are not known.
++	 * Both sensor variants (FPC1020, Egis ET516) use the same two lines.
++	 */
++	vreg_fp_1p8: regulator-fp-1p8 {
++		compatible = "regulator-fixed";
++		regulator-name = "fp_1p8";
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++		gpio = <&tlmm 128 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		pinctrl-0 = <&fp_1p8_en>;
++		pinctrl-names = "default";
++	};
++
++	vreg_fp_3p3: regulator-fp-3p3 {
++		compatible = "regulator-fixed";
++		regulator-name = "fp_3p3";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		gpio = <&tlmm 127 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		pinctrl-0 = <&fp_3p3_en>;
++		pinctrl-names = "default";
++	};
++
++	/*
++	 * Fingerprint sensor. Its SPI bus belongs to the TrustZone, so only
++	 * the supplies, reset and interrupt line are described. doha ships
++	 * with an FPC1020 or an Egis ET516 on the same lines, and the boot
++	 * loader doesn't say which: userspace reads the fps_id tag of the hw
++	 * partition and loads the fpc1020-tee module only on FPC units. The
++	 * node stays enabled on every unit; nothing binds to it on Egis ones.
++	 */
++	fingerprint {
++		compatible = "fpc,fpc1020";
++		irq-gpios = <&tlmm 92 GPIO_ACTIVE_HIGH>;
++		reset-gpios = <&tlmm 93 GPIO_ACTIVE_LOW>;
++		vddio-supply = <&vreg_fp_1p8>;
++		vcc-supply = <&vreg_fp_3p3>;
++		pinctrl-0 = <&fp_irq_default>, <&fp_reset_default>;
++		pinctrl-names = "default";
++	};
++
+ 	/*
+ 	 * MCLK1 of the CS48L32, from PM6125 GPIO5 (codec_mclk below). Not the
+ 	 * PMIC's 9.6 MHz divider clock, which only EVT1 used: on every other
+@@ -1573,6 +1619,34 @@ mdss_dsi_sleep: mdss-dsi-sleep-state {
+ 		bias-pull-down;
+ 	};
+ 
++	fp_irq_default: fp-irq-default-state {
++		pins = "gpio92";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++	};
++
++	fp_reset_default: fp-reset-default-state {
++		pins = "gpio93";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	fp_3p3_en: fp-3p3-en-state {
++		pins = "gpio127";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	fp_1p8_en: fp-1p8-en-state {
++		pins = "gpio128";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
+ 	ts_int_default: ts-int-default-state {
+ 		pins = "gpio88";
+ 		function = "gpio";
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index c40e89cc5..7262c76d2 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -229,6 +229,24 @@ config GEHC_ACHC
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called gehc-achc.
+ 
++config FPC1020_TEE
++	tristate "FPC1020 fingerprint sensor lines (TEE-owned SPI)"
++	depends on OF && GPIOLIB
++	depends on REGULATOR
++	help
++	  Power, reset and interrupt line of a Fingerprint Cards FPC1020
++	  sensor whose SPI bus belongs to the TrustZone, as on the
++	  Motorola Moto G8 Plus. Gives the vendor fingerprint HAL the
++	  /sys/class/fingerprint/fpc1020 interface (IRQ level and poll,
++	  reset). Linux never talks to the sensor itself.
++
++	  Phones that ship with either this or another sensor on the same
++	  lines should build it as a module and load it only on units
++	  with an FPC sensor.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called fpc1020-tee.
++
+ config HI6421V600_IRQ
+ 	tristate "HiSilicon Hi6421v600 IRQ and powerkey"
+ 	depends on OF
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index 7cc3d615d..14619673e 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -54,6 +54,7 @@ obj-$(CONFIG_PVPANIC)   	+= pvpanic/
+ obj-$(CONFIG_UACCE)		+= uacce/
+ obj-$(CONFIG_XILINX_SDFEC)	+= xilinx_sdfec.o
+ obj-$(CONFIG_NTSYNC)		+= ntsync.o
++obj-$(CONFIG_FPC1020_TEE)	+= fpc1020-tee.o
+ obj-$(CONFIG_HI6421V600_IRQ)	+= hi6421v600-irq.o
+ obj-$(CONFIG_OPEN_DICE)		+= open-dice.o
+ obj-$(CONFIG_GP_PCI1XXXX)	+= mchp_pci1xxxx/
+diff --git a/drivers/misc/fpc1020-tee.c b/drivers/misc/fpc1020-tee.c
+new file mode 100644
+index 000000000..ee136e42a
+--- /dev/null
++++ b/drivers/misc/fpc1020-tee.c
+@@ -0,0 +1,284 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Power, reset and interrupt line of a Fingerprint Cards FPC1020 sensor
++ * whose SPI bus belongs to the TrustZone.
++ *
++ * On phones such as the Motorola Moto G8 Plus the sensor's SPI bus is
++ * owned by a trusted application; Linux never talks to the sensor. What
++ * Linux still owns are the sideband lines: two supply switches, the reset
++ * line and the interrupt line. This driver powers the sensor, resets it,
++ * and hands the interrupt to userspace through the sysfs interface the
++ * vendor fingerprint HALs expect:
++ *
++ *   /sys/class/fingerprint/fpc1020/irq       level of the IRQ line, 0 or 1;
++ *                                           sysfs_notify() on every edge,
++ *                                           so poll() with POLLPRI wakes
++ *   /sys/class/fingerprint/fpc1020/irq_cnt   interrupts since probe
++ *   /sys/class/fingerprint/fpc1020/hw_reset  any write pulses reset
++ *   /sys/class/fingerprint/fpc1020/modalias  "fpc1020"
++ *   /sys/class/fingerprint/fpc1020/vendor    "fpc"
++ *
++ * The interrupt is a wakeup source, so a touch on the sensor wakes the
++ * system and the HAL gets to see it. irq, irq_cnt and hw_reset are for
++ * root only; init hands irq to the HAL's user.
++ */
++
++#include <linux/atomic.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/pm_wakeirq.h>
++#include <linux/pm_wakeup.h>
++#include <linux/regulator/consumer.h>
++#include <linux/sysfs.h>
++
++/* Reset timing: released 100 us, asserted 5 ms, released 5 ms. */
++#define FPC1020_RESET_PRE_US	100
++#define FPC1020_RESET_LOW_US	5000
++#define FPC1020_RESET_POST_US	5000
++
++/* How long the system stays awake after an interrupt for the HAL. */
++#define FPC1020_WAKE_MS		1000
++
++static const char * const fpc1020_supply_names[] = {
++	"vddio",	/* 1.8 V */
++	"vcc",		/* 3.3 V */
++};
++
++struct fpc1020 {
++	struct device *dev;
++	struct device *class_dev;
++	struct gpio_desc *reset;
++	struct gpio_desc *irq_gpio;
++	struct regulator_bulk_data supplies[ARRAY_SIZE(fpc1020_supply_names)];
++	struct mutex lock;	/* serialises resets */
++	atomic_t irq_count;
++	int irq;
++};
++
++static const struct class fpc1020_class = {
++	.name = "fingerprint",
++};
++
++static void fpc1020_reset(struct fpc1020 *fpc)
++{
++	mutex_lock(&fpc->lock);
++	gpiod_set_value_cansleep(fpc->reset, 0);
++	fsleep(FPC1020_RESET_PRE_US);
++	gpiod_set_value_cansleep(fpc->reset, 1);
++	fsleep(FPC1020_RESET_LOW_US);
++	gpiod_set_value_cansleep(fpc->reset, 0);
++	fsleep(FPC1020_RESET_POST_US);
++	mutex_unlock(&fpc->lock);
++
++	dev_dbg(fpc->dev, "reset done, IRQ line %d\n",
++		gpiod_get_value_cansleep(fpc->irq_gpio));
++}
++
++static ssize_t irq_show(struct device *dev, struct device_attribute *attr,
++			char *buf)
++{
++	struct fpc1020 *fpc = dev_get_drvdata(dev);
++	int level = gpiod_get_value_cansleep(fpc->irq_gpio);
++
++	if (level < 0)
++		return level;
++
++	return sysfs_emit(buf, "%d\n", level);
++}
++static DEVICE_ATTR_ADMIN_RO(irq);
++
++static ssize_t irq_cnt_show(struct device *dev, struct device_attribute *attr,
++			    char *buf)
++{
++	struct fpc1020 *fpc = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", atomic_read(&fpc->irq_count));
++}
++static DEVICE_ATTR_ADMIN_RO(irq_cnt);
++
++static ssize_t hw_reset_store(struct device *dev,
++			      struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	fpc1020_reset(dev_get_drvdata(dev));
++
++	return count;
++}
++static DEVICE_ATTR_WO(hw_reset);
++
++static ssize_t modalias_show(struct device *dev,
++			     struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "fpc1020\n");
++}
++static DEVICE_ATTR_RO(modalias);
++
++static ssize_t vendor_show(struct device *dev, struct device_attribute *attr,
++			   char *buf)
++{
++	return sysfs_emit(buf, "fpc\n");
++}
++static DEVICE_ATTR_RO(vendor);
++
++static struct attribute *fpc1020_attrs[] = {
++	&dev_attr_irq.attr,
++	&dev_attr_irq_cnt.attr,
++	&dev_attr_hw_reset.attr,
++	&dev_attr_modalias.attr,
++	&dev_attr_vendor.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(fpc1020);
++
++static irqreturn_t fpc1020_irq_thread(int irq, void *data)
++{
++	struct fpc1020 *fpc = data;
++
++	atomic_inc(&fpc->irq_count);
++	pm_wakeup_event(fpc->dev, FPC1020_WAKE_MS);
++	sysfs_notify(&fpc->class_dev->kobj, NULL, dev_attr_irq.attr.name);
++
++	return IRQ_HANDLED;
++}
++
++static void fpc1020_power_off(void *data)
++{
++	struct fpc1020 *fpc = data;
++
++	gpiod_set_value_cansleep(fpc->reset, 1);
++	regulator_bulk_disable(ARRAY_SIZE(fpc->supplies), fpc->supplies);
++}
++
++static void fpc1020_unregister(void *data)
++{
++	device_unregister(data);
++}
++
++static int fpc1020_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct fpc1020 *fpc;
++	unsigned int i;
++	int ret;
++
++	fpc = devm_kzalloc(dev, sizeof(*fpc), GFP_KERNEL);
++	if (!fpc)
++		return -ENOMEM;
++
++	fpc->dev = dev;
++	atomic_set(&fpc->irq_count, 0);
++	ret = devm_mutex_init(dev, &fpc->lock);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < ARRAY_SIZE(fpc->supplies); i++)
++		fpc->supplies[i].supply = fpc1020_supply_names[i];
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(fpc->supplies),
++				      fpc->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get supplies\n");
++
++	/* Held in reset until the supplies are up. */
++	fpc->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(fpc->reset))
++		return dev_err_probe(dev, PTR_ERR(fpc->reset),
++				     "failed to get the reset line\n");
++
++	fpc->irq_gpio = devm_gpiod_get(dev, "irq", GPIOD_IN);
++	if (IS_ERR(fpc->irq_gpio))
++		return dev_err_probe(dev, PTR_ERR(fpc->irq_gpio),
++				     "failed to get the IRQ line\n");
++
++	fpc->irq = gpiod_to_irq(fpc->irq_gpio);
++	if (fpc->irq < 0)
++		return dev_err_probe(dev, fpc->irq, "IRQ line has no interrupt\n");
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(fpc->supplies), fpc->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to enable supplies\n");
++
++	ret = devm_add_action_or_reset(dev, fpc1020_power_off, fpc);
++	if (ret)
++		return ret;
++
++	fsleep(FPC1020_RESET_LOW_US);
++	gpiod_set_value_cansleep(fpc->reset, 0);
++	fsleep(FPC1020_RESET_POST_US);
++
++	platform_set_drvdata(pdev, fpc);
++
++	fpc->class_dev = device_create_with_groups(&fpc1020_class, dev, 0, fpc,
++						   fpc1020_groups, "fpc1020");
++	if (IS_ERR(fpc->class_dev))
++		return dev_err_probe(dev, PTR_ERR(fpc->class_dev),
++				     "failed to create the class device\n");
++
++	ret = devm_add_action_or_reset(dev, fpc1020_unregister, fpc->class_dev);
++	if (ret)
++		return ret;
++
++	ret = devm_device_init_wakeup(dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to init wakeup\n");
++
++	ret = devm_request_threaded_irq(dev, fpc->irq, NULL, fpc1020_irq_thread,
++					IRQF_TRIGGER_RISING | IRQF_ONESHOT,
++					"fpc1020", fpc);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request the IRQ\n");
++
++	ret = devm_pm_set_wake_irq(dev, fpc->irq);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to set the wake IRQ\n");
++
++	dev_dbg(dev, "ready, IRQ line %d\n",
++		gpiod_get_value_cansleep(fpc->irq_gpio));
++
++	return 0;
++}
++
++static const struct of_device_id fpc1020_of_match[] = {
++	{ .compatible = "fpc,fpc1020" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, fpc1020_of_match);
++
++static struct platform_driver fpc1020_driver = {
++	.probe = fpc1020_probe,
++	.driver = {
++		.name = "fpc1020-tee",
++		.of_match_table = fpc1020_of_match,
++	},
++};
++
++static int __init fpc1020_init(void)
++{
++	int ret;
++
++	ret = class_register(&fpc1020_class);
++	if (ret)
++		return ret;
++
++	ret = platform_driver_register(&fpc1020_driver);
++	if (ret)
++		class_unregister(&fpc1020_class);
++
++	return ret;
++}
++module_init(fpc1020_init);
++
++static void __exit fpc1020_exit(void)
++{
++	platform_driver_unregister(&fpc1020_driver);
++	class_unregister(&fpc1020_class);
++}
++module_exit(fpc1020_exit);
++
++MODULE_DESCRIPTION("FPC1020 fingerprint sensor sideband lines (TEE-owned SPI)");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 10:25:41 +0000
+Subject: [PATCH] ASoC: qcom: motorola-doha: allow the vendor's gain on the
+ earpiece
+
+In a VoLTE call the owner found the earpiece too quiet with the call
+volume at its maximum (doha #982). The limit on the receiver amplifier's
+digital gain, -6 dB, is one of the two places where the path is quieter
+than the stock firmware's. The other is the analog gain that the audio HAL
+picks, 1.5 dB where stock has 4.5 dB, and which this limit already allows.
+
+Stock's handset path sets the amplifier's gain to 4 (4.5 dB) and never
+touches its digital volume, which is 0 dB after reset. It takes the audio
+straight from the serial port ("RCV PCM Source" = ASP), so stock has no
+protection firmware in this path either. The 6 dB were a margin for the
+first tests, when nothing was known about the level at the ear.
+
+Part of the reason for that margin still holds: the protection firmware
+doesn't run in this path, the level at the ear has never been measured,
+and what stock's ADSP volume and calibration take off before the amplifier
+is unknown. The limit now equals the most that stock's amplifier can give
+the earpiece, which doesn't prove that stock ever gives that much. So the
+first test is with the phone off the ear, raising the audio HAL's property
+vendor.doha.callaudio.earpiece_volume from 769 to 793 to 817.
+
+Raise the digital limit to 0 dB, stock's value and not above it. The
+analog limit is stock's already. The start values stay, 33 dB below the
+new limits, and the speaker amplifier's controls are separate.
+
+Not tested on hardware (doha #982): sound/soc/qcom/motorola-doha.o builds
+without warnings (W=1 KCFLAGS=-Werror, p1239k config).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/soc/qcom/motorola-doha.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/sound/soc/qcom/motorola-doha.c b/sound/soc/qcom/motorola-doha.c
+index abfb27ca8..28d2fd2fb 100644
+--- a/sound/soc/qcom/motorola-doha.c
++++ b/sound/soc/qcom/motorola-doha.c
+@@ -57,13 +57,13 @@
+  * Gain of the receiver amplifier, as values of its CS35L41 controls. The
+  * earpiece is held against an ear and the amplifier runs without its
+  * protection firmware, so the controls can't go above the limits, whatever
+- * user space writes. The vendor's mixer path for the earpiece uses 4.5 dB
+- * analog and 0 dB digital gain; the limits stay 6 dB below that, and the
+- * card starts another 27 dB lower.
++ * user space writes. They are what the vendor's mixer path for the earpiece
++ * uses, which bypasses the amplifier's DSP and its protection firmware too:
++ * 4.5 dB analog and 0 dB digital gain. The card starts 33 dB lower.
+  */
+ #define DOHA_RCV_ANALOG_MAX	4	/* 4.5 dB; 1 dB steps from 0.5 dB */
+ #define DOHA_RCV_ANALOG_INIT	1	/* 1.5 dB */
+-#define DOHA_RCV_DIGITAL_MAX	769	/* -6 dB; 0.125 dB steps, 817 is 0 dB */
++#define DOHA_RCV_DIGITAL_MAX	817	/* 0 dB; 0.125 dB steps */
+ #define DOHA_RCV_DIGITAL_INIT	577	/* -30 dB */
+ 
+ struct doha_snd_data {
+-- 
+2.53.0
+

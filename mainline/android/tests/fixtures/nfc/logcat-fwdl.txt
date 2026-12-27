@@ -1,0 +1,1 @@
+12-22 09:03:34.663   443   447 E NxpFwDnld: NULL handler : unable to load the library file, specify correct path

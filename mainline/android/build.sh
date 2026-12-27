@@ -24,6 +24,9 @@
 #          and modem/ plus the linux-msm sources (qrtr, rmtfs, tqftpserv
 #          at the commits in ../userspace/pins.txt, cloned into
 #          $USERSPACE_SRC if missing) into ...-modem.
+#          Also qcom-open-daemons at its pin into
+#          $TREE/vendor/open/qcom-daemons, after its Rust unit tests
+#          passed (cargo from $TREE's prebuilts).
 #          Since M5 the images therefore carry Qualcomm/Motorola firmware
 #          (and the zap shader of the phone whose modem image was used):
 #          never publish them.
@@ -31,16 +34,18 @@
 #          copy them to $OUTDIR/$NAME/
 #   all    tree (if missing), sync, build
 #
-# Run ANDROID=1 mainline/build.sh config kernel (same KOUT) first; this script takes its
+# Run ANDROID=1 mainline/build.sh config kernel (same KOUT; enforcing CFI+SCS by default, NO_CFI=1 opts out, #364) first; this script takes its
 # Image.gz and DTB as they are. ADB_KEY=<adbkey.pub> (for sync and
 # build) adds a trusted adb key, as doha-lineage's build.sh does for test
 # builds (vendor/extra): the output gets an -adbkey suffix and the build
 # number starts with adbkey.; never publish such a build.
 #
-# SELINUX=enforcing (for sync and build; default permissive) makes an image
-# that enforces SELinux from the start (#231): androidboot.selinux on the
-# kernel command line, and -enforcing in the output name. A boot that hangs
-# must come back by itself, so this needs the test helpers and their timer:
+# SELINUX (for sync and build) is enforcing by default (#231): the image
+# enforces SELinux from the start (androidboot.selinux on the kernel command
+# line, -enforcing in the output name). SELINUX=permissive is the opt-out for
+# debugging (-permissive in the name; the avc denials are only logged). A boot
+# that hangs must come back by itself, so enforcing needs the test helpers and
+# their timer:
 # ADB_KEY, and androidboot.slot_suffix=_b androidboot.doha.timeout=<s> in
 # CMDLINE_EXTRA. SELINUX_NO_RETURN=1 skips that check, for an image whose
 # user can hold the power key (a release); never for an unattended phone.
@@ -62,9 +67,10 @@ CCACHE=${CCACHE:-$HOME/android/ccache/doha}
 OUTDIR=${OUTDIR:-$HOME/doha/mainline/android}
 LOGDIR=${LOGDIR:-$OUTDIR/logs}
 NAME=${NAME:-m0-$(date +%Y%m%d-%H%M)}
-SELINUX=${SELINUX:-permissive}
+SELINUX=${SELINUX:-enforcing}
 case $SELINUX in
-permissive) ;;
+permissive)
+	case $NAME in *-permissive) ;; *) NAME=$NAME-permissive ;; esac ;;
 enforcing)
 	NAME=${NAME%-adbkey}
 	case $NAME in *-enforcing) ;; *) NAME=$NAME-enforcing ;; esac ;;
@@ -79,12 +85,7 @@ DEVICE=amogus_doha_mainline
 
 die() { echo "android/build.sh: $*" >&2; exit 1; }
 
-# Disk space allows one Android build at a time.
-check_idle() {
-	local running
-	running=$(docker ps --format '{{.Names}}' | grep -E '^doha-(lineage|24|eos|mainline)-build$' || true)
-	[ -z "$running" ] || die "$running is still running"
-}
+. "$HERE/build-guards.sh"
 
 do_tree() {
 	if [ -d "$TREE" ]; then
@@ -93,6 +94,7 @@ do_tree() {
 	fi
 	[ -d "$BASE/.repo" ] || die "no source tree at $BASE"
 	check_idle
+	check_disk "$(dirname "$TREE")"
 	echo "copying $BASE to $TREE (reflink)"
 	cp -a --reflink=always "$BASE" "$TREE"
 	echo "ok: tree $TREE"
@@ -160,6 +162,34 @@ check_return() {
 		die "SELINUX=enforcing needs androidboot.slot_suffix=_b in CMDLINE_EXTRA: doha_return.sh wipes userdata only there (SELINUX_NO_RETURN=1 to build without)"
 }
 
+# Rust unit tests of qcom-open-daemons at the pinned commit (#358). Soong
+# only builds the modules, so without this a pin with a failing test would
+# end up in an image. The host has no cargo: it comes from $TREE's Rust
+# prebuilts (the version Soong builds with), and libc, the one outside
+# crate, from $TREE's vendored copy. In a directory of its own, as Soong
+# scans $TREE and must not find cargo's files there.
+test_qcom_daemons() {
+	local commit=$1 ver rust libc=$TREE/external/rust/android-crates-io/crates/libc
+	local dir=$USERSPACE_SRC/qcom-open-daemons-test log=$LOGDIR/$NAME-cargo-test.log
+	ver=$(sed -n 's/^[[:space:]]*RustDefaultVersion *= *"\([^"]*\)".*/\1/p' "$TREE/build/soong/rust/config/global.go") ||
+		die "no Soong Rust config in $TREE (is the tree synced?)"
+	rust=$TREE/prebuilts/rust-toolchain/linux-x86/$ver/bin
+	[ -n "$ver" ] && [ -x "$rust/cargo" ] || die "no cargo in $rust (is the tree synced?)"
+	[ -f "$libc/Cargo.toml" ] || die "no libc crate in $libc (is the tree synced?)"
+	rm -rf "$dir"; mkdir -p "$dir/src" "$LOGDIR"
+	git -C "$USERSPACE_SRC/qcom-open-daemons" archive "$commit" | tar -x -C "$dir/src"
+	echo "testing qcom-open-daemons (cargo $ver), log $log"
+	if ! (cd "$dir/src" && PATH=$rust:$PATH CARGO_HOME=$dir/home CARGO_TARGET_DIR=$dir/target \
+		cargo test --offline --config "patch.crates-io.libc.path='$libc'") > "$log" 2>&1; then
+		grep -E '^test .* FAILED$|panicked at|^error' "$log" | head -40 || true
+		tail -15 "$log"
+		die "qcom-open-daemons tests failed at $commit (log $log)"
+	fi
+	awk '/^test result:/ { p += $4; f += $6; i += $8 }
+		END { printf "ok: qcom-open-daemons tests: %d passed, %d failed, %d ignored\n", p, f, i }' "$log"
+	rm -rf "$dir"
+}
+
 do_sync() {
 	check_return
 	[ -d "$TREE/.repo" ] || die "no source tree at $TREE (run: $0 tree)"
@@ -167,7 +197,7 @@ do_sync() {
 	local img=$KOUT/arch/arm64/boot/Image.gz
 	local dtb=$KOUT/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dtb
 	[ -f "$img" ] && [ -f "$dtb" ] || die "no kernel in $KOUT (run: ANDROID=1 mainline/build.sh config kernel)"
-	[ -f "$MESA_OUT/lib64/libEGL_mesa.so" ] || die "no Mesa in $MESA_OUT (run: $HERE/mesa/build-mesa.sh)"
+	check_mesa_out "$MESA_OUT"; mesa_adopted_note "$MESA_OUT"
 	# The test-init kernel (built without ANDROID=1) has no binder or SELinux
 	grep -qx 'CONFIG_ANDROID_BINDER_IPC_RUST=y' "$KOUT/.config" ||
 		die "$KOUT is not an Android kernel (run: ANDROID=1 KOUT=$KOUT mainline/build.sh config kernel)"
@@ -209,6 +239,7 @@ do_sync() {
 	local m=$TREE/device/motorola/$DEVICE-mesa
 	rm -rf "$m"; mkdir -p "$m/lib64"
 	cp "$HERE/mesa/Android.bp" "$m/"
+	check_mesa_out "$MESA_OUT"; mesa_adopted_note "$MESA_OUT"	# again: the build may have run meanwhile
 	cp "$MESA_OUT"/lib64/*.so "$MESA_OUT/lib64/MESA_VERSION" "$m/lib64/"
 
 	# Firmware for /vendor/firmware, staged the way the boot 5 initramfs
@@ -283,6 +314,7 @@ do_sync() {
 		git -C "$USERSPACE_SRC/qcom-open-daemons" fetch -q origin
 	rm -rf "$od"; mkdir -p "$od"
 	git -C "$USERSPACE_SRC/qcom-open-daemons" archive "$odcommit" | tar -x -C "$od"
+	test_qcom_daemons "$odcommit"
 	# netmgrd's Android.bp uses a property this Soong doesn't know; the
 	# mainline product doesn't build it.
 	rm -rf "$od/daemons/netmgrd"
@@ -321,6 +353,8 @@ do_sync() {
 	if [ -z "${ADB_KEY:-}" ]; then
 		rm -f "$pout/bin/doha_timeout.sh" "$pout/bin/doha_return.sh" \
 			"$pout/bin/doha-adbwifi.sh" "$pout/bin/doha-usb-dmesg.sh" \
+			"$pout/bin/doha_slot.sh" "$pout/bin/doha_slot_count.sh" \
+			"$pout/bin/doha_bootlog.sh" \
 			"$pout/etc/init/doha-test.rc"
 	fi
 	if [ -n "${ADB_KEY:-}" ]; then
@@ -358,7 +392,10 @@ do_build() {
 	check_return
 	[ -d "$TREE/device/motorola/$DEVICE" ] || die "device tree not in $TREE (run: $0 sync)"
 	check_idle
+	check_disk "$OUTDIR" "$TREE"
 	[ ! -e "$OUTDIR/$NAME" ] || die "$OUTDIR/$NAME exists; pick another NAME"
+	[ ! -e "$OUTDIR/.$NAME.partial" ] ||
+		die "$OUTDIR/.$NAME.partial is left over from an interrupted build of this NAME; check it, remove it by hand, or pick another NAME"
 	# The key is set up by sync; the build must be marked the same way.
 	if [ -e "$TREE/vendor/extra/adb_keys" ]; then
 		case $NAME in *-adbkey) ;; *) die "the tree has an adb key (vendor/extra): set ADB_KEY, or run sync without it" ;; esac
@@ -374,7 +411,15 @@ do_build() {
 	local bn=
 	case $NAME in *-adbkey) bn=adbkey.$(date +%s) ;; esac
 	docker rm "$CONTAINER" >/dev/null 2>&1 || true
-	mkdir -p "$CCACHE" "$OUTDIR/$NAME" "$LOGDIR"
+	# Images go to a hidden .partial dir and get their final name only after
+	# a complete build, so a Ctrl-C or a full disk never leaves a half image
+	# under $NAME. The trap removes only this run's own .partial dir; after a
+	# kill -9 it stays, and the next run of the NAME says so.
+	local partial=$OUTDIR/.$NAME.partial
+	mkdir -p "$CCACHE" "$LOGDIR" "$OUTDIR"
+	mkdir "$partial"
+	trap '[ -z "${partial:-}" ] || rm -rf "${OUTDIR:?}/.${NAME:?}.partial"' EXIT
+	trap 'exit 130' INT TERM HUP
 	local log=$LOGDIR/$NAME-android.log
 	echo "building in container $CONTAINER, log $log"
 	if ! docker run --rm --name "$CONTAINER" --user "$(id -u):$(id -g)" \
@@ -384,18 +429,18 @@ do_build() {
 		-v "$TREE":/src \
 		-v "$CCACHE":/ccache \
 		-v "$HERE/container-build.sh":/container-build.sh:ro \
-		-v "$OUTDIR/$NAME":/images \
+		-v "$partial":/images \
 		--entrypoint /bin/bash \
 		lineageos4microg/docker-lineage-cicd:latest /container-build.sh \
 		> "$log" 2>&1; then
 		grep -E 'FAILED:|error:|Error' "$log" | tail -20
 		tail -15 "$log"
-		# an empty output folder would block the next try with the same NAME
-		rmdir "$OUTDIR/$NAME" 2>/dev/null || true
 		die "build failed (log $log)"
 	fi
 	tail -12 "$log"
-	(cd "$OUTDIR/$NAME" && sha256sum ./*.img > SHA256SUMS)
+	(cd "$partial" && sha256sum ./*.img > SHA256SUMS)
+	mv "$partial" "$OUTDIR/$NAME"
+	partial=
 	echo "ok: images in $OUTDIR/$NAME"
 }
 

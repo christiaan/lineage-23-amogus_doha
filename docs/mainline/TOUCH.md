@@ -3,7 +3,7 @@
 Forgejo #87, hand-off item 1. Two new SPI input drivers for doha's two
 in-cell touch controllers, with DT bindings and the DT nodes, in the
 mainline tree (`~/android/doha-mainline-kernel`, branch `doha`,
-v7.4-rc5). The protocol code is ported from the downstream drivers that
+v7.4). The protocol code is ported from the downstream drivers that
 run on our LineageOS builds. **The FT8719 driver works on hardware**
 (test unit, Tianma): touches in the test init (boot 6, `BOOT6.md`) and in
 Android 17 (#176, `ANDROID-USERSPACE.md` section 15, owner check). The

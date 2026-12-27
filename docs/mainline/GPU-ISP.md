@@ -585,6 +585,10 @@ path it costs 1080p its 30 fps (21.3 fps measured; the NEON variant of
 `persist.vendor.doha.camera.ccm` 1 or 0, unset = on with the GPU ISP, off
 with the CPU ISP. Off means `LIBCAMERA_IPA_CONFIG_PATH=/vendor/etc/libcamera/ipa-nocolour`
 (a `s5k2x5.yaml` without `Ccm`). Restart the provider after changing it.
+Patches 0043 and 0044 give the files with the matrix a faster white balance
+start (CAMERA.md, "Colour flashes at the start with the matrix on").
+Patch 0047 makes the matrix about 3 times cheaper on the CPU path (estimate,
+not measured on the phone; CAMERA.md, "Colours that pop").
 
 Phone, logs `~/doha/mainline/logs/p239a/phone/` (`mode.sh`, `stills.sh`,
 `stats.sh`, `stats.txt`): 1080p recording 29.98 fps with the matrix on the GPU

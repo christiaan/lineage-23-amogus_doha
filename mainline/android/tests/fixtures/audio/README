@@ -1,0 +1,6 @@
+Fixtures for mainline/android/tests/audio-selftest.sh (#87).
+
+mixer-init.txt: the microphone-route values in it are the values
+audio-init-check.sh expects, not output captured from a phone (no saved
+run had them). Replace them with a real `tinymix contents` dump when one
+is saved.

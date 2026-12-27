@@ -1,0 +1,5 @@
+ADSP was offline, now running
+sound card Motoroladoha is card 0
+gain cap set and verified: analog 10, digital 769
+speaker route on
+mixer on card 0 set (ok), setup 1

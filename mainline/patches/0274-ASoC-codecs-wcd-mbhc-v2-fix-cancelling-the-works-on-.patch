@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 16:51:22 +0000
+Subject: [PATCH] ASoC: codecs: wcd-mbhc-v2: fix cancelling the works on deinit
+
+wcd_mbhc_deinit() waits for mbhc_plug_detect_work with mbhc->lock held,
+but that work takes the lock: if a plug or unplug is being handled when
+the component is removed, both wait forever. The work also schedules
+correct_plug_swch, which was cancelled before it and could then run
+after the kfree().
+
+Cancel mbhc_plug_detect_work first and without the lock.
+
+Also cancel the delayed work for a long button press, which could run
+after the kfree() too. Upstream has that part as commit 5f702565496d
+("ASoC: codecs: wcd-mbhc-v2: cancel button long-press work on deinit");
+drop it here when the tree moves past that.
+
+Found by reading the code, not seen on hardware.
+
+Fixes: 0c105997eefd ("ASoC: codec: wcd-mbhc-v2: add support when connected behind an USB-C audio mux")
+Fixes: a5475829adcc ("ASoC: codecs: wcd-mbhc-v2: fix resource leaks on component remove")
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/soc/codecs/wcd-mbhc-v2.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/codecs/wcd-mbhc-v2.c b/sound/soc/codecs/wcd-mbhc-v2.c
+index 59940c7b7..d600c7961 100644
+--- a/sound/soc/codecs/wcd-mbhc-v2.c
++++ b/sound/soc/codecs/wcd-mbhc-v2.c
+@@ -1630,9 +1630,14 @@ void wcd_mbhc_deinit(struct wcd_mbhc *mbhc)
+ 	free_irq(mbhc->intr_ids->mbhc_btn_press_intr, mbhc);
+ 	free_irq(mbhc->intr_ids->mbhc_sw_intr, mbhc);
+ 
+-	mutex_lock(&mbhc->lock);
+-	wcd_cancel_hs_detect_plug(mbhc,	&mbhc->correct_plug_swch);
++	/*
++	 * Without the lock, which this work takes itself, and first, because it
++	 * schedules correct_plug_swch.
++	 */
+ 	cancel_work_sync(&mbhc->mbhc_plug_detect_work);
++
++	mutex_lock(&mbhc->lock);
++	wcd_mbhc_cancel_pending_work(mbhc);
+ 	mutex_unlock(&mbhc->lock);
+ 
+ 	kfree(mbhc);
+-- 
+2.53.0
+

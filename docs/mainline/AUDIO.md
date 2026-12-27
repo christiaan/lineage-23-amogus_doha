@@ -4,7 +4,7 @@ Sections 1-8: research, 2026-12-01 (#87), not tested on the phone then.
 Section 0 has what #155 built and tested, section 9 the Android side
 (M8a, #189). Downstream
 paths are relative to `~/android/doha-kernel` (branch `lts`, 4.14); mainline
-paths are relative to `~/android/doha-mainline-kernel` (7.4-rc5 snapshot,
+paths are relative to `~/android/doha-mainline-kernel` (v7.4 snapshot,
 read only). Claims I could not verify are marked "guess".
 
 > **Correction, 2026-12-16 (#268, #224): the microphones had no bias
@@ -165,7 +165,9 @@ Not done yet (ticket steps 2b and 3):
   `cirrus/cs35l41-dsp1-spk-prot-doha.wmfw` and
   `cirrus/cs35l41-dsp1-spk-prot-doha-{spk,rcv}.bin` (section 2.1 names,
   `wm_adsp` naming in the research notes) and selected with `SPK PCM
-  Source` = DSP. Untried; until it runs, keep volumes low.
+  Source` = DSP. Untried; until it runs, keep volumes low. Desk
+  research and phone test plan: section "Amp protection firmware
+  (#366)" at the end of this file.
 - 32 kHz clock: the mainline cs48l32 driver selects MCLK1 as the 32k
   source; downstream used SYSCLK. **Corrected 2026-12-16:** MCLK1 was not
   fed on our DT, and the microphone supply needs it (patch 0122, section
@@ -312,7 +314,7 @@ Primary MI2S carries one RX data line and two TX lines (`dai_mi2s0`,
 | cs35l41 | Present | `cs35l41.c`, `-i2c.c`, `-spi.c`, `cs35l41-lib.c`. DT binding `cirrus,cs35l41.yaml`: boost values, `cirrus,asp-sdout-hiz`, gpio config, `reset-gpios`, `VA/VP-supply`. The downstream `cirrus,fast-switch`, `cirrus,full-name`, `adsps {}` firmware nodes do not exist; DSP firmware is loaded by name from `/lib/firmware/cirrus/` through the ALSA control path (`cs_dsp` / `wm_adsp`), guess for the exact file naming (`cs35l41-dsp1-spk-prot.wmfw` style, plus a `.bin` per speaker with `cirrus,subsystem-id`). Without firmware the amp plays as a plain class-D amp (no speaker protection, so keep the volume low; risk of damaging the speaker at high level). |
 | cs48l32 | Present | `sound/soc/codecs/cs48l32.c` (4067: `cirrus,cs48l32`). Posted by Richard Fitzgerald as v1-v4 in April 2025 ([v4 cover](https://lkml.iu.edu/hypermail/linux/kernel/2504.1/11997.html), [patchwork v3](https://patchwork.kernel.org/project/alsa-devel/cover/20250414085035.12469-1-rf@opensource.cirrus.com)), applied by Mark Brown as [e2bcbf99d045](https://code.amethyst.name/public-mirrors/linux/commit/e2bcbf99d045) (driver) and ac03495d7359 (binding). Merge window release: guess 6.16 (not verified). SPI only, depends on `SND_SOC_WM_ADSP`. DAIs: `cs48l32-asp1`, `cs48l32-asp2`, trace, voicectrl (`:3332-3411`). Binding `cirrus,cs48l32.yaml`: `reset-gpios`, interrupts, `vdd-a/d/io/cp`, clocks, `cirrus,in-type`, `cirrus,pdm-sup`. It declares IN1/IN2 analog and PDM inputs, no headphone output; it also exposes no SPI-visible board-specific regulator names that match downstream (`micvdd`, `MICBIAS1A` overlay nodes become binding properties). Mainline merged the codec **without** the older MFD/pinctrl series from Nov 2022 ([MFD v1](https://lkml.rescloud.iu.edu/2211.2/01060.html)); the ASP pin function config is therefore handled inside the codec, not by `tacna-pinctrl` (guess, check the binding before writing DT). |
 | Generic qcom card | Present | `sound/soc/qcom/sm8250.c`: uses `qcom_snd_parse_of()` (`common.c`) to build dai links from DT `*-dai-link` nodes with `cpu`, `codec` and `platform` sub-nodes, and has compatibles for `qrb4210-rb2-sndcard` (SM4250, `data = "sm4250"`, `:230`), `qrb2210-sndcard`, `sdm660-sndcard`, `fairphone,fp4-sndcard` and `motorola,dubai-sndcard` (`:226-233`). RB2 DT (`qrb4210-rb2.dts:109-151`) is the in-tree example of a q6afe-based SM6115-family card (`SECONDARY_MI2S_RX` to the lt9611 HDMI bridge, `qcom,sd-lines` in `&q6afedai`). `sm8250_snd_startup` (`:30-85`) sets MI2S BCLK 1.536 MHz and codec CBC_CFC format for `PRIMARY_MI2S_RX`, which matches doha's primary MI2S settings except that the codec is the CS48L32, not a final amp. |
-| Voice call | **Absent** | See section 5. |
+| Voice call | **Absent** upstream; ours out of tree | q6voice series as patches 0094-0120, 0150; works in 2G calls. See section 5. |
 
 Not found in mainline: any machine driver that links a q6afe MI2S port to a
 CS48L32, and any board using CS48L32 at all (`grep cs48l32 arch/arm64/boot/dts`
@@ -379,7 +381,9 @@ Risk: how likely it is to stall.
    the path). Keep volume low until the protection firmware runs. This is
    the first sound, and the main sign the clocks are right.
 7. **Earpiece** (S after 6): same card, `RCV` amp, mixer path `handset`.
-8. **Headphones and headset mic via WCD937x** (L, high). Needs
+8. **Headphones and headset mic via WCD937x** (L, high). Written, not
+   tested yet: see "Headphone jack and headset microphone (#224)". The
+   plan as it was: needs
    `rx_macro`, `tx_macro`, `va_macro` (maybe unused), two SoundWire masters
    under the macros, the `wcd937x` node with reset gpio and `vdd-*` supplies
    (`cdc-vdd-ldo-rxtx`: pm6125 L9 per downstream, but L9 also feeds the
@@ -465,8 +469,54 @@ Mainline status:
   `ANDROID-USERSPACE.md` section 6), so calls are the last milestone anyway.
   Without q6voice, you get no call audio at all on this phone (the audio does
   not appear on any AP-visible port; the PCM stays inside the ADSP/MPSS).
-  Data and VoLTE would still need the same voice path for IMS audio (IMS
+  VoLTE (parked, owner 2026-12-15, #240) would need the same voice path for IMS audio (IMS
   media runs through the same ADSP voice services on Qualcomm; guess).
+
+### The q6voice port: state and gaps (#266, 2026-12-22)
+
+The port above was done (#266, 2026-12-14) and works in real 2G calls
+(next section). Source: sdm670-mainline tag `sdm670-v6.16.3`, GPL-2.0,
+authors and sign-offs kept (Stephan Gerhold, Vincent Knecht, Otto
+Pflüger, Richard Acayan; patches 0094-0108). Ours: 0109 (uplink from
+`TX_CODEC_DMA_TX_3`), 0110 (7.4 API), 0111 (APR services MVM @9, CVS @a,
+CVP @b in `sm6125.dtsi`), 0112 (doha `VoiceMMode1` front end, PCM 3),
+0116 (error pointer), 0119 (TX topology none), 0120 (real port format),
+0150 (no 300 ms waits after an ADSP crash). Config
+`CONFIG_SND_SOC_QDSP6_Q6VOICE=y`. CVD 2.3 (`qcom,cvd-v2.3`). The back-end
+fixups stay at 48 kHz, so the CS48L32 FLL needs no change; the ADSP
+converts from the 8 kHz voice stream. Research:
+`~/doha/mainline/m5-orchestration/research/voice-266.md`.
+
+#266's stop condition (voice session on the ADSP during a call) is met.
+What is left, none of it a kernel blocker for 2G calls:
+
+1. **Is 0119 needed?** The far side heard us only after 0119, 0120 and
+   the mic supply 0122 together. With 0119 the ADSP does no echo
+   cancelling or noise suppression (topology 0x10F70). Test in one call:
+   set the mixer control `VoiceMMode1 TX Topology` to 69489 (0x10F71) before the
+   call. If the far side still hears us, make 0x10F71 the default again
+   (echo cancelling helps on the loudspeaker); if not, keep 0119 and drop
+   its "not proven" note.
+2. **Echo** over a longer loudspeaker call (#268): with 0x10F70 nothing
+   cancels it. If the far side hears itself, item 1 is the fix to try.
+3. **Playback during a call** (call-waiting tone, notifications): the
+   voice mixer and the audio mixer then share `PRI_MI2S_RX`. Not tried.
+4. **ADSP crash during a call**: 0150 is compiled but never hit. Test
+   (no call needed): open both PCM 3 directions with `voice-hold`, then
+   `echo stop > /sys/class/remoteproc/remoteproc<adsp>/state`; closing
+   must return at once instead of after several 300 ms timeouts.
+5. **Volume and mute** go through codec gains (`TX_DEC0 Volume`, the
+   amp digital gain), not MVM/CVS commands. Stock has `Voice Rx Gain`
+   and `Voice Tx Mute`; add them only if the codec route falls short.
+6. **Start order**: the session starts on open, the ports in prepare.
+   `research/callmic-268-3-start-order.patch` (start in prepare) stays
+   unapplied unless a call loses sound at the start.
+7. **Upstream**: the series is not ours to send (`UPSTREAM.md`). Our
+   generic fixes 0116, 0120 and 0150 apply to the sdm670/msm8916 trees
+   too; offering them to Richard Acayan (sdm670-mainline) needs the
+   owner's go-ahead. The postmarketOS/Linaro codec2codec rewrite
+   (announced 2026-05, no patches seen) would replace 0094-0108 when it
+   lands; recheck before the next kernel rebase.
 
 ### Call audio on Android (#268, #224)
 
@@ -512,6 +562,34 @@ a run (it once put back 0x10F71 and undid 0119 for the next call).
 - **By hand:** `mainline/android/callaudio/call-audio.sh start|stop` does
   the same from the adb root shell, with the static helper `voice-hold`
   (`callaudio/build.sh`). Usage is in the script.
+  `start [N]` holds the call for N seconds, default 600, 1 to 3600. The
+  phone's shell is 32-bit (ANDROID-USERSPACE.md, "Shell arithmetic on the phone is 32-bit"), so N
+  with 9 or more digits or a leading zero is refused with exit 2 (`bad time:
+  <N> (1 to 3600, at most 8 digits, no leading zero)`), and a value outside
+  1..3600 with `time: 1 to 3600 s` (PR 866, #328). `TMO` (the tinymix
+  timeout, default 5 s) falls back to 5 when it is not a number, has 7 or
+  more digits or a leading zero (PR 864).
+  Quiet on purpose (#268, review of backlog 800, owner rule: no loud
+  sounds): loudspeaker `SPK Digital PCM Volume` default 577 (-30 dB,
+  about 3 % amplitude), cap 625 (-24 dB); earpiece `RCV Digital PCM Volume`
+  default 625 (-24 dB), cap 673 (-18 dB). 625 was "too soft" on p1219c
+  (see the earpiece section), but it stays the default because of the
+  owner's no-loud-sounds rule: the earpiece test may therefore be softer
+  than ideal, and the cap 673 is as far as `earpiece N` goes (769, the
+  level that was good on p1219c, is refused).
+  The caps are constants in the script (not environment settings); `vol`
+  and `earpiece` refuse more with exit 2. The HAL's own defaults below
+  (673 / 769) are a different path and unchanged. Every tinymix call runs
+  under `timeout` (5 s). The script saves the gain controls it changes
+  (`SPK`/`RCV` Analog and Digital, `TX_DEC0 Volume`) in `call-audio.state`
+  at start and `stop` writes those values back, each write read back; a
+  failure is listed ("NOT RESTORED") with exit 1 and the state file is
+  kept for another `stop`. If a gain control can't be read at start,
+  `start` refuses and changes nothing; a control with no saved value at
+  `stop` is also listed as NOT RESTORED. Without a state file stop leaves
+  the gains alone and says so. `stop` waits for the background shell's
+  cleanup (up to 60 tinymix timeouts) before any `kill -9`, and the
+  tinymix calls use `timeout -k` because the cleanup ignores TERM. Selftest: `mainline/android/tests/call-audio-selftest.sh`.
 
 ### Earpiece, call volume and the default route (#224)
 
@@ -523,8 +601,11 @@ it plays the left slot, the speaker amp (`SPK`) the right one. Research:
 `vendor.doha.callaudio.earpiece`, kernel patches 0117 and 0118, HAL 0003):
 sound comes from the earpiece with the loudspeaker off; the speakerphone
 button switches both ways; no amplifier errors in the kernel log. Digital
-625 (-24 dB) was too soft; **769 (-6 dB, the kernel's limit) with analog
+625 (-24 dB) was too soft (the p1219c observation; `call-audio.sh` still
+defaults to 625 for the quiet-sound rule, see above); **769 (-6 dB, the kernel's limit) with analog
 1 is good and clear.** Raised in 6 dB steps during the call.
+In a longer VoLTE call on p1235-install that same level was **too quiet**
+at full call volume (#982); see "Stock's gain" below.
 
 **In image p1222b (and p1221z, p1222a), not run on a phone yet** (HAL patch 0006, kernel
 patches 0127 and 0128; 0006 compiled and tested against a mock mixer, the
@@ -534,7 +615,7 @@ kernel patches compiled and checked with `dtc`). Everything below under
 - **Kernel, proven part.** Patch 0117 (machine driver) adds `Earpiece
   Switch` (default off) and `Speaker Switch` (default on), and limits the
   earpiece's gain: `RCV Analog PCM Volume` at most 4, `RCV Digital PCM
-  Volume` at most 769. Patch 0118 (DT) puts the amp in the card. **Never
+  Volume` at most 769 (817 with patch 0264, #982). Patch 0118 (DT) puts the amp in the card. **Never
   0118 without 0117**: both amps would play everything, the earpiece
   without a limit.
 - **Policy.** Device port `Earpiece` with the speaker's address
@@ -566,29 +647,93 @@ kernel patches compiled and checked with `dtc`). Everything below under
   vendor.doha.callaudio.earpiece false` keeps them on the loudspeaker,
   until the next reboot. (HAL patch 0004 used to keep calls on the
   loudspeaker unless this property was true; 0006 reverses it.)
-- Calls start at the highest step, which is the approved level: earpiece
-  769, loudspeaker 673 (-18 dB, 12 dB below `doha-audio-init`'s cap).
+- Full volume: earpiece 817 (0 dB) with analog 4 since #982 (HAL 0010 and
+  kernel 0264, before that 769 with analog 1), loudspeaker 673 (-18 dB,
+  12 dB below `doha-audio-init`'s cap).
+- **A fresh install doesn't start there.** `ro.config.vc_call_vol_default=5`
+  (`device.mk`) was meant as the highest of 5 steps, but the stream has 15
+  (`dumpsys audio`: `Max: 15`, `Current: ... 5`), so calls start at a
+  third. Not changed in #982: the value also sets the loudspeaker's level.
 - Volume keys: the HAL applies the volume that the framework sends
-  (`ITelephony.setTelecomConfig()`, index / steps) to the digital gain of
-  the output in use, 4 dB per step, lowest step 16 dB down, still audible.
-  The framework sends it again when the output changes. VoIP calls don't
-  use this: AudioFlinger scales their samples.
+  (`ITelephony.setTelecomConfig()`, index / 15) to the digital gain of
+  the output in use. Loudspeaker: 20 dB range. Earpiece: 29 dB since #982,
+  so that the softest levels stayed where they were. The framework sends it
+  again when the output changes, if it differs from the last one.
+- **Slow start on the earpiece (HAL 0010).** The framework connects the
+  earpiece before it sends the earpiece's volume, so for a moment the HAL
+  only knows the last output's: the speaker's, or 1 from a Bluetooth headset.
+  A cellular call therefore enters the earpiece at a third at most (662). The
+  next volume replaces that at once; if none comes within 500 ms, the last
+  one applies. Also at the start of a call.
+  Not covered: a cellular call that is on the earpiece when Bluetooth SCO is
+  chosen. Nothing carries modem audio to the headset yet, so the policy
+  manager leaves the primary output on the earpiece and sends it volume 1:
+  the earpiece itself then plays at full volume, until SCO ends (found by
+  reading, belongs to #233).
+- **VoIP calls get the 9 dB too.** They don't use the volume above: the
+  amplifier is at full volume (817, analog 4) and AudioFlinger scales the
+  samples with the output's own volume, so there's no slow start either.
 
-  | Step | Earpiece `RCV Digital PCM Volume` | Loudspeaker `SPK Digital PCM Volume` |
-  | --- | --- | --- |
-  | 5 (default) | 769 | 673 |
-  | 4 | 737 | 641 |
-  | 3 | 705 | 609 |
-  | 2 | 673 | 577 |
-  | 1 (lowest) | 641 | 545 |
+  | Index | Earpiece `RCV Digital PCM Volume` (analog 4) | Before #982 (analog 1) | Loudspeaker `SPK Digital PCM Volume` |
+  | --- | --- | --- | --- |
+  | 15 | 817 | 769 | 673 |
+  | 12 | 771 | 737 | 641 |
+  | 9 | 724 | 705 | 609 |
+  | 6 | 678 | 673 | 577 |
+  | 3 | 631 | 641 | 545 |
 
 - Another full volume for tests, without a rebuild: `setprop
   vendor.doha.callaudio.spk_volume N` (loudspeaker) and
-  `vendor.doha.callaudio.earpiece_volume N` (earpiece), at most 769 each.
+  `vendor.doha.callaudio.earpiece_volume N` (earpiece), at most 769 for
+  the loudspeaker and 817 for the earpiece (769 before HAL 0010).
   The earpiece one is read at each switch to the earpiece and at each
   volume change.
 - Screen off at the ear (#225) is not in the HAL. The dialer does it
   on the earpiece route; see `SENSORS.md` ("Proximity").
+
+#### Stock's gain (#982, HAL 0010 and kernel 0264, not run)
+
+At full call volume our amplifier gain was 9 dB below stock's:
+
+| | Ours before | Ours now | Stock `handset` (= `voice-handset`) |
+| --- | --- | --- | --- |
+| Amp analog gain (`RCV Analog PCM Volume`, stock `RCV AMP PCM Gain`, same register field) | 1 (1.5 dB) | 4 (4.5 dB) | 4 (4.5 dB) |
+| Amp digital gain (`RCV Digital PCM Volume`) | 769 (-6 dB) | 817 (0 dB) | never written, 0 dB after reset |
+| Amp source (`RCV PCM Source`) | ASP | ASP | ASP: no protection firmware in this path either |
+| Codec mixer (`ASP2TX1 Input 1 Volume`) | 0 dB, default | same | never written |
+| ADSP voice volume and calibration | none | none | volume step 0 to 5 plus ACDB tables |
+
+- Stock's values are from LineageOS's
+  `device/motorola/amogus_doha/.../sku_doha/mixer_paths.xml`. The earpiece
+  is on its CS35L41 alone: the WCD9370's ear output, `RX_RXn Digital
+  Volume` and the companders aren't in the path, on stock neither.
+- The call volume never reaches the ADSP. Our q6voice drivers send no
+  `VSS_IVOLUME_CMD_SET_STEP` and register no volume or device calibration
+  (`q6cvp.c`: `VSS_ICOMMON_CAL_NETWORK_ID_NONE`). The volume keys do work,
+  through the amplifier's digital gain. Stock's step picks a row of the
+  ACDB's volume table; what that table and the ACDB's receive processing add
+  or take off at the highest step is **not known**. So equal amplifier gain
+  doesn't prove equal loudness.
+- **What the earlier 6 dB margin was for still partly holds.** The
+  protection firmware doesn't run in this path, the level at the ear was
+  never measured, and stock's ADSP may take some off before the amplifier
+  (`research/earpiece-224.md`, section 3). Full scale can now reach the
+  earpiece at +4.5 dB, about 1.7 V peak by that estimate: what stock's
+  amplifier can give, which isn't proof that stock ever does. Hence the
+  order of the first test below.
+- HAL 0010 on a kernel without 0264 uses the control's maximum (769).
+- `call-audio.sh` keeps its own, lower caps.
+- Host test: `mainline/android/tests/doha-call-audio-hal-selftest.sh`.
+
+**First test, phone off the ear, quiet room.** Before the call `setprop
+vendor.doha.callaudio.earpiece_volume 769`: with analog 4 that is 3 dB more
+than before #982. Call, volume to 15, listen from a distance, then near the
+ear. Then 793 (+6 dB) and 817 (+9 dB), each time with the phone away from
+the ear; the property is read at a volume change, so press volume down and up
+after `setprop`. Stop at the first level that is loud or distorts. Then:
+1. Speaker at 15, earpiece at 5, switch to the earpiece: no loud start.
+2. A VoIP call on the earpiece, starting at a low volume: it is 9 dB louder
+   than before at every step, clear at the highest.
 
 #### Optional amplifier (kernel 0127 and 0128, not run)
 
@@ -603,8 +748,8 @@ list. With an older machine driver 0128 leaves only the speaker, so never
 0128 without 0127.
 
 **Check on the phone** (silent tests first, not at an ear): the kernel
-refuses `RCV` analog 5 and digital 770; media and ringtone come only from
-the bottom speaker; a call starts on the earpiece at 769 (the mode arrives
+refuses `RCV` analog 5 and digital 818 (770 before 0264); media and ringtone come only from
+the bottom speaker; a call at full volume is on the earpiece at 817 (the mode arrives
 before the device, so its first moment may come from the speaker); the
 volume keys step the table above and the loudspeaker stays off; the
 speakerphone button switches both ways without a loud click and without
@@ -722,7 +867,12 @@ same on all of them as far as the stock DT shows (section 2).
   back. (4) Only if both took: `ASP2TX1/2 Input 1` = ASP1RX1/2, `SPK
   PCM Source` = ASP, and last the gate, MultiMedia2 = 1 ("speaker route
   on" in the log). If a cap write fails or reads back wrong, the route
-  stays off and the state is `capfail`. (5) Capture: `MultiMedia1 Mixer
+  stays off and the state is `capfail`. The gate (step 4) reads
+  `vendor.doha.audio.spkprot_final` (`<gen>:<state>`) and opens only on
+  `<current spkprot_gen>:ready`; any other final state (`calfail`, `nofw`,
+  `dspon`, ...), a final state of an older generation, and every timeout
+  (apply never starts, or runs too long) keep the route off until the next setup (p1228,
+  #254 c20507: calfail after an ADSP restart had opened it). (5) Capture: `MultiMedia1 Mixer
   PRI_MI2S_TX` = 1. (6) Stays running and polls every 2 s: when the
   card goes away (ADSP stopped or crashed) and comes back, or its
   control node is created anew, it sets the mixer again (#194; the
@@ -866,6 +1016,14 @@ Changes, all from #189's review:
   route; route left off if the cap fails; mixer set again after an ADSP
   restart; card found by name (items (2) to (6) and "Card 0" above).
 - `audio-check.sh` finds the card by name too.
+- PR 836 (#366, #256): `audio-check.sh` passes the start gain and music volume
+  through `isnum` (digits only, at most 6, no leading zero) before any
+  comparison and refuses before any tone is played; `audio-init-check.sh`
+  flags such a value or ends INCONCLUSIVE. Reason: the phone's 32-bit `test`
+  misreads 3000000000 as small, so the quiet-gain lowering was skipped.
+- PR 815 (#194): `audio-init-check.sh` exits 0 PASS, 1 FAIL, 2 refused, 3
+  INCONCLUSIVE, 4 NOT RESTORED (beats the others); SIGPIPE is trapped so the
+  restore still runs when the host's `timeout` kills adb.
 - `audio-init-check.sh` (`test-boot.sh audioinit <run>`): silent checks
   of the above, PASS/FAIL each. Opens no PCM, plays nothing: the order
   in the kernel log at boot, a forced cap-write failure (state
@@ -1414,7 +1572,7 @@ Measured on p1221c, awake over USB, with the DSP crashed on purpose
   reading the RX SoundWire master's registers through debugfs during playback.
 - All four freezes ended in a reset after about 20 s (WATCHDOG.md).
 
-This is what hit the owner's alarm on p1221a. Patches 0129-0135 removed the
+This is what hit the owner's alarm on p1221a. Patches 0129-0135 (0129-0134 are upstream in v7.4 and drop on the move, see KERNEL-74-MOVE.md; 0135 stays) removed the
 trigger at suspend (SENSORS.md), 0136 gives the clocks a valid attribute.
 
 ### Kernel fix: no freeze (patches 0137-0142)
@@ -1522,3 +1680,1430 @@ Built and reviewed, **not yet tested on the phone**.
 - A real suspend and a real alarm with these kernel patches.
 - Light and proximity sensors after a restart, headphones, other hardware
   variants.
+- Speaker protection after a restart: the cs35l41 firmware controls
+  (`CAL_*`) don't come back on the new card, so the gate ends in
+  `calfail`. Cause and kernel draft 0250: "After an ADSP restart: the
+  amp firmware controls don't come back" under "Amp protection
+  firmware" below (#366).
+
+## BT SCO (#233)
+
+Call audio to a Bluetooth headset as SCO over HCI with a software datapath:
+the stack moves PCM between the Bluetooth audio HAL and `HCI_SCO` packets on
+the UART. No kernel driver, no slimbus/btfm (route B in
+`research/bt-sco-233.md`). Product changes are edit-only, **not built and not
+run on the phone yet**.
+
+What changed (`mainline/android/device/motorola/amogus_doha_mainline/`):
+- `device.mk`: `bluetooth.sco.managed_by_audio=true` (declared in
+  `system/libsysprop/srcs/android/sysprop/BluetoothProperties.sysprop`;
+  `AudioDeviceBroker` ANDs it with the aconfig flag
+  `android.media.audio.scoManagedByAudio`, ENABLED in the 24.0 release
+  configs) and `bluetooth.hfp.software_datapath.enabled=true` (read in
+  `packages/modules/Bluetooth/system/bta/ag/bta_ag_sco.cc`). Both are
+  needed: the second alone offers LC3-SWB with no data path (BLUETOOTH.md).
+- `rootdir/audio/bluetooth_audio_policy_configuration_7_0.xml`: a local
+  copy of AOSP's Bluetooth policy plus `BT SCO`, `BT SCO Headset`,
+  `BT SCO Car Kit` sinks, `BT SCO Headset Mic` source, mix ports
+  `sco output` and `sco input`, and routes. `device.mk` installs it in place
+  of the frameworks/av file. Rates 8000/16000/32000 mono: the HAL's
+  `DevicePortProxy.cpp` resamples to a fixed 32 kHz and accepts those three.
+- The HAL needs nothing new: `BluetoothAudioProviderFactory.cpp` already
+  serves `HFP_SOFTWARE_ENCODING/DECODING_DATAPATH` (`HfpSoftwareAudioProvider.cpp`)
+  and the example audio HAL's bluetooth module has `setScoConfig`/`setHfpConfig`.
+- `bt-profile-check.sh` and `container-build.sh` used to fail when the
+  software datapath property was set; they now require both properties and
+  the SCO ports.
+
+Test steps (from the research file):
+0. No peer: after the build, `bt-profile-check.sh` (properties, `dumpsys
+   media.audio_policy` shows the BT SCO ports), `dumpsys
+   android.hardware.bluetooth.audio` lists the HFP software sessions. Rerun
+   the BLUETOOTH.md regression (`test-boot.sh bt`) and an A2DP smoke: the
+   policy file is now ours, so media routing could regress.
+1. Host dongle as peer (BlueZ container as in `boot8-152adv`, a small
+   script as HFP-HF over RFCOMM, then a SCO socket): pair and connect HFP,
+   trigger SCO on the phone (test app: `AudioManager.setCommunicationDevice`
+   on BT SCO plus an `AudioTrack` with `USAGE_VOICE_COMMUNICATION`), with
+   `persist.bluetooth.btsnooplogmode=full`. Evidence: HCI 0x0428 (Enhanced
+   Setup Synchronous Connection) with data path 0, Synchronous Connection
+   Complete status 0, H4 type 3 packets both ways, a tone (FFT) on the
+   dongle. mSBC needs `BT_VOICE_TRANSPARENT` on the dongle's socket.
+2. Owner, real HFP headset: speak and listen, both directions audible
+   (stop condition of the ticket). The negotiated codec is in the snoop log
+   (`AT+BCS`).
+
+Peer script for step 1: `mainline/android/bt/hfp-hf-peer.py` (stdlib only; `selftest`
+runs over a socketpair, `run` is the real RFCOMM/SCO mode) does the HFP-HF
+handshake and prints SCO bytes per direction. Not run on hardware yet (backlog 705).
+
+Snoop check (`mainline/android/btsnoop-sco-check.py`, stdlib only): the owner
+enables the HCI snoop log (Developer options, "Enable Bluetooth HCI snoop log:
+Enabled", or `persist.bluetooth.btsnooplogmode=full`), toggles Bluetooth, runs
+the headset test, then `adb pull /data/misc/bluetooth/logs/btsnoop_hci.log`
+(some builds keep it in `/data/misc/bluetooth/logs/btsnoop_hci.log.last` after
+a toggle). Run `btsnoop-sco-check.py --expect-hci-path btsnoop_hci.log`. It
+prints the 0x043D input/output data path (or 0x0428 voice setting), the
+Synchronous Connection Complete (0x2C) status, link type and handle, and
+counts H4 type 3 packets per direction on that handle. FAIL lines: data path
+!= 0 (needs `--expect-hci-path`; a 0x0428 also fails then), non-zero complete
+status, no SCO data in either direction. Also recognised: Accept
+Synchronous Connection Request 0x0429 and Enhanced Accept 0x043E (incoming
+calls). Exit status: 0 pass, 1 any FAIL (or unreadable file), 2 usage error,
+3 no FAIL but SCO data uncountable (datalink 1001).
+`btsnoop-sco-check.py selftest` checks the verdicts on synthetic logs.
+
+### Scripted run brief, host dongle as headset (no owner, #233)
+
+Audit 2026-12-24 (`owner-claims-2026-12-24.md` item 22): the headset step
+does not need the owner for the HCI-level proof. The host plays the
+headset; the owner stays optional for a real headset (speech, both
+directions audible), which the dongle cannot judge. Edit-only brief, not
+run.
+
+Host facts (read-only look, 2026-12-24): `hci0` is a USB adapter, `13d3:3571`
+"Bluetooth Radio" (Realtek, `btusb`+`btrtl`, interface 1 has the isochronous
+endpoints), rfkill not blocked. Kernel has `CONFIG_BT_BREDR=y`, so SCO
+sockets exist; `rfcomm` is a module (`modprobe rfcomm` in the container).
+`bluetooth.service` is inactive and the host has no BlueZ userland
+(`hciconfig`, `btmon`, `bluetoothctl`, `sdptool` are all missing), so run
+it in a privileged Debian 12 container with BlueZ as `boot8-152adv` did
+(BLUETOOTH.md). **Not verified: that this dongle accepts eSCO.** The
+features bits are root-only (debugfs); step H2 reads them and the run
+stops there if the eSCO bit is missing (then a different dongle or a real
+headset is the only peer: that is the owner's or a purchase).
+
+Web check of the eSCO doubt (2026-12-24, backlog 952): `13d3:3571` is a
+Realtek RTW8852B Wi-Fi/Bluetooth combo's BT part (IMC Networks vendor
+strings), added to `btusb` by Larry Finger in 2023 (commit `069f5342`,
+"Add device 13d3:3571 to device tables", [mirror](https://lab.nexedi.com/kirr/linux/-/commit/069f534247bb6db4f8c2c2ea8e9155abf495c37e),
+[thread](https://lore.kernel.org/all/20230323174604.30088-1-Larry.Finger@lwfinger.net/T/)).
+Our v7.4 tree's `drivers/bluetooth/btusb_main.c:620` lists it as
+`BTUSB_REALTEK | BTUSB_WIDEBAND_SPEECH`: that flag exists for mSBC over
+transparent-data eSCO, and no quirk (`BTUSB_WRONG_SCO_MTU`, scofix) disables
+SCO or eSCO for it. So the kernel treats it as eSCO capable; this is an inference, not a measurement. No
+linux-hardware.org probe or `hciconfig` feature dump for this exact ID turned
+up, so the bit itself is still unread: [oemdrivers](https://oemdrivers.com/devid/usb-vid_13d3-pid_3571)
+only lists the ID. A sibling needing an ALT-6 quirk for eSCO is the
+RTL8852BE-VT ([patch](https://lkml.rescloud.iu.edu/2507.0/00447.html)), not
+this ID; one Arch report with this ID logs "Failed to read codec capabilities
+(-22)" ([thread](https://bbs.archlinux.org/viewtopic.php?id=293326)), so
+check the USB ALT settings (`lsusb -v`: interface 1 should list several alt
+settings) as well as the bit.
+
+Measured 2026-12-24 on the host, in a privileged Debian 12 container
+(`hciconfig hci0 up; hciconfig hci0 features; hciconfig hci0 down`, hci0
+left down as found): features page 0 is `0xff 0xff 0xff 0xfe 0xdb 0xfd
+0x7b 0x87` and lists `<SCO link>`, `<transparent SCO>`, `<extended SCO>`,
+`<EV4 packets>`, `<EV5 packets>`, `<EDR eSCO 2 Mbps>`, `<EDR eSCO 3 Mbps>`
+and `<3-slot EDR eSCO>`; SCO MTU 255:12. So the eSCO bit is set: the H1
+stop condition doesn't apply. Expect CVSD, and mSBC is possible (transparent
+SCO is there); H2 stays the proof that audio actually flows.
+
+Reading the bits without root on the host: not possible (HCI raw sockets and
+`btmgmt` need CAP_NET_ADMIN, debugfs is root). Use the privileged Debian 12
+container the brief already uses: `btmgmt info` and `hciconfig -a` (the
+`Features:` line: LMP byte 3 bit 7 = eSCO EV3, byte 4 bits 5/6 = EV4/EV5;
+it also prints the decoded names),
+or `btmon` while `hciconfig hci0 reset` runs (shows Read Local Supported
+Features). `lsusb -v -d 13d3:3571` needs no root for the alt settings.
+
+Preconditions:
+- Image with the stack and the #233 properties (the `device.mk` above: both
+  properties), the BT profiles of #199, an
+  `-adbkey` build, and `androidboot.slot_suffix=_b
+  androidboot.doha.timeout=1200` in the boot.img command line (the
+  bring-up timer; same size as the m7a-199c run: boot ~3 min, pairing
+  ~2, SCO ~2, collection ~3, so 1200 s leaves 2x margin).
+  `test-boot.sh run` refuses an image without the timer.
+- `hfp-hf-peer.py selftest` and `btsnoop-sco-check.py selftest` pass on the
+  host first; PR #863 (hardened peer) merged.
+- Test unit `<test-unit>` on the cable, the data-plan SIM or none; mobile data off
+  (CLAUDE.md rule). Himax unit untouched.
+- Nothing else uses `hci0` on the host (it is inactive today).
+
+Commands (host unless marked):
+```
+H1  docker run -d --name bt-peer --privileged --net=host -v /dev:/dev \
+      -v ~/doha_android:/src:ro debian:12 sleep 1800   # 1800 s dead-man
+    docker exec bt-peer sh -c 'apt-get update -qq && apt-get install -y -qq bluez python3 rfkill kmod'
+    docker exec bt-peer sh -c 'modprobe rfcomm; bluetoothd & sleep 2; hciconfig hci0 up'
+H2  docker exec bt-peer hciconfig -a hci0 | tee features.txt   # needs "eSCO link" in Features
+    -> no eSCO: stop, report "dongle cannot do eSCO", go to cleanup
+P1  phone: test-boot.sh run <imagedir> bt-sco-233-run1 super
+    adb root; setprop persist.bluetooth.btsnooplogmode full; toggle BT off/on
+    (cmd bluetooth_manager disable/enable); bt-profile-check.sh (needs the
+    SCO ports and both properties); svc data disable, svc power stayon usb
+H3  docker exec bt-peer bluetoothctl: agent NoInputNoOutput, default-agent,
+    discoverable on, pairable on        # the dongle is the headset
+P2  phone: start discovery from Settings' "Pair new device" via
+    `am start -a android.settings.BLUETOOTH_PAIRING_SETTINGS`, then
+    `uiautomator dump` and `input tap` on the dongle's entry and on
+    the "Pair" button of the dialog (text match, not coordinates).
+    NOTE: the dongle's name must be unique (`bluetoothctl system-alias doha-hf-peer`).
+    Dialog not reachable by uiautomator: the only owner action (one tap).
+H4  docker exec bt-peer sdptool browse <phone addr> | grep -B2 -A8 Handsfree
+    # AG RFCOMM channel (the script's default is 7)
+P3  phone: Test app or `am start`-driven helper:
+    setCommunicationDevice(BT SCO) + AudioTrack USAGE_VOICE_COMMUNICATION
+    (sine 1 kHz) for 15 s. If no helper exists yet, writing it is part of
+    the PR that follows this brief.
+H5  python3 -I /src/mainline/android/bt/hfp-hf-peer.py run <phone addr> \
+      --channel <N> --sco-seconds 10 [--codec]   # CVSD first, then --codec (mSBC)
+```
+Run order is H5 first (it connects HFP and waits for the AG's SCO), then P3
+within its 30 s handshake deadline; start both from one driver script with
+the phone command backgrounded.
+
+Checks, all from files (no listening):
+- `hfp-hf-peer.py` prints `sco rx_bytes=N ... tx_bytes=N` with both
+  non-zero, exit 0. rx is the phone's audio frames counted at the host.
+  Expected rx for 10 s: CVSD 16000 B/s (8 kHz, 16 bit) allowing for
+  dropped packets, mSBC about 4000 B/s of 60-byte frames; fail below 50 %.
+- A tone check on the rx bytes is optional: the peer can write the raw
+  stream to a file (add before relying on it) and FFT it for 1 kHz.
+- Codec negotiated: `AT+BCS=<1|2>` in the peer's output and in the snoop
+  log (1 CVSD, 2 mSBC); with `--codec` the AG must pick 2.
+- `adb pull /data/misc/bluetooth/logs/btsnoop_hci.log*` then
+  `btsnoop-sco-check.py --expect-hci-path btsnoop_hci.log`: PASS needs 0x043D
+  data path 0 (or 0x0428), Synchronous Connection Complete status 0,
+  H4 SCO packets in both directions. Exit 3 (datalink 1001) is not a pass:
+  then the peer's byte counts decide and the finding is noted.
+- Phone side: `logcat -b all` has no `FATAL`/`Abort` from the Bluetooth
+  stack, audioserver or the audio HAL; dmesg has no `hci0` timeout lines.
+
+Abort rule: any command above not finishing in its own `timeout`
+(H1-H4 60 s each, P2 90 s, H5 45 s, P3 30 s) or a failed check before
+H5 ends the run with no retry loop: collect logs once, clean up, report.
+A stack crash, a phone that leaves adb, or the container's 1800 s
+dead-man ends it the same way; the bring-up timer reboots the phone to
+LineageOS on its own. A negative H5 (rx or tx zero, data path != 0)
+is a result, not a reason to retry: it is the "firmware refuses HCI SCO"
+risk below, which goes to the owner (route B is not started without them).
+
+Cleanup, always (also after an abort): `bluetoothctl remove <phone addr>`
+on the host; on the phone `cmd bluetooth_manager disable`, then drop the bond
+(`test-boot.sh back` and a wipe do it: the unit holds no user data) and
+reset `persist.bluetooth.btsnooplogmode` to its default;
+host `docker rm -f bt-peer` (returns `hci0` to the
+host). Save logs to `~/doha/mainline/logs/bt-sco-233-run1/`, and scrub
+the phone's and the dongle's BD addresses from anything that is
+committed.
+
+What still needs the owner: only the ticket's stop condition (a real
+headset, speak and listen), plus the pairing tap if P2's automation fails.
+The scripted run proves the HCI path (setup, codec, frames); it cannot
+say whether the sound is good.
+
+Open risks: WCN3950 firmware may keep SCO on PCM/slimbus and refuse HCI data
+path (shown by the snoop in step 1; then a vendor route command or route B);
+mSBC over HCI; LC3-SWB is advertised with the datapath property (bound it with
+the stack's codec config if the controller can't); `USAGE_VOICE_COMMUNICATION`
+capture routing on a policy without voice is untested. Modem call audio is a
+separate gate (calls tickets #240/#268); the BT leg is testable alone.
+
+## Amp protection firmware (#366, desk research 2026-12-21)
+
+Desk work only: nothing was loaded on the phone, no adb. The firmware
+itself is proprietary (Cirrus Logic tuning from Lenovo/Motorola): it stays
+out of the repo, out of `doha-mainline` and out of any GitHub sync, like
+the other firmware (`FIRMWARE.md`).
+
+### What exists on disk (read only)
+
+Vendor tree `~/android/doha-24.0/vendor/motorola/amogus/proprietary/vendor/firmware/`
+(the stock vendor image's files; `extract.sh` already stages them under
+their stock names, `stage-firmware.sh` leaves them out of the images):
+
+| File | Bytes | What it is |
+|---|---|---|
+| `cs35l41-dsp1-prot.wmfw` | 32876 | HALO "CSPL" protection firmware, built 25 Jul 2019. Header: magic `WMFW`, core 4 (`WMFW_HALO`), format 3: accepted by `cs_dsp_halo_validate_version`. One file for both amps. |
+| `cs35l41-dsp1-{spk,rcv}-prot.bin` | 4260 each | `WMDR` coefficient files, one per amp (they differ), tuning project "SophiaPlus ... PilotTone2400" (Lenovo path strings). This is the speaker model/limits. |
+| `cs35l41-dsp1-{spk,rcv}-cali.bin` | 1020 each | `WMDR` coefficients from the "DVT2_tuning_20191028" project (`spk-new-cali.bin`): the tuning for stock's calibration mode, loaded together with `prot.wmfw`. A default, not a per-phone result. |
+| `cs35l41-dsp1-diag.wmfw` | 31360 | Diagnostic firmware (F0 / impedance measurement: it plays test tones). |
+
+The firmware exports these controls (strings in `prot.wmfw`):
+`CSPL_ENABLE`, `CSPL_STATE`, `CSPL_ERRORNO`, `CSPL_CAL_R`,
+`CSPL_CAL_AMBIENT`, `CSPL_CAL_STATUS`, `CSPL_CAL_CHECKSUM`,
+`CSPL_CAL_SET_STATUS`, `CSPL_CAL_R_SELECTED`, `CSPL_CHANNEL_BALANCE`,
+`CSPL_REDUCE_POWER`, `CSPL_SPK_OUTPUT_POWER`, `CSPL_TEMPERATURE`,
+`CSPL_OVERSIGHT_GAIN`, `CSPL_ATTENUATION`, plus `DIAG_F0*` and a logger.
+Mainline's calibration layer (`cs-amp-lib.c`, used by `cs35l41_hda`)
+asks for exactly `CAL_R`, `CAL_AMBIENT`, `CAL_STATUS`, `CAL_CHECKSUM`
+(checksum = `CAL_R` + 1), so the stock firmware matches it.
+
+Downstream used three states per amp (`trinket-doha-audio-overlay.dtsi`):
+protection = `prot.wmfw` + `*-prot.bin`, calibration = `prot.wmfw` +
+`*-cali.bin`, diagnostic = `diag.wmfw`. Only "protection" is wanted.
+The cali and diag states are for the factory: do not load either.
+
+### Per-phone calibration: where it is stored
+
+Stock keeps the result of the factory calibration in the persist
+partition, `/mnt/vendor/persist/factory/audio/` (not in `/data`, so a
+wipe keeps it): `spk_cal_r`, `spk_f0`, `spk_ambient`, `rcv_cal_r`,
+`rcv_f0`, `rcv_ambient`. Each is a tiny text file with a decimal number
+and no newline (`cal_r`: 4 to 5 digits, `f0`: 3, `ambient`: 2, the
+ambient temperature in degrees C). Checked in the test unit's
+sha256-verified `persist.img` backup with `debugfs` (read only); all six
+files exist, dated 2020 from Motorola's factory line. Values are per
+phone and not quoted here. The unit of `cal_r` is unknown (assumption:
+the raw integer the firmware's `CAL_R` control takes, as in Cirrus'
+Android code; mainline's `cal_data.calR` is also a raw u16).
+The files carry no checksum. Not checked on other units: the files
+could be missing on a phone whose factory calibration was skipped.
+
+How it gets to the DSP on mainline: the ASoC `cs35l41.c` in our tree
+(v7.4) does **not** call `cs_amp_write_cal_coeffs()`; only the HDA
+and cs35l56 drivers do. Options, simplest first:
+1. Userspace after the firmware has loaded: write `CAL_R`, `CAL_AMBIENT`,
+   `CAL_STATUS`=1 and `CAL_CHECKSUM`=`CAL_R`+1 through the ALSA controls
+   `wm_adsp` creates for the firmware ("SPK DSP1 Protection cd CAL_R" and
+   so on; exact names to be read from `amixer controls` on the phone, and
+   whether these are visible controls is unconfirmed, they may be hidden).
+   Per amp: `spk_*` to the SPK-prefixed amp (0x41), `rcv_*` to the RCV
+   one (0x40).
+2. A small kernel patch that reads the values from DT or a
+   `request_firmware` text file and calls `cs_amp_write_cal_coeffs()`
+   after boot. Heavier, better if option 1's controls are hidden.
+Without calibration the firmware runs on the tuning's default
+resistance and temperature: protection still works but is less exact
+(assumption; the safe direction is not known, so test low).
+
+### What the mainline driver needs
+
+- Config: `FW_CS_DSP`, `SND_SOC_WM_ADSP`, `SND_SOC_CS35L41(_I2C)` are
+  already `=y` in the current image config. Nothing to add.
+- DT: nothing to add. `cirrus,subsystem-id = "doha"` is set on both amps,
+  and `sound-name-prefix` is "SPK" / "RCV". `cs35l41_dsp_init()` sets
+  firmware type 9 (`spk-prot`, "Protection"), part `cs35l41`, DSP name
+  `dsp1`, so `wm_adsp_request_firmware_files()` asks for, in order (all
+  lower case, under `cirrus/`):
+  1. `cs35l41-dsp1-spk-prot-doha-spk.wmfw` (SPK amp) /
+     `...-doha-rcv.wmfw` (RCV amp); if absent
+  2. `cs35l41-dsp1-spk-prot-doha.wmfw` (the fallback used here: one wmfw
+     for both amps);
+  and for the coefficients `cs35l41-dsp1-spk-prot-doha-spk.bin` /
+  `-doha-rcv.bin` (with a wmfw that has no suffix, the suffixed `.bin`
+  is tried first, then the unsuffixed one). The names in the "Not done
+  yet" list above are therefore right. Install mapping (done at image
+  or `extract.sh` time, never committed):
+
+  | Stock file | Install as |
+  |---|---|
+  | `cs35l41-dsp1-prot.wmfw` | `cirrus/cs35l41-dsp1-spk-prot-doha.wmfw` |
+  | `cs35l41-dsp1-spk-prot.bin` | `cirrus/cs35l41-dsp1-spk-prot-doha-spk.bin` |
+  | `cs35l41-dsp1-rcv-prot.bin` | `cirrus/cs35l41-dsp1-spk-prot-doha-rcv.bin` |
+  | `*-cali.bin`, `diag.wmfw` | not installed |
+- The files are found by the normal firmware search path: in the
+  initramfs `/lib/firmware/cirrus/`, in Android `/vendor/firmware/cirrus/`
+  if the kernel's firmware path covers it (the ADSP already loads from
+  `/vendor/firmware/...`, so it does). The DSP is booted by DAPM when the
+  "DSP1" widget powers up (stream start or the `DSP1 Preload Switch`),
+  not at probe, so a late-mounted `/vendor` is fine. Check the load in
+  `dmesg` ("cs35l41 ... DSP1: ...wmfw: format 3", algorithm list).
+- If a file is missing the load fails with "Failed to request firmware"
+  and the DSP stays off: `PCM Source` must stay on `ASP`, and then the
+  existing gain cap (#194) is the only protection, exactly as today.
+  Because `doha-audio-init` sets the cap first and only then the route,
+  a missing or bad firmware changes nothing. The test below must keep
+  that order.
+- Risk to code: the DSP must be running before `SPK PCM Source` is set
+  to `DSP`. With `PCM Source` = `DSP` and a dead DSP the speaker gets
+  silence at best (assumption). Selecting DSP while it is not
+  running is a state to avoid, not one to test.
+
+### Phone test plan (not run; owner present, low volume, short)
+
+Rules for every step: owner next to the phone, hand on the volume rail
+of the host (`mixer` values, not the speaker), nothing louder than the
+current capped level (`SPK Digital PCM Volume` 769, analog 10 as set by
+`doha-audio-init`), each tone at most 3 s, at most 1 kHz and not at a
+sweep, and stop at the first surprise (rattle, distortion, heat, a
+`CSPL_ERRORNO` that is not 0). No `diag.wmfw`, no `cali.bin`, no
+calibration run, no raising of the cap in this ticket's first session.
+
+0. Before: image with the three files staged under the install names
+   above (host side, `stage-firmware.sh` change), the cap in
+   `doha-audio-init` unchanged, firmware **not yet** requested (route
+   off). Record `dmesg` of both amps and `amixer -c Motorolad... controls`
+   for the "DSP1" and "CAL" controls.
+1. Load only, no sound: `DSP1 Preload Switch` on for the earpiece amp
+   (RCV, lower risk: the earpiece cannot be driven loud). Check
+   `dmesg` for the wmfw format line and no error. Read `CSPL_STATE`,
+   `CSPL_ERRORNO`. Then the same for the SPK amp. Still no audio.
+2. Calibration: write the six persist values as in "Per-phone
+   calibration" (option 1) and read `CAL_R`, `CAL_STATUS`,
+   `CAL_CHECKSUM` back. If the controls are hidden: stop, patch (option 2)
+   in a later session.
+3. Prove protection runs, quietly: with `PCM Source` still `ASP`, play
+   the existing 3 s quiet tone through the unchanged route and read
+   `CSPL_STATE`, `CSPL_TEMPERATURE` and `CSPL_SPK_OUTPUT_POWER`; the
+   firmware monitors V and I even when it is not in the path. Compare
+   the monitor with the existing raw counts (#194).
+4. Select DSP: only if 1 to 3 were clean, set `SPK PCM Source` = `DSP`
+   and play the same quiet tone for 3 s. Watch `CSPL_ERRORNO` and the
+   output. Back to `ASP` right after.
+5. Show that protection acts: this is the part that needs thought and
+   the owner's decision. A safe way is not known yet. Candidates:
+   read `CSPL_REDUCE_POWER` / `CSPL_ATTENUATION` while playing at the
+   capped level (they stay at 0 dB when nothing needs limiting, so
+   that proves nothing); or lower the firmware's own limits through the
+   control it exposes for thresholds and see attenuation rise at a
+   quiet level (needs the control list from step 0). Raising the volume
+   to make it limit is NOT an option.
+6. Fallback test (also required by the ticket): rename one file away in
+   the image (or use a build without them), reboot, check that
+   "Failed to request firmware" is logged, `PCM Source` stays `ASP`,
+   the cap is set and read back, and the route works as today.
+   Also a truncated `.bin` (wrong size) to see that a bad file fails to
+   load and leaves the amp on `ASP`.
+7. Only then, in a later session: whether to raise the cap, in steps of
+   at most 3 dB with the owner listening, each step re-read from
+   `CSPL_*`. Not part of the first session.
+
+Needs from the owner: a slot with the phone, the images (staging change
+and the three files in the build; no images go to the helper), a decision
+on step 5's method, and permission to touch `doha-audio-init`'s order
+only if the test shows it must change. Not testable on other variants.
+
+
+### Exact load sequence from the driver code (#366, desk, 2026-12-22)
+
+Read from our kernel branch `rebase-74-all` (`cs35l41.c`, `wm_adsp.c`,
+`cs_dsp.c`, `cs-amp-lib.c`). Nothing run on the phone; no firmware copied
+here, files are named by path only.
+
+**1. File names asked for.** `wm_adsp_request_firmware_file()` builds
+`cirrus/<part>-<dsp>-<fw>-<system>-<prefix>.<ext>` and then lower-cases it
+and turns every character that is not alphanumeric or `.` into `-`.
+For doha: part `cs35l41`, dsp `dsp1`, fw `spk-prot` (type 9), system
+`doha`, prefix `SPK` or `RCV` (the component `sound-name-prefix`). Order
+of tries per amp (first hit wins):
+1. `cirrus/cs35l41-dsp1-spk-prot-doha-spk.wmfw` (RCV: `-rcv.wmfw`);
+2. not found: `cirrus/cs35l41-dsp1-spk-prot-doha.wmfw`.
+Then the `.bin`: `...-doha-spk.bin` / `...-doha-rcv.bin`; if the wmfw
+was the unsuffixed fallback, the unsuffixed `...-doha.bin` is tried after
+the suffixed one (if the wmfw had a suffix, only the suffixed `.bin`).
+Last resorts if no system-name file exists: `<name>.wmfw` in the firmware
+root, then `cirrus/cs35l41-dsp1-spk-prot.wmfw` (+ `.bin`): this one is the
+stock name of the *`.wmfw`* only, so stock's unsuffixed `.bin` names must
+not be left lying around under `cirrus/`. A `.bin` is optional for the
+loader (`bin_mandatory` is not set): a missing tuning bin loads the bare
+firmware with its default tuning, which is not the speaker model. So the
+staging must fail the build if either `.bin` is absent. Same install table
+as above. Search path: `/vendor/firmware/` (kernel firmware path), also
+`/lib/firmware/` in the initramfs.
+
+**2. System name.** `cs35l41_get_system_name()`: with no ACPI device it
+reads the DT string property `cirrus,subsystem-id` (already `"doha"` on
+both amps) into `dsp.system_name`; log line `Subsystem ID: doha`. There is
+no `firmware-name` / `cirrus,dsp-name` DT property in this driver version
+(`fwf_name`/`fwf_suffix` stay unset, so the DSP name `dsp1` and the
+`SPK`/`RCV` prefix are fixed). No DT change needed.
+
+**3. Order at runtime.** Probe: `cs35l41_dsp_init()` sets part, fw type 9,
+`toggle_preload`, `wm_halo_init()`, routes DSP RX5/6/7/8 sources (VPMON
+for the internal boost, VBSTMON, then monitor sources). No firmware file is
+read at probe. Load happens in DAPM:
+1. `DSP1 Preload Switch` on (or the first stream with the DSP in the
+   path) powers the `DSP1` widget: `PRE_PMU` runs `wm_adsp_early_event()`:
+   request the files above, `cs_dsp_power_up()` = enable memory and
+   core, `cs_dsp_load` (wmfw), `setup_algs`, `cs_dsp_load_coeff` (bin),
+   create/cache the controls. dmesg `DSP1: ... format 3`, algorithm list.
+2. The DSP controls only exist after step 1, so calibration can only be
+   written after it (see 4), before the core runs.
+3. Audio start: `cs35l41_dsp_audio_ev` `POST_PMU` calls `wm_adsp_event()`
+   -> `cs_dsp_run()`, then reads `CS35L41_DSP_MBOX_2`; status must be
+   RUNNING or PAUSED, else `Firmware status is invalid` and the stream
+   fails. That register read is the first proof the DSP is alive.
+4. Only then `PCM Source` = `DSP` has data: `DSP1` is the DAPM source
+   for the class-H input; on a dead DSP the speaker gets nothing.
+On a failed request `wm_adsp_early_event()` returns an error, the DSP
+stays off, and `PCM Source` = `ASP` plays as today.
+
+**4. Calibration values and where they come from.** Mainline's only
+source is x86 EFI (`CirrusSmartAmpCalibrationData` and vendor variants via
+`cs_amp_get_efi_calibration_data()`), and only the HDA driver calls it;
+the ASoC `cs35l41.c` calls nothing from `cs-amp-lib`, and doha has no EFI.
+So on DT nothing applies the values today. Write set, as
+`cs_amp_write_cal_coeffs()` does it, order fixed:
+`CAL_AMBIENT` (s8, degrees C), `CAL_R` (u16, raw), `CAL_STATUS` (1 =
+calibrated), `CAL_CHECKSUM` = `CAL_R` + 1. All four are in firmware
+algorithm 0xCD (205), XM memory (type 5). Stock supplies the numbers from
+the persist `factory/audio/{spk,rcv}_{cal_r,ambient}` text files (read
+only, see above; `*_f0` is informational, not written). Downstream's
+audio HAL reads them at boot; the factory tool (not us) writes them, and
+we never write persist. ALSA names (HALO, wmfw v3, from `wm_adsp`'s
+`"%s %.12s %x"` + prefix + subname): `SPK DSP1 Protection cd CAL_R`,
+`... cd CAL_AMBIENT`, `... cd CAL_STATUS`, `... cd CAL_CHECKSUM`, and
+`RCV ...` for the earpiece. Caveats: firmware controls flagged SYS are not
+exposed at all, and ones flagged volatile are only writable while the
+core runs (the `ctl->flags` checks in `cs_dsp_coeff_write_ctrl`). So
+`CAL_*` may have to be written after `cs_dsp_run()`, i.e. with a stream
+open. Read the control list first (`amixer -c <card> controls | grep -i
+' cd '`). If `CAL_*` are not exposed: kernel patch, after
+`cs_dsp_power_up` call `cs_amp_write_cal_coeffs()` with values from a
+small `request_firmware` text file (generated host-side from persist at
+staging, not committed).
+Other exposed controls: `SPK DSP1 Preload Switch`, `SPK PCM Source`
+(`ASP`/`DSP`), `SPK DSP1 Protection cd CSPL_*` (state, errorno,
+temperature, output power, attenuation; the ones not SYS), and the
+firmware-selection control `SPK DSP1 Firmware` (only "Protection" here).
+
+**5. Fallback "gain cap" test plan** (extends step 6 above; stays at a few
+percent volume, 3 s, owner present, speaker never loud):
+- A (no files): image without the three files: expect `Failed to request
+  firmware` x2 (SPK, RCV), `PCM Source` = `ASP`, cap read back equal to
+  `doha-audio-init`'s, quiet 3 s tone plays as today.
+- B (bin missing, wmfw present): the loader accepts it, so this case is
+  the dangerous one. Expect the build to refuse it; on the phone do not
+  select `DSP`. Check dmesg for the missing `.bin` line only.
+- C (truncated `.bin`): load fails, DSP stays off, `ASP` plays as today.
+- D (all present, no calibration written): `CSPL_STATE`/`ERRORNO` read,
+  keep `ASP`, quiet tone, compare `CSPL_TEMPERATURE` with the board
+  temperature.
+- E (all present and calibrated): as D, then `DSP` for a 3 s quiet tone,
+  back to `ASP`.
+Cap rule throughout: `doha-audio-init` sets the cap before any route, and
+no step here raises it; only after A to E pass and the owner agrees, raise
+by at most 3 dB at a time.
+
+### Userspace part in the image (#366, desk, 2026-12-22)
+
+`doha_spk_prot.sh` (vendor/bin) and `doha_spk_prot.rc` (vendor/etc/init), domain
+`doha_spk_prot` in `doha_helpers.te`. Written at the desk, nothing run on the
+phone, no firmware in the repo. Host test: `mainline/android/spk-prot-selftest.sh`
+(33 checks: firmware complete or missing, calibration valid, bad checksum,
+missing, out of range, cap not verified, unwritable `CAL_*`).
+
+- `check` at post-fs-data: both amps need wmfw and bin in
+  `/vendor/firmware/cirrus/` by the loader's rules in step 1 (suffixed wmfw
+  takes only the suffixed bin); stock-named `cs35l41-dsp1-spk-prot.*` there
+  counts as an error. A miss is logged at error level (tag `doha-spk-prot`) and
+  `vendor.doha.audio.spkprot` = `nofw`.
+- `apply` when `vendor.doha.audio.mixer` becomes `ok` (not on `setups`:
+  doha-audio-init bumps that before it sets the state), so also after an ADSP
+  restart, with persist mounted read only for the run (the same
+  `vendor.doha.ro.persist=1` gate and `context=` mount as the sensors; without
+  the flag nothing is applied, and `check` says so). It reads
+  `factory/audio/{spk,rcv}_{cal_r,ambient}`, needs both amps valid
+  (CAL_R 1000..65535, ambient 0..60, digits only; the files have no checksum, so
+  CAL_CHECKSUM = CAL_R+1 is computed, and an optional `<amp>_cal_checksum`
+  file must equal it), then per amp: `DSP1 Preload Switch` 1 and `CAL_AMBIENT`,
+  `CAL_R`, `CAL_STATUS` 1, `CAL_CHECKSUM`, each read back.
+- Safe option on any refusal (`nofw`, `nocard`, `nocap`, `nocal`, `badcal`,
+  `calfail`): `PCM Source` ASP and `DSP1 Preload Switch` 0 for SPK and RCV,
+  so the amps run without the DSP under doha-audio-init's cap. Chosen
+  because a bin-less load is the one failure the driver doesn't report, and
+  because ASP is today's tested path. The script never touches the cap
+  controls and never selects `DSP`; that stays the manual step E below.
+  Fail-closed (#366): each DSP-off write is tried twice. If `PCM Source` ASP
+  is still refused, the speaker route (`PRI_MI2S_RX Audio Mixer MultiMedia2`
+  0, the control doha-audio-init turns off on a failed cap) is switched off
+  and the state is `dspon` (unsafe, not just `calfail`); a refused Preload 0
+  alone stays `calfail` plus a warning (Source ASP, DSP bypassed). Re-enabling
+  the route is doha-audio-init's job on its next mixer=ok run. With
+  `ready` the firmware is loaded and calibrated but `PCM Source` is still ASP,
+  so the HAL's first playback cannot reach the DSP before the calibration.
+- Added after review: `nomount` (init's persist mount failed, logged apart
+  from `nocal`); the umount is tried three times with `postcheck` (1 s wait,
+  error log if still mounted) in between; every failed `tinymix` call is
+  logged with control and exit code, and a control that doesn't exist is an
+  `ERROR`. `vendor.doha.audio.spkprot` has its own type
+  (`vendor_doha_spkprot_prop`), so the domain can't set the mixer gate
+  `vendor_doha_audio_prop`. `audio_device:chr_file rw` stays: the 24.0 policy
+  labels all of `/dev/snd/*` `audio_device`, no narrower type for `controlC*`.
+- **`CAL_STATUS` = 1 means "calibration done, valid"** (#366). The kernel
+  never interprets it for the CS35L41: `cs_amp_write_cal_coeffs()` writes
+  the caller's value (`cs-amp-lib.c:155`), `cs35l41_hda.c:406-414`
+  only writes the data it fetched from EFI (`:453`). The meaning comes from the
+  sister chip's same flow: `CS35L56_CAL_STATUS_SUCCESS` = 1
+  (`cs35l56.h:299`, 3 = out of range, `:300`), polled in
+  `cs35l56-shared.c:1052-1056`. Not proven for the CS35L41 by source; the
+  phone's dmesg (p1223d-1) shows 1 written and read back and the
+  protection firmware completing. The script refuses (`calfail`) unless
+  the value reads back.
+- Assumptions to check: the persist audio files are readable by user
+  `system` (it runs as system, group audio, like the sensors' prep); the RCV
+  amp's controls are named `RCV ...` as for SPK; `CAL_*` are writable with the
+  core stopped (else `calfail`, see step 4's kernel-patch option).
+
+**Verify on the phone (owner present, volume at 5 to 10 percent, 3 s tones at
+most, nothing loud).** Needs an image built with the product's
+four `PRODUCT_COPY_FILES` lines (device.mk, 2026-12-22): they install the
+vendor tree's `cs35l41-dsp1-prot.wmfw` as `-doha-spk.wmfw` and `-doha-rcv.wmfw`
+and the two tuning bins as `-doha-{spk,rcv}.bin` under
+`/vendor/firmware/cirrus/`. Not built or run yet. (The initramfs images still
+leave cs35l41 out; this is for the Android product.)
+1. Without the files (case A): `adb logcat -d -s doha-spk-prot` shows the
+   `ERROR` lines, `getprop vendor.doha.audio.spkprot` = `nofw`,
+   `tinymix -D 0 'SPK PCM Source'` = ASP, the cap reads as doha-audio-init's
+   (`SPK Analog PCM Volume` 10, `SPK Digital PCM Volume` 769), a quiet tone plays
+   as before.
+2. With the files and persist valid: `spkprot` = `ready`; `dmesg | grep -i
+   'cs35l41\|DSP1'` shows the firmware loaded, no `Failed to request`;
+   `tinymix -D 0 | grep ' cd '` lists the controls; read `CAL_R`, `CAL_STATUS` (1),
+   `CAL_CHECKSUM` (`CAL_R`+1) for SPK and RCV, and compare `CAL_R` and
+   `CAL_AMBIENT` with the persist.img backup's files read with `debugfs` (persist is
+   unmounted again after the run).
+3. Bad data: not tested on the phone (no write to persist); the host test
+   covers it.
+4. Only then step E of the gain cap plan: `tinymix -D 0 'SPK PCM Source'
+   DSP`, one 3 s tone at 5 percent, `CSPL_STATE`/`CSPL_ERRORNO` read, back to
+   ASP. Any `Firmware status is invalid` in dmesg: back to ASP at once.
+
+#### Enabling steps and expected dmesg (device.mk install, desk, 2026-12-22)
+
+Nothing loads at probe: `cs35l41_dsp_init()` only sets up the DSP, and the
+files are requested in `wm_adsp_early_event()` when DAPM powers `DSP1` (the
+`DSP1 Preload Switch` or a stream with the DSP in the path). Nothing in the
+audio HAL's mixer paths or in `doha-audio-init` sets either control; only
+`doha_spk_prot.sh apply` does (Preload Switch, after the gain cap is
+verified, with persist mounted read only), and it leaves `PCM Source` on ASP.
+The `DSP1 Firmware` control has the single choice "Protection": no
+selection needed. So the enabling sequence is the existing one: boot,
+`vendor.doha.audio.mixer=ok`, `apply` runs by itself, then the manual step
+(owner present, 5 to 10 percent volume, 3 s tones) `tinymix -D 0 'SPK PCM
+Source' DSP`, and back to `ASP` afterwards. Until protection is proven,
+tests stay at a few percent volume under the existing gain cap.
+Expected `dmesg` per amp on Preload (RCV first in the plan): the wm_adsp
+lines `cs35l41 0-004x: DSP1: Firmware version: 3`, `DSP1: ...-doha-spk.wmfw:
+Fw ... ` / the algorithm list, then the `.bin` coefficient load line, and no
+`Failed to request firmware` or `Direct firmware load ... failed`. (The exact
+wording is from the driver source, not from a run; a missing bin shows only
+as one failed `-doha-<amp>.bin` request, which `doha_spk_prot.sh check`
+reports as `nofw`.) On the first stream: no `Firmware status is invalid`.
+SELinux: `/vendor/firmware` files are `vendor_file`, readable by the kernel
+loader; no new label is needed (the AW8695 and touch files use the same
+directory with no file_contexts entry).
+
+### Why p1222e ended in `calfail` and silent logs (#366, desk, 2026-12-22)
+
+Run: `~/doha/mainline/logs/p1222e-a/` (dmesg-late, logcat) and `p1222e-run/step6.txt`.
+Read from the kernel at v7.4 (`sound/soc/codecs/wm_adsp.c`, `cs35l41.c`) and the script.
+
+**Cause 1 (calfail, `DSP1 Preload Switch` Off, no RCV load): the firmware loads
+asynchronously, the script wrote the CAL controls at once.**
+- `cs35l41_dsp_preload_ev()` (cs35l41.c:184) calls `wm_adsp_early_event()`, which only does
+  `queue_work(system_dfl_wq, &dsp->boot_work)` (wm_adsp.c:1072). The Preload write returns
+  immediately; `wm_adsp_power_up()` runs later and cs_dsp creates the `... DSP1 Protection cd
+  CAL_*` ALSA controls while parsing the wmfw.
+- dmesg-late.txt: `apply` started 28.604 and init says it finished 28.657 (53 ms); the first
+  load line (`cs35l41 1-0041: DSP1: ...-doha-spk.wmfw: format 3`) is at 28.777, the bin at 29.51.
+  So the CAL writes ran 100 to 800 ms before the controls existed (the firmware was still
+  loading, or not even started).
+- `write_cal SPK spk && write_cal RCV rcv`: the SPK write failed, `&&` skipped RCV, so RCV's
+  Preload was never set (no RCV load line), and `dsp_off` then wrote Preload 0 and PCM Source
+  ASP on both amps: `calfail`, Preload Off, exactly the observed end state. The SPK firmware
+  that did load was the queued work running after `dsp_off`'s power-down.
+- Fix (doha_spk_prot.sh, selftest 50/50): switch BOTH amps on first, then per amp wait up to
+  10 s for the `CAL_R` control (`tinymix -v` succeeds), then write and read back. A control
+  that never appears logs its name and gives `calfail` as before.
+- Unverified on the phone: the control's exact name (`SPK DSP1 Protection cd CAL_R` is from
+  the earlier desk reading; the new log line prints the `tinymix controls | grep CAL`
+  command to check) and whether CAL_STATUS=1 is accepted. If the wait times out with the
+  firmware loaded, list the controls; that is then candidate 2 (name or prefix differs).
+
+**Cause 2 (candidate, silent logs): `log -t` from an init `exec` never reached logcat.**
+No pid 656 (check) or 801 (apply) line in `logcat -b all`, no avc from `doha_spk_prot`,
+although every failure path of the script logs. `doha_usb_bind` (an init service, same
+toybox_vendor `log`) does reach logcat (p1215f), and the helpers run from `exec` that do show
+up (doha_battery, doha-adbwifi, doha-audio-init) all write `/dev/kmsg` (pid 0 lines in
+`logcat -b kernel` and dmesg). The mechanism was not found from logs alone; the script now
+writes both (`log` and `/dev/kmsg`; the domain gets `kmsg_device:chr_file w_file_perms`), so
+the next run shows the lines in dmesg whatever the reason. Read them there:
+`dmesg | grep doha-spk-prot`.
+
+### Why p1223b still ended in `calfail` (#366, desk, 2026-12-22)
+
+Logs `~/doha/mainline/logs/p1223b/` (dmesg-late.txt, tinymix.txt, logcat.txt); tinyalsa
+source `external/tinyalsa/tinymix.c` of the 24.0 tree; kernel `cs-amp-lib.c` read only.
+
+- **apply ran.** `vendor.doha.audio.mixer=ok && vendor.doha.ro.persist=1` fired at 31.53 s,
+  persist mounted read only (EXT4 mmcblk0p46 at 31.56), `exec 22 ... apply` pid 809 ran
+  31.63 to 34.67 s and exited 1. Both amps loaded firmware meanwhile (SPK bin 32.49, RCV bin
+  33.78), so the wait from the p1222e fix worked. The first umount succeeded (34.705); the
+  two retries then fail with EINVAL (nothing mounted), harmless noise.
+- **Cause of `calfail`: tinymix's BYTES handling.** The `CAL_*` controls are 4-byte BYTES
+  controls holding one big-endian DSP word (`cs_amp_write_cal_coeff()` does `cpu_to_be32()`).
+  tinymix takes one argument per byte (0..255), and after a successful byte write
+  `tinymix_set_value()` still returns ENOENT, so tinymix exits 2. The script wrote
+  `CAL_AMBIENT 28` = byte 0 only (`1c 00 00 00`, i.e. 0x1c000000), saw exit 2, called it a
+  failure: `write_cal SPK` failed, `&&` skipped RCV, `dsp_off` set Preload 0 on both. Had
+  the exit code been 0, `CAL_R` (> 255) would have been refused with exit 1, and the
+  read-back compared ` 1c 00 00 00` with `28` anyway.
+- **The byte-order difference** is not two writers disagreeing: SPK `1c 00 00 00` is the
+  script's one-byte write; RCV `00 00 00 17` (23, big-endian) was never written by anyone (no
+  kernel code writes CAL_* on a DT system), it is the firmware's default (0x00000017 is in
+  both stock tuning bins).
+- **Cause of the silent logs: DAC on /dev/kmsg.** First-stage init makes `/dev/kmsg` 0600
+  root:root; the script runs as uid system (`exec - system audio`), so `echo > /dev/kmsg`
+  got EACCES (a DAC refusal, hence no avc) and `2>/dev/null` hid it. The helpers whose lines
+  do show run as root (doha_battery) or use `stdio_to_kmsg`, which opens `/dev/kmsg_debug`
+  (0622 on debuggable builds; doha-audio-init). logcat is no evidence either way: its main
+  buffer holds nothing older than 13:17:34.9 (after apply), while the system buffer keeps
+  boot-time entries, so the `log -t` lines rolled out during first boot.
+- **Fix (branch calfail2-366, selftest 66/66 in dash and bash):** `setword` writes the four
+  big-endian bytes, ignores tinymix's exit code, reads the word back (`tinymix -v`, last two
+  hex digits per byte since a byte >= 0x80 prints as ffffffXX) and compares; each CAL_*
+  is read back right after its write, still in cs_amp order. `kmsg()` writes
+  `/dev/kmsg_debug`, then `/dev/kmsg` (only existing nodes); sepolicy gets
+  `kmsg_debug_device:chr_file w_file_perms`. The fake tinymix in the selftest now behaves
+  like the real one on BYTES controls.
+- Left after this run: SPK's cs_dsp cache holds 0x1c000000 for CAL_AMBIENT until the next
+  apply rewrites it (the DSP is not in the path, PCM Source ASP). CAL_STATUS=1 is still
+  unverified.
+- **Next phone check:** `getprop vendor.doha.audio.spkprot` (expect `ready`);
+  `dmesg | grep doha-spk-prot` (per amp a "CAL_AMBIENT t, CAL_R r, ... written and read back"
+  line, or the line naming the control that read back wrong); `tinymix -D 0 -v '<P> DSP1
+  Protection cd CAL_<X>'` for P in SPK RCV, X in AMBIENT R STATUS CHECKSUM (big-endian words
+  matching persist's values, CHECKSUM = R+1); both Preload Switch On, both PCM Source ASP;
+  `dmesg | grep -i 'cs35l41.*\(err\|fail\)'` for a DSP refusal of CAL_STATUS=1. Nothing in
+  the check plays sound.
+
+### CAL write: what the DSP does with it (#366, desk, 2026-12-22)
+
+Question after p1223c: the script wrote and read back `CAL_R` (SPK 0x246a, RCV
+0x28f3), `CAL_CHECKSUM` (R+1), `CAL_AMBIENT` 0x1c, `CAL_STATUS` 1, and
+`dmesg | grep -i 'cs35l41.*\(err\|fail\)'` was empty. Does the protection
+firmware accept that? Sources are the GPL kernel only (tree
+`~/android/doha-mainline-kernel`, branch p1223b); no firmware read for this.
+The firmware's own logic is not in any open source, so the verdict below is
+what the kernel can prove, and what it cannot.
+
+**What the kernel does with a CAL write (all proven by source)**
+- `cs_amp_write_cal_coeffs()` writes four 32-bit words, in this order:
+  AMBIENT, R, STATUS, CHECKSUM (`cs-amp-lib.c:147,151,155,159`). Each word
+  goes through `cs_amp_write_cal_coeff()` as `cpu_to_be32(val)`
+  (`cs-amp-lib.c:80,94`), so a control holds one big-endian word.
+- The value is not touched by any validation in the kernel: no range check on
+  R, no check that CHECKSUM matches (`cs-amp-lib.c:133-163`). The checksum
+  rule is the caller's: **CHECKSUM = CAL_R + 1**, literally `data->calR + 1`
+  (`cs-amp-lib.c:159`). It is not R + STATUS (that is also R + 1 only because
+  STATUS is 1; upstream writes R + 1 whatever STATUS is).
+- Types of the source struct: `calAmbient` s8, `calStatus` u8, `calR` u16
+  (`cs-amp-lib.h:15-20`). So upstream's valid R is 0..65535 and AMBIENT is a
+  signed byte in degrees C (read back as `(s8)val`, `cs-amp-lib.c:183`).
+  0x1c = 28 degrees C is a plausible room temperature. Our R values (4 and
+  5 digits, not quoted) fit u16.
+- Write path in `cs_dsp`: `cs_dsp_coeff_write_ctrl()` (`cs_dsp.c:809-843`)
+  returns -EPERM for a non-writeable control, -EINVAL if too long, and always
+  updates the control's cache (`ctl->set = 1`). Only if the control is enabled
+  **and the core is running** does it touch DSP memory
+  (`cs_dsp.c:837`, `ctl->enabled && dsp->running && !dsp->hibernating`).
+  With the core stopped, the value sits in the cache and is pushed to DSP
+  memory by `cs_dsp_coeff_sync_controls()` (`cs_dsp.c:997-1010`) from
+  `cs_dsp_run()` (`cs_dsp.c:2938`). So our write/read-back proves only that
+  the cache took the value (reads come from the cache while the core is
+  stopped). The DSP has not seen it until the first `DSP1 Preload`/stream run.
+- The upstream flow for CS35L41 (HDA driver, the only caller) does the same
+  as ours: `cs_dsp_power_up()` then `cs35l41_hda_apply_calibration()`
+  (`cs35l41_hda.c:593-598`), i.e. writes with the core stopped, to the cache,
+  with the same four names in algorithm 205 (0xCD), XM
+  (`cs35l41_hda.c:30-35,67-74`). That is the same layout as the control list
+  of our firmware (`... DSP1 Protection cd CAL_*`). Source of the values there
+  is EFI (`cs35l41_hda.c:444-465`); `calStatus` comes from that EFI record
+  unmodified, the driver never writes a constant. The only place the kernel
+  defines a status value is CS35L56: `CS35L56_CAL_STATUS_SUCCESS` = 1,
+  `..._OUT_OF_RANGE` = 3 (`include/sound/cs35l56.h:299-300`), used in its
+  calibration poll (`cs35l56-shared.c:1048-1066`, which waits for CAL_STATUS
+  to become 1 and reports 3 as -ERANGE). So for CS35L56 firmware, STATUS 1 =
+  "calibration done, valid" and 3 = "result out of range", and the status word
+  is **written by the firmware** after a calibration run. For CS35L41 the
+  kernel carries no constant at all.
+
+**What the firmware does (not provable from the kernel)**
+- Nothing in the kernel says the CS35L41 protection firmware validates
+  CHECKSUM, or what it does on a mismatch. By analogy with the CS35L56 flow
+  and from the name, the DSP most likely loads R/AMBIENT as the speaker's
+  calibrated voice-coil resistance only if STATUS says "calibrated" and
+  CHECKSUM == R + 1, and otherwise uses the defaults compiled into the
+  tuning (`.bin`). The RCV default CAL_AMBIENT 0x17 (23 C) seen in p1223b is
+  such a default. This is inference, not source.
+- Nothing in the kernel reads a rejection. The cs35l41 ASoC driver calls no
+  `cs-amp-lib` function and never reads `CSPL_ERRORNO`; the only firmware
+  status it checks is the mailbox (`cs35l41-lib.c:1455-1500`: `CSPL error
+  detected` for status 0xffffffff/0x00ffffff, and then only for mailbox
+  commands, not for CAL). So the empty `cs35l41.*err|fail` grep in p1223c
+  rules out a kernel-visible error (cs_dsp write error, mailbox error) and
+  nothing more. A silent firmware-side rejection (CAL ignored, defaults kept)
+  would show no dmesg line.
+
+**Verdict on "does the DSP reject CAL_STATUS=1":** unproven, but no sign of it
+and the write is what upstream does with a successful CS35L41 calibration
+record (status is whatever the factory run stored, and on the CS35L56 sibling
+success is 1). Our persist has no status file, so 1 is a reasoned guess. The
+checksum rule is certain; R and AMBIENT are in the types' range. Nothing of
+ours looks wrong: both R values and AMBIENT 28 are plausible, CHECKSUM = R+1
+reads back right. The earlier byte-0 write (0x1c000000, SPK AMBIENT) was a
+tinymix artefact (see the p1223b section); it was only in the cache with the
+DSP not running, and p1223c's apply rewrote it as 0x0000001c, so it is not a
+concern. One real gap: the values are in the cache only. A later `DSP1
+Preload` cycle reloads the firmware (`cs_dsp_power_up`); whether the cache
+survives a reload is by `ctl->set` (the control keeps `set` in the list), so
+check that the value is still there after the next load, not only after apply.
+
+**Readable on the next image (all exist as ALSA controls in the p1223b
+tinymix dump, `SPK`/`RCV DSP1 Protection cd <name>`, 4-byte BYTES):**
+1. `CSPL_ERRORNO` (should stay 0) and `CSPL_STATE` after the DSP has run
+   (needs a run: select `PCM Source` DSP quietly, or any stream with Preload
+   On; at the desk we know only that the controls exist).
+2. `CAL_SET_STATUS` and `CAL_R_SELECTED`: names suggest "which calibration
+   source the firmware picked" (default vs. set) and the R it actually uses.
+   If `CAL_R_SELECTED` = 0x246a / 0x28f3 after the run, the DSP took our CAL;
+   if it shows the firmware default, it rejected it (bad status or checksum).
+   Meaning not documented: confirm by first reading them on a reload without
+   our write (baseline), then with it.
+3. `CAL_STATUS` after the run: if the firmware rewrites it (e.g. to 0 or 3),
+   it judged our data. Still 1 = untouched or accepted.
+4. dmesg: `cs35l41.*\(err\|fail\)` (kernel errors only), and
+   `CSPL Error Detected` (mailbox).
+Keep the cap in place and the volume low for any run with the DSP selected.
+
+### Is the amp temperature readable? (#366, desk, 2026-12-23)
+
+Answer: yes, through one ALSA control per amp, not through hwmon or a
+driver register.
+- hwmon: none. The mainline `cs35l41` driver has no hwmon code
+  (`grep -i hwmon` over `cs35l41.c`, `cs35l41-lib.c`, `include/sound/cs35l41.h`
+  finds nothing; `drivers/hwmon` has no CS35L41 driver). Downstream
+  (`~/android/doha-kernel/sound/soc/codecs/cs35l41-tables.c:61-62,178-180`)
+  only lists the same DTEMP registers.
+- Chip register: the driver touches `CS35L41_DTEMP_WARN_THLD` 0x4220,
+  `DTEMP_CFG` 0x4224, `DTEMP_EN` 0x4308 (`include/sound/cs35l41.h:75-77`;
+  readable `cs35l41-lib.c:129-131`, `DTEMP_EN` volatile at :391) but never
+  reads a temperature value from them; the header names no result field.
+  The driver also routes the temperature monitor to the DSP input RX7
+  (`cs35l41.c:1140-1141`, `CS35L41_INPUT_SRC_TEMPMON` 0x3A,
+  `cs35l41.h:652`; `TEMPMON` supply `cs35l41.c:568`, widgets :562, :574).
+  Over-temperature only shows as the WARN/ERR interrupt (`cs35l41.c:432-440`).
+- DSP firmware control: `prot.wmfw` exports `CSPL_TEMPERATURE` (strings in
+  the firmware, see above), and `wm_adsp` exposes it as BYTE, 4 bytes:
+  `SPK DSP1 Protection cd CSPL_TEMPERATURE` and the `RCV` twin, present in
+  the p1223b tinymix dump
+  (`~/doha/mainline/logs/p1223b/tinymix.txt`: control 1826 on line 1840, `RCV` control 1871 on line 1891). The stock dump
+  has it too (`m224-stock/tinymix-a.txt`, as `DSP1X protection`).
+- Needs: the DSP running (a stream with Preload on, or the amp in use).
+  `cs_dsp_coeff_read_ctrl()` (`drivers/firmware/cirrus/cs_dsp.c:927-937`):
+  a volatile control reads DSP memory only while the DSP runs, else it
+  returns -EPERM. A non-volatile control returns the cache, and refreshes
+  it from DSP memory only when `!ctl->flags` and the DSP runs (:933); with
+  the DSP stopped it returns the stale cache (0 before the first run), no
+  error. The control's flags are in the wmfw and not checked at the desk,
+  so read it while a tone plays (`spkprot-play-check.sh` does). Firmware controls
+  flagged SYS would not be exposed at all, but this one is listed.
+- Safe to read: yes. The ALSA getter `wm_coeff_get`
+  (`sound/soc/codecs/wm_adsp.c:466-475`) only calls
+  `cs_dsp_coeff_lock_and_read_ctrl`: a read of DSP memory under the power
+  lock, no register write, no state change. Do not write the control, and do
+  not use the SYS/CAL write path for this.
+- Unknown: the unit and format of the 4-byte value (probably a fixed-point
+  degrees C, unverified: compare with the board temperature, plan D at
+  :1903). `spkprot-play-check.sh go` prints the raw bytes for both amps.
+  Web check (#366, 2026-12-25): not settled. No public source mentions
+  `CSPL_TEMPERATURE`: searches of the web, GitHub, kernel.org and lore
+  find only the Cirrus product page ("thermal and excursion limits"),
+  generic speaker-temperature patents and `CSPL_MBOX_*` mailbox enums.
+  Mainline v7.4 never touches it (`grep CSPL_TEMPERATURE sound/` empty). The wmfw
+  of `doha-spk` only names the control (`CSPL_TEMPERATURE` and its
+  `CSPL_CSPL_TEMPERATURE` alias, next to `CSPL_ERRORNO` and
+  `CSPL_OVERSIGHT_GAIN`); no description, unit or type text, and no
+  degree/Q-format wording anywhere in it. The only sourced neighbour:
+  `CAL_AMBIENT` is `s8 calAmbient` in whole degrees C
+  (`include/sound/cs-amp-lib.h:18`), which does not tell the format of
+  the estimate. Decode kept honest: `spkprot-play-check.sh go` now prints,
+  per amp, the 4 hex bytes read as little-endian and as big-endian
+  integer (selftest `go_temp_decode`: `1c 00 00 00` gives `LE=28
+  BE=469762048`); compare against the board temperature to pick the order
+  and scale. Needs the phone run (plan D) to settle.
+
+### p1223d-1: speaker protection on an enforcing image (#366, 2026-12-22)
+
+Run `p1223d-1` (enforcing, `ro.boot.selinux=enforcing`, with PR 478): no
+`doha-spk-prot` denial. The domain-denial count in `avc.out` is 0; the only
+two denials are from the `shell` test harness (`dmesg` syslog_read, `ip`
+net_data_file search), not product bugs. dmesg
+(`~/doha/mainline/logs/p1223d-1/dmesg.txt`):
+
+```
+[   28.296778] doha-spk-prot: protection firmware complete for both amps
+[   35.521227] doha-spk-prot: SPK: CAL_AMBIENT 28, CAL_R <r>, CAL_STATUS 1, CAL_CHECKSUM <r+1> written and read back
+[   35.853758] doha-spk-prot: RCV: CAL_AMBIENT 28, CAL_R <r>, CAL_STATUS 1, CAL_CHECKSUM <r+1> written and read back
+[   35.889545] doha-spk-prot: calibration written and verified for both amps (PCM Source unchanged)
+```
+
+`vendor.doha.audio.spkprot` was `ready` (as read on the phone, #366 comment
+14591; the property is not in the saved `getprop.txt`). Nothing was played in
+this run.
+
+Still open: what the DSP does with the CAL during playback. That needs one
+quiet tone through `spkprot-play-check.sh` (#520), which needs the owner's GO.
+
+### After an ADSP restart: the amp firmware controls don't come back (#366, desk, 2026-12-24)
+
+Seen in `p1228-1` (#254 comment 20507, PR 896 comment 20556; logs
+`~/doha/mainline/logs/p1228-1/`): at boot the cs35l41 DSP1 firmware
+loads (`dmesg-after-audioinit.txt` 28.09 SPK, 29.39 RCV) and the
+gate writes the calibration. After `test-boot.sh audioinit` crashed
+the ADSP (209.41) the card registers again (213.51), the gate writes
+"DSP1 Preload Switch" 1, and `SPK DSP1 Protection cd CAL_R` never
+appears (224.40, state `calfail`); the kernel log has no cs35l41
+firmware load up to 266 s. Code references below are to the v7.4
+tree `~/android/doha-mainline-kernel-p1227k`.
+
+**Cause (from the code, settled on paper, not yet measured).** The
+amps' DSP state and their firmware controls live in the cs35l41 I2C
+device, which the ADSP restart doesn't touch; only the sound card is
+torn down and rebuilt. Step by step:
+
+1. The q6afe, q6asm and q6adm DAI/routing components are children of the
+   APR services (`devm_of_platform_populate`, q6afe.c:2132,
+   q6asm.c:1660, q6adm.c:582). The services go away with the ADSP,
+   their components unregister, and `snd_soc_del_component_unlocked()`
+   unbinds the card (soc-core.c:2264-2275). The card binds again when
+   the components come back (soc-core.c:2349).
+2. Unbinding runs `soc_cleanup_card_resources()` (soc-core.c:1623):
+   `snd_card_disconnect_sync`, the DAPM shutdown, each component's
+   `remove`, then `snd_card_free` (:1657), which frees **every control
+   on the card**, the firmware's `CAL_*` controls included.
+3. The cs35l41 `remove` is only `wm_adsp2_component_remove()`
+   (cs35l41.c:949-954 -> wm_adsp.c), which clears debugfs and
+   `dsp->component`. It doesn't power the DSP down and doesn't reset
+   `dsp->preloaded`, and it can't drop cs_dsp's control list. The amp
+   keeps its firmware: `cs_dsp.booted` stays true.
+4. On the new card `wm_adsp2_component_probe()` disables the
+   "DSP1 Preload" pin on the fresh DAPM widgets; nothing else.
+5. The gate's `Preload Switch 1` write: `wm_adsp2_preloader_put()`
+   returns 0 at once because `dsp->preloaded` is already 1
+   (wm_adsp.c:995). Even if it went on, `cs35l41_dsp_preload_ev()`
+   skips the load when `booted` is set (cs35l41.c:193). So no load and
+   no dmesg line, which matches the log.
+6. The deeper problem: the `CAL_*` ALSA controls are added only by
+   `wm_adsp_control_add()` (wm_adsp.c:587, via `wm_adsp_ctl_work`
+   :543-585), which cs_dsp calls only when it **creates** a control
+   (`cs_dsp_create_control()`, cs_dsp.c:1044-1101). On a reload it
+   finds each control already in `ctl_list`, sets `enabled` and returns
+   before `control_add` (cs_dsp.c:1053-1063). `cs_dsp_power_down()`
+   only disables controls (:2866-2885); only `cs_dsp_remove()` (driver
+   unbind) frees them (:3103-3111).
+
+So the hypothesis in PR 896 ("Preload still On, so writing 1 queues
+nothing") is right about the load but not enough: **writing Preload 0
+then 1 would reload the firmware and still not bring `CAL_R` back.**
+The 0 write powers the DSP down (`cs35l41_dsp_preload_ev` PRE_PMD with
+`preloaded` 0 -> `wm_adsp_power_down`), the 1 write loads it again, and
+cs_dsp re-enables its old controls without adding them to the new card.
+That is also what the gate's own fallback did in `p1228-1`: on
+`calfail`, `dsp_off` wrote Preload 0 (hence "Preload Off" afterwards),
+which unloaded the still-good firmware.
+
+Side note: until that Preload 0 the amps were still protected in the
+kernel's sense. The firmware stayed loaded, and the calibration written
+at boot sits in the cs_dsp cache (`ctl->set`), which
+`cs_dsp_coeff_sync_controls()` writes back to the DSP on each run
+(cs_dsp.c:997-1012). Only userspace's view (the controls) was gone,
+so the gate couldn't verify it and rightly refused.
+
+No upstream report or fix found. Background: in the HDA cs35l41 driver
+Richard Fitzgerald noted that the amp driver "doesn't clean up the
+cs_dsp instance in its unbind()", so controls are not cleaned up
+([LKML, 2024-05-03](https://lkml.iu.edu/hypermail/linux/kernel/2405.0/03000.html));
+cs35l56's ASoC `component_remove` powers its DSP down
+(`cs35l56.c:1598-1618`), which doesn't help here either (point 6).
+Charles Keepax (Cirrus) described the wm_adsp practice as disabling the
+controls when the firmware is unloaded, not removing them, and why
+their creation runs from a work item
+([LKML, 2022-05-30](https://lkml.iu.edu/hypermail/linux/kernel/2205.3/05851.html));
+that disable-only rule is what bites after a card rebind. Most Cirrus
+users have the DSP and the card on one device, where a card-only
+rebind doesn't happen; a Qualcomm ADSP restart is exactly that case.
+
+**Fix: kernel draft 0250** (`mainline/patches-draft/0250-ASoC-wm_adsp-add-the-firmware-controls-again-on-re-probe.patch`,
+untested on hardware). `wm_adsp2_component_probe()` schedules each
+existing control's add work again (a no-op on the first probe, when
+the list is empty), and `wm_adsp2_component_remove()` flushes
+`boot_work` and cancels that work, so it never runs against a removed
+component (not under `pwr_lock`: a control put holds the card's
+`controls_rwsem` while it waits for `pwr_lock`). After a restart the
+new card then has the same `SPK`/`RCV DSP1 Protection cd CAL_*`
+controls with the cached values, the firmware stays loaded, and the
+gate's existing steps work: Preload 1 is accepted as no change,
+`wait_cal` finds `CAL_R` (it appears a moment after the card,
+from a work item, well within its 10 s), `write_cal` writes and reads
+back. Checked: `git apply --check` on the p1227k tree, and
+`wm_adsp.c` compiles clean with the p1228k build flags (clang r596125,
+plus `-W`).
+
+A userspace-only fix would be to unbind and bind the cs35l41 I2C driver
+(`/sys/bus/i2c/drivers/cs35l41/{unbind,bind}`, `1-0040` and
+`1-0041`) after the card is back: `cs_dsp_remove()` frees the
+controls and the next Preload load creates them again. Not
+recommended: it resets both amps, needs a sepolicy rule for sysfs
+driver binding, and unbinds the card once more, which
+`doha-audio-init` sees as another restart.
+
+**Userspace after 0250** (doha_spk_prot.sh, owned by another branch,
+see the #366 backlog note): no Preload 0/1 dance. On an apply after a
+restart, read `<P> DSP1 Preload Switch` first; if it is On, log
+"firmware still loaded from before the restart" and go straight to
+`wait_cal`. If `CAL_R` is still missing then, log that the kernel
+lacks 0250 and keep the state `calfail` **without** `dsp_off`'s
+Preload 0 (PCM Source ASP alone keeps the DSP out of the path, and
+unloading gains nothing).
+
+**Phone check that settles it** (no tone, read only, an image without
+0250): right after the card re-registers and before the gate's
+fallback runs (within ~10 s of "registered again"), read
+`/sys/kernel/debug/asoc/*/cs35l41.1-0041/DSP1/booted` (expected `Y`)
+and `.../DSP1/controls` (expected to list `CAL_R`, enabled) while
+`tinymix -D 0 controls | grep -c 'DSP1 Protection'` prints 0.
+(debugfs may need `mount -t debugfs debugfs /sys/kernel/debug`
+first.) With 0250 in the image, the same ADSP restart should end in
+`vendor.doha.audio.spkprot` `ready` and a CAL_R read back.
+
+### Silent after the first sound: rev B0 can't hibernate (#366, patch 0265, 2026-12-26)
+
+With `SPK PCM Source` = `DSP` the speaker plays once after boot and is then
+silent until a reboot. dmesg has `Wake failed, re-enter hibernate: -42` five
+times, `Timed out waking device` and `Enable(1) failed: -110` for 1-0041.
+Mainline's runtime suspend puts an amp into hibernation 3 s after a stream,
+but only if its DSP runs. So the earpiece amp (ASP) never gets there.
+
+Seen in the logs:
+- Hibernation alone is enough, no suspend is needed. In
+  `~/doha/mainline/logs/p1232-drain-sleep2/sleep256/dmesg.txt` the first
+  stream starts at 1021.4 s, the wake fails at 1040.3 s, and the first
+  suspend of that boot is at 1095.3 s. `nosound-1226/` had a suspend in
+  between, which misled us at first.
+- Both amps are revision B0 in every doha log we have.
+
+From the sources:
+- Cirrus's own out-of-tree driver (Google's copy, link below) sets
+  `CS35L41_HIBERNATE_INCOMPATIBLE` for A0 and B0. Only B2 may hibernate, and
+  only with `cirrus,hibernate-enable` in the DT. Mainline has no such check.
+- Motorola's driver (`sound/soc/codecs/cs35l41.c` in our 4.14 kernel) knows
+  only A0 and B0. It has no hibernate commands (5 and 6) and no runtime PM:
+  between streams it pauses the firmware and clears `GLOBAL_EN`.
+- The firmware files in linux-firmware that laptops hibernate with are named
+  `halo_cspl_RAM_revB2_29.*`. Ours is v0.3.0 from July 2019.
+- `WAKESRC_CTL` (0x0088, then 0x0188) has no public description. By analogy
+  with the CS35L45 it holds the wake source, its polarity and an update bit.
+  Laptops use the same values for amps at 0x40 and 0x41, so the I2C address
+  is not the problem. The DT is fine too: with the internal boost
+  `cs35l41_safe_reset()` always allows hibernation.
+
+Not known: whether the chip or the old firmware is what fails. Both point to
+the same fix.
+
+Patch 0265 hibernates only revision B2. On doha the amp then idles as under
+the stock kernel: output stage and boost off, firmware paused. The extra idle
+current compared to hibernation is not measured.
+
+Not covered by 0265:
+- A failed wake on a B2 part still needs a reboot. A recovery would have to
+  reset the chip and load the firmware again. Stock's DT comment says that the
+  two amps' reset lines are shorted on the board and that GPIO 119 is unused,
+  so a hardware reset of one amp would also reset the other.
+- That the amps keep their registers during s2idle is only inferred: both
+  supplies are L9A, which the driver never switches off, and the reset GPIO is
+  not touched. The phone test below checks it.
+
+Workaround without 0265, as root after boot and before the first sound:
+`echo on > /sys/bus/i2c/devices/1-0041/power/control`. This blocks runtime
+suspend until the next reboot, also across a system suspend (the driver's
+system sleep callbacks only touch the IRQ). It doesn't revive an amp that is
+already silent. The idle state is the same as with 0265.
+
+Phone test, at a low volume: play a sound, wait 10 s, play again, screen off
+for 2 minutes with a suspend in dmesg, play again. All three must be heard,
+and dmesg must have no `Wake failed` and no `Enable(1) failed`.
+
+Sources: [Cirrus's driver in Google's tree](https://android.googlesource.com/kernel/google-modules/amplifiers/+/refs/heads/android-gs-shusky-udc-d1/cs35l41/cs35l41.c),
+[mainline's hibernate on runtime suspend](https://lkml.iu.edu/2602.3/01204.html),
+[Cirrus on what hibernation loses](https://lkml.iu.edu/2606.2/03599.html).
+
+## Headphone jack and headset microphone (#224)
+
+State 2026-12-26: p1243 has it and passes `jack-check.sh status` but for the
+bus that never slept (0277, below). **No plug has been tested in the jack
+yet.** Kernel patches 0266-0274 and 0277, audio HAL patch 0011,
+`doha-audio-init.sh`, the audio policy, one overlay value. The test is
+`mainline/android/jack-check.sh` plus a headset, below.
+
+### What was there and what was missing
+
+Already there since the built-in microphones (0122 and before): the WCD9370
+with its supplies, reset and MBHC thresholds in the device tree, both
+SoundWire buses, the RX, TX and VA macros, and the capture link that all WCD
+microphones share. Missing:
+
+| Part | What was missing | Now |
+|---|---|---|
+| Playback link | no `RX_CODEC_DMA_RX_0` link in the card | 0270, 0271; PCM **device 4** (MultiMedia4) |
+| Jack detection | nothing called the codec's `set_jack` | 0270, `qcom_snd_wcd_jack_setup` |
+| Jack detection on an idle phone | the TX bus stops its clock 3 s after the last use and the MBHC interrupt can't reach the CPU then | 0268, 0269: the codec pulls the data line, TLMM GPIO 107 as wake interrupt |
+| Call on headphones | the voice front end could only play on `PRI_MI2S_RX` | 0266 |
+| Framework | listened to the old `h2w` switch | `config_useDevInputEventForAudioJack=true`, as the regular build |
+| Audio policy and HAL | no wired devices | headset, headphones, line out, headset microphone; HAL 0011 |
+
+0267 fixes a wake interrupt that stays on if a resume fails, found while
+reading the same code. 0272-0274 fix faults in the upstream jack detection,
+found in the review of PR #1008 by reading, not seen on hardware:
+
+- 0272: plugging in or pulling plain headphones could switch off the clock of
+  a running built-in microphone (micbias off counted without an on).
+- 0273: after an ADSP restart with a plug in, neither the plug nor its removal
+  was reported.
+- 0274: removing the card while a plug was handled could deadlock, and a
+  button press just before it could run on freed memory. Upstream has the
+  button half as 5f702565496d ("cancel button long-press work on deinit",
+  November 2026); no fix for the rest was found in Linus's tree, ASoC
+  for-next or linux-next on 2026-12-26 (lore's search blocks scripts).
+
+### How it works
+
+- Detection: the codec's MBHC measures the plug with MIC BIAS2. Thresholds
+  are stock's (`~/android/doha-kernel`, facts from the device tree): buttons
+  88, 138, 237 and 500 mV, headset microphone 2.7 V, headphones 116 mV. The
+  kernel reports `SW_HEADPHONE_INSERT` and `SW_MICROPHONE_INSERT` on input
+  device "Motorola-doha Headset Jack", and the keys `KEY_MEDIA` (answer,
+  play), `KEY_VOICECOMMAND`, `KEY_VOLUMEUP`, `KEY_VOLUMEDOWN`.
+- Playback: MultiMedia4, RX macro RX0 (left) and RX1 (right), SoundWire,
+  HPHL and HPHR. `doha-audio-init.sh` sets the path once per card and reports
+  in `vendor.doha.audio.hph`: `ok`, `off` (a gain wasn't confirmed),
+  `error` (a path control failed) or `none` (kernel without the jack). In all
+  but `ok` the headphones have no route; the speaker doesn't depend on it.
+  It is `busy` during the setup, and `vendor.doha.audio.hph_card` says for
+  which sound card it is.
+- The HAL plays wired devices on device 4 and moves a running stream there
+  and back. Speaker and headphones can play together: Android does that for
+  a ringtone or an alarm.
+- The headset microphone is AMIC2 on ADC2, the same PCM device 0 as the
+  built-in one. The HAL switches the mixer before a capture opens.
+- A cellular call takes its port when it starts, so a plug, an unplug or the
+  speaker button during a call restarts the voice session: a short gap.
+  Headphones without a microphone keep the built-in one.
+- A call on headphones waits until their path is `ok` for the present card, up
+  to 10 s. If it isn't then, or the setup failed, the call goes to the
+  earpiece with the built-in microphone, and to the headphones once they work.
+
+### Why the SoundWire buses never slept (0277, 2026-12-26)
+
+First run on the phone (p1243): `jack-check.sh status` passed except for
+`TX SoundWire bus is 'active' when idle`. Both buses, both codec devices and
+the RX, TX and VA macros had been on since boot, with no PCM open.
+
+- **Cause**: `ADC1` was on. With nothing recording, `asoc/Motorola-doha` in
+  debugfs showed `audio-codec` at bias `On` with `AMIC1`, `ADC1`, `ADC1 REQ`,
+  `ADC1_MIXER` and `ADC1_OUTPUT` on, and the CS48L32's `MICBIAS1` and
+  `MICBIAS1A` with them; every other context was `Off`, or `Standby` for the
+  CS48L32. `doha-audio-init.sh` sets `ADC1_MIXER Switch` once at boot, and
+  `ADC1_OUTPUT` had no route in the device tree. DAPM takes such an output for
+  the end of a path, so the path counted as in use. DAPM holds a runtime PM
+  reference on the codec while its bias is on, and the codec's device links
+  hold both buses and the macros.
+- **Not from the jack patches**: p1221l lists the same five widgets while only
+  the speaker played (`07-audio.txt`), and p1221c had both buses active before
+  a speaker tone (`exp2-tone.txt`). It dates from the mixer setup of
+  2026-12-16 (049ea958). No older log was found with
+  the bus state on a phone that had been idle for a while.
+- **Suspend works with it**: p1232-drain-sleep2 counted 29 suspends and no
+  failure with the same mixer setup. It is not checked on p1243.
+- **Battery**: it costs power awake and asleep. Nothing in the chain has system
+  sleep callbacks, and the card has no `snd_soc_pm_ops`, so the ADC, its bias
+  and the clocks stay on in s2idle. That follows from the code; how much it
+  draws is **not measured**.
+- **Fix**: 0277 routes `ADC1_OUTPUT` to `TX SWR_INPUT0` and `ADC2_OUTPUT` to
+  `TX SWR_INPUT2`, as other boards do. The ADC is then on during a capture only.
+
+**0277 works** (p1244): both buses are suspended when idle and again after each
+recording. On p1243, `ADC1_MIXER Switch` 0 had put them to sleep and 1 woke
+them, which proved the cause. It had two side effects, below. And a plug is now
+seen only through the wake interrupt (0268, 0269), which has not been tested.
+
+### The thump at the start of a recording (0279, 2026-12-26)
+
+Since 0277 the microphone starts with the recording. All five recordings on
+p1244 had noise in the first 0.02 to 0.1 s and, 0.3 s in, a step to about -2000
+of 32768 that took a second to fade. Both causes are in `lpass-tx-macro.c`:
+
+- **Step**: bias and coupling capacitor settle with a time constant of about
+  0.3 s, over more than the ADC's full scale. The TX macro hides that with its
+  high-pass at 150 Hz, and goes to 4 Hz after 300 ms, too early. Checked with
+  numbers: the slope just before the change, put through a 4 Hz first-order
+  high-pass, gives the measured peak in all five.
+
+  | Recording | Predicted | Measured |
+  |---|---|---|
+  | first | -1902 at +92 ms | -1904 at +90 ms |
+  | second | -1701 at +92 ms | -1694 at +90 ms |
+  | r3 | -2158 at +92 ms | -2115 at +90 ms |
+  | r4 | -1520 at +96 ms | -1501 at +90 ms |
+  | r5 | -2074 at +90 ms | -2069 at +90 ms |
+
+  Applied to the same recordings, a change at 1 s leaves 70 to 120, at 1.5 s
+  up to 19, at 2 s 10 or less (the noise). 0279 waits 2 s. Until then sound
+  below 150 Hz is weaker, no words are lost.
+- **Noise**: the driver mutes the first 100 ms, but ASoC's `mute_stream` ends
+  that mute at once. None of the recordings has a silent start, so it never
+  worked. 0279 leaves the unmute to the delayed work. The start of a recording is
+  silent for about 0.1 s now; the ADC is overloaded for most of that time.
+
+4.14 has neither fault: no `mute_stream`, and it gives its 300 ms to the
+workqueue as jiffies, which is 1 s with our config (HZ=300) and 3 s with
+`trinket-perf_defconfig` (HZ=100). Upstream has both (master, 2026-12-26);
+`lpass-va-macro.c` has the same `mute_stream`, not used here.
+
+Calls go through the same path, so they have the same step. It should be less
+audible there, because speech codecs filter out the lowest frequencies; not
+measured.
+
+**0279 has not run on a phone.** Test: a recording of 4 s in a quiet room. The
+first 0.08 to 0.1 s is silent, then an offset of at most about 150 that fades, and
+no step at 0.3 s or at 2 s. Then a call: is the first word complete.
+
+### "link failed to connect" (0280, 2026-12-26)
+
+On p1244 the TX bus sometimes didn't start: `link status not disconnected` (wrong
+text, it means "not connected"), `link failed to connect`. It came back often:
+once a 1 s recording was all zeros and the next openings failed with -61, until
+the bus had rested for a minute.
+
+**Cause: our own patches 0268 and 0269.** They gave the bus a `default` and a
+`sleep` pin state, `sleep` handing its data pin (GPIO 107) to the wake interrupt.
+But ASoC selects states with those names for every component: `soc_pcm_clean()` in
+`soc-pcm.c` selects `sleep` when the last stream closes. The bus runs on for
+3 s after that, without its data line:
+
+- the codec doesn't hear that the clock is going to stop, so it is out of step
+  at the next start;
+- the wake interrupt is on while the bus runs, because its disable depth goes
+  wrong too, and it can wake the bus 0.2 ms after the stop. That explains "3 to 4 s
+  after a recording".
+
+Seen in a trace of runtime PM and the interrupts, and in `/sys/kernel/debug/gpio`:
+the pin goes to `func0` at the end of the recording, with the bus still `active`.
+
+Runs of 50 s on p1244, autosuspend 100 ms instead of 3 s, with gaps of 0 to 0.6 s
+after the bus was suspended and some without waiting for that:
+
+| Test | Rounds | Failed starts |
+|---|---|---|
+| wake-ups, no stream | 144 | 0 |
+| the same, pin set to GPIO just before the stop | 102 | 64 |
+| recordings of 1 s | 91 | 112 (more than one a round) |
+| recordings, pin set back at once at the end of each | 139 | 0 |
+| recordings, 3 s autosuspend as usual | 10 | 5, and **5 recordings all zeros** |
+| the same, pin set back at once | 16 | 0 |
+
+"At once" is a loop that writes the pin all the time. Set back once, some tens of
+ms after the end, it still failed in 1 of 41 recordings (2 failed starts). Logs:
+`~/doha/mainline/logs/swr224-1226/`.
+
+The pin was set through `pinmux-select` in debugfs. So wake-ups alone, the old
+`bus` test, could never show it.
+
+**Fix (0280)**: the states are called `bus-active` and `clock-stop`, which only the
+driver selects. In case the link still doesn't start, for any reason:
+
+- the driver resets the controller, up to three times, and sets up the devices
+  again, as after a DSP restart (`link did not start, resetting the controller`).
+  Only if that fails does it say `link failed to connect`; the resume fails then
+  and the next one starts with a reset;
+- a clock stop that fails no longer fails the suspend. Runtime PM keeps an error
+  from a suspend and refuses all later resumes; one from a resume it doesn't
+  keep in 7.4, unlike what was written here before;
+- the suspend doesn't wait for the interrupt thread any more, which could be
+  waiting for that suspend, and a resume that resets the controller leaves
+  alerts to that thread (both found by reading, not seen);
+- after a start that went wrong the wake interrupt stays off, because it could
+  wake the bus over and over. The driver starts the bus again after 5 s, then with
+  growing gaps up to a minute, until a start needs no reset. Until then a plug is
+  noticed late, but not lost. While the bus stays bad that costs power: about 60
+  starts an hour, each up to 3 s awake. The retries stop during suspend.
+
+**0280 on the phone (p1245, 2026-12-27, after a night of 126 suspends):** `jack-check.sh bus`
+PASS, 38 wake-ups and 11 recordings, 0 errors, 0 empty. The reset path (a bus that stays
+bad) has not been seen on a phone. `mainline/tests/swr-link-test.sh` runs the driver's
+functions, before and after the patch, on a model with injected faults. Whether
+a controller reset brings a real bus back is not proven. Test, nothing plugged in,
+no sound, 40 s:
+
+    adb push mainline/android/jack-check.sh /data/local/tmp/
+    adb shell sh /data/local/tmp/jack-check.sh bus
+
+It must PASS with 0 errors at the recordings. On p1244 it fails: 0 errors in 38
+wake-ups, 3 in 9 recordings. Then a
+plug after 10 s idle: the wake interrupt still has to work.
+
+`SWR bus clsh detected` comes at each start of the TX bus, also before 0277.
+4.14 logs the same condition. The driver then masks that interrupt until the next
+start; no effect on a recording was seen. `SWR read enable valid mismatch` was
+seen once (64.3 s) and is not explained.
+
+Sources: [lpass-tx-macro.c](https://raw.githubusercontent.com/torvalds/linux/master/sound/soc/codecs/lpass-tx-macro.c)
+and [qcom.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/soundwire/qcom.c)
+in Linus's tree; [runtime PM of the bus](https://lkml.iu.edu/2202.3/04746.html);
+[bus clash workaround](https://lkml.iu.edu/hypermail/linux/kernel/2305.3/02087.html);
+[clock stop on 1.3.0](https://lkml.iu.edu/hypermail/linux/kernel/2404.1/08833.html);
+[ASoC's pin states per component](https://lore.kernel.org/r/87mubqjqr9.wl-kuninori.morimoto.gx@renesas.com).
+Upstream's driver has no pin states, so it doesn't have this fault, but it doesn't
+recover from a failed start either. No report of this link error with a WCD937x
+was found.
+
+### "unbalanced disables for codec_1p2" at each wake (0281, 2026-12-27)
+
+At each wake from system sleep the kernel warned about `cs48l32_runtime_suspend`
+(84 times in 83 suspends in the part of the night log of 2026-12-26 that was left).
+It is old: `u195f-run2` has it too.
+
+**Cause.** cs48l32 has runtime PM callbacks but none for system sleep. The PM core
+turns "smart suspend" on for such a device (`power.no_pm_callbacks`), and
+`device_resume_noirq()` then marks it active without calling `runtime_resume()`.
+The codec was off, with its registers cache-only. After 100 ms the autosuspend turned
+VDD_D off a second time. A sound that starts within those 100 ms would find the codec
+off; that follows from the code, it was not heard or measured.
+
+**Fix (0281)**: an empty `prepare()`, so the PM core leaves the runtime status alone.
+Upstream has no fix for cs48l32 as far as a search on 2026-12-27 showed; cs42xx8 forces a runtime
+suspend at system sleep, which would also cut off a codec that is in use.
+
+**0281 has not run on a phone.** Test: a few suspends, then `dmesg | grep unbalanced`
+must be empty and a sound must still play.
+
+Sources: [the PM core commit](https://github.com/ctrliq/kernel-src-tree/commit/bca84a7b93fdc744d79d94423c2cb905b1832310),
+[cs42xx8](https://lore.kernel.org/r/1566944026-18113-1-git-send-email-shengjiu.wang@nxp.com)
+
+### The safe level
+
+The amplifier can do far more than an ear wants, so the level is capped in
+three places:
+
+1. **Kernel limit**: digital gain at most 84 (0 dB) and amplifier at most 20
+   (0 dB), which is what stock uses. Nothing in userspace can go above it.
+   At boot the kernel starts at 44 (-40 dB) and 0 (-30 dB).
+2. **`doha-audio-init`: digital gain 64, -20 dB.** This is the level that
+   the test starts with. `setprop vendor.doha.audio.hph_volume N` (0-84) and a
+   restart of the service change it. It is read back before the route opens.
+3. Android's own music volume on top.
+
+Derivation of 64. A WCD937x-class headphone output gives about 1 V rms for a
+full-scale sine at 0 dB (**a guess** from its class, not measured here and
+not from a data sheet): 31 mW into 32 ohm. A sensitive in-ear makes about
+110 dB SPL from 1 mW, so that would be 125 dB: painful. 20 dB less is
+0.1 V, 0.31 mW and **about 105 dB SPL for a full-scale sine at the top volume
+step**. Music has its average 10 to 14 dB below full scale, so about
+91-95 dB at the very top, and 14 dB less at step 10 of 15. EN 50332's
+limit for a phone with its own headset is 150 mV with programme noise;
+this cap stays under it. If the guess is 6 dB too low, all of these
+rise by 6 dB, which is still no danger for a short test.
+
+The test's beeps are at -40 dBFS and step 10: about 50 dB SPL, quiet speech.
+Even so: **headset off the ears for the first beep.** Whether to go to stock's
+level later is the owner's decision, after it is measured or compared with
+the regular build.
+
+### Test
+
+Needs an image with kernel 0266-0274, 0277 and 0279 and the Android part, a headset with a
+microphone and button (CTIA, the usual kind) and, if there is one, plain
+headphones. `jack-check.sh` runs on the phone as root; each step ends in
+`VERDICT: PASS` or `FAIL`.
+
+    adb root; adb push mainline/android/jack-check.sh /data/local/tmp/
+    adb shell sh /data/local/tmp/jack-check.sh status
+
+| # | Owner does | Command (`sh /data/local/tmp/jack-check.sh ...`) | PASS |
+|---|---|---|---|
+| 1 | nothing, jack empty | `status` | controls, gain 64/64 and 20/20, 85 refused, framework, policy, wake interrupt quiet, bus asleep |
+| 2 | plugs in when asked | `plug` | "headset" and both devices in the framework |
+| 3 | headset beside the head; then on, and again | `tone` | script PASS, **and** the owner heard left, right, both |
+| 4 | talks | `mic` | peak 512 or more, headset microphone selected |
+| 5 | presses the button (and volume keys, if any) | `buttons` | `KEY_MEDIA` |
+| 6 | music in an app from volume step 1 up | none | comes from the headset only, volume keys work |
+| 7 | makes a call with the headset, then unplugs and plugs in during it | `call` while on the headset | both sides hear each other; the call goes on on the earpiece and back |
+| 8 | pulls the plug when asked | `unplug` | the beeps go on on the speaker |
+| 9 | unplugs while a music app plays | none | the app pauses (normal Android), then plays on the speaker |
+| 10 | plain headphones, if any | `plug` | "headphones", no headset microphone |
+
+Stop at a FAIL in step 1: the later ones make no sense then. After step 2
+pull and plug again with the screen off for a minute: it must be seen
+again (the wake interrupt). Also repeat the built-in microphone
+(record something with nothing plugged in) and a call on the
+earpiece: both go through changed code. During a recording with the built-in
+microphone, plug plain headphones in and out: the recording must go on (0272).
+
+### Known limits
+
+- A plug or a headset button **doesn't wake a suspended phone**; it is seen
+  when the phone wakes for another reason. Stock does wake. Left out until
+  the wake interrupt has proved to be quiet.
+- A recording and a call that want different microphones share one capture
+  port: the later one gets silence.
+- After an ADSP restart during a recording on the headset, that recording may
+  go on with the built-in microphone.
+- A plug that is pulled in the seconds in which the ADSP restarts isn't
+  reported: the new input device starts without a plug and Android only looks
+  at changes. Plug in and out once.
+- Android plays a ringtone on the speaker and in the headset together.
+- Only CTIA headsets have a microphone: the board has no ground/mic swap
+  switch in stock's device tree. An OMTP one probably plays as headphones.
+- **Other variants**: the values come from the 4.14 device tree, nothing in them
+  was fitted to the test unit, but no unit of any variant has run this yet.
+- No other SM6115, SM6125 or QCM2290 phone with a working WCD937x jack on
+  mainline was found, and nobody who wakes the bus through TLMM.
+
+### Sources
+
+- RB2 (QRB4210, WCD937x) series, thresholds and links:
+  [v3](https://patchew.org/linux/20250522-rb2._5Faudio._5Fv3-v3-0-9eeb08cab9dc@linaro.org/),
+  [v2 cover](https://lkml.iu.edu/hypermail/linux/kernel/2412.1/06165.html)
+- QCM6490 IDP, WCD937x with a jack:
+  [device tree](https://raw.githubusercontent.com/torvalds/linux/master/arch/arm64/boot/dts/qcom/qcm6490-idp.dts)
+- Mixer sequences for WCD937x and the RX macro:
+  [alsa-ucm-conf](https://github.com/alsa-project/alsa-ucm-conf),
+  `ucm2/codecs/wcd937x`, `ucm2/codecs/qcom-lpass/rx-macro`
+- WCD937x driver [review](https://lkml.iu.edu/2406.2/00220.html) and
+  [AUX amplifier fix](https://lkml.iu.edu/2604.2/05965.html)
+- TLMM wake interrupts:
+  [discussion](https://lore.kernel.org/all/20180910162822.GA5636@bogus/T/)
+
+## voice-route-check.sh (usage)
+
+`mainline/android/voice-route-check.sh` (#268): checks the voice-call route
+while a call is up (call state, audio mode IN_CALL, communication device,
+voice front-end mixers, earpiece/speaker switch matching the device), with
+a PASS/FAIL/SKIP per item and a VERDICT line. Start the call by hand first.
+It is read-only on the phone: it only runs `dumpsys audio`, `dumpsys
+telecom` and `tinymix -D <card> contents`; it places no call and sets
+nothing. Raw dumps go to the log dir. Header says it was written at the desk
+and its dumpsys parsing was not yet verified against a real call dump.
+Command: `voice-route-check.sh run <runname>` (logs in
+`~/doha/mainline/logs/<runname>/`; env `DOHA_CARD`, default 0).
+Selftest (fake adb, no phone): `voice-route-check.sh selftest`
+
+### Speaker-protection playback check (#366, desk-written, not yet run on the phone)
+
+`mainline/android/spkprot-play-check.sh` (modes `check`, `go`, `selftest`)
+is the first DSP playback test with speaker protection active. **The `go`
+step needs the owner present** and his go-ahead: it refuses unless the
+owner has put today's date into `~/doha/mainline/spkprot-go-token` (never
+create it yourself; delete it after the run). Owner rule: no loud sounds,
+speaker tests only at a few % volume, short.
+
+- `check`: read-only preflight. Serial must be the test unit
+  `<test-unit>` (`<himax-unit>`, the borrowed phone, is refused), adb root,
+  `vendor.doha.audio.spkprot=ready`, dmesg shows the calibration verified
+  with `CAL_STATUS 1` and `CAL_CHECKSUM = CAL_R + 1` for SPK and RCV (as in
+  #366 comment 14591), music stream volume readable, `doha_audiotest` present.
+- `go`: preflight, then sets the music stream to 1 (the minimum non-zero
+  step) and plays ONE `doha_audiotest play -n 1 -t 1000 -a -40` beep (1 kHz,
+  1 s, -40 dBFS; the tool's default is -20 and it has no lower limit; the
+  script refuses anything louder than -30). No loop. A trap on
+  EXIT/INT/TERM puts the previous volume back. Then it reads dmesg and
+  logcat since the start for `doha-spk-prot` / q6 / cs35l41 errors and new
+  avc denials (PASS/FAIL each) and prints the raw `CSPL_TEMPERATURE` control of
+  both amps (see "Is the amp temperature readable?" below).
+- `selftest`: fake adb with a dmesg excerpt of run p1223d-1, 18 cases, no
+  phone, no sound.

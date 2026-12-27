@@ -1,0 +1,279 @@
+From b9d80e241524e8e353df0691eaa0b3db0d081ccb Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 07:10:19 +0000
+Subject: [PATCH] net: ipa: hold IPA power for the modem at every modem boot
+
+On doha (#328) the first modem restart after a cold boot resets the
+whole SoC. Mainline IPA keeps itself powered for a booting modem only
+on the first boot: ipa_uc_power() has a "static bool already" guard,
+because its reference is dropped by the microcontroller's
+INIT_COMPLETED response, which does not come again after the uC has
+been loaded. At every QCOM_SSR_BEFORE_POWERUP, ipa_smp2p_notify_reset()
+also drops the reference taken for the previous modem session. So on
+a restart nothing holds the IPA, it can autosuspend (500 ms) while the
+modem boots, and the modem's "IPA clock on?" query (answered with
+pm_runtime_get_if_active()) can find it off. An access to an unclocked
+IPA hangs the bus without a log line, which matches #328.
+
+The downstream driver (rmnet_ipa.c) votes the IPA clock at every
+SUBSYS_BEFORE_POWERUP and drops that vote when the modem's IPA driver
+has finished its handshake (ipa3_q6_handshake_complete() after SSR).
+
+Do the same: take a proxy runtime-PM reference at every
+BEFORE_POWERUP, before the previous session's reference is dropped,
+and drop it once ipa_qmi_ready() has started the modem, or at
+AFTER_SHUTDOWN if the modem goes down before that, or at deconfig.
+An atomic flag makes get and put happen at most once per boot, so
+repeated restarts don't leak. The first-boot uC reference is left as
+it is.
+
+Also add the module parameter ipa.ssr_debug (off by default) that logs
+the runtime PM status and usage count at each SSR step, at the
+modem's clock query and around the proxy drop, for the #328 test plan.
+
+Review fixes: a mutex (struct ipa::modem_proxy_mutex) now covers the
+flag and the runtime PM call in both get and put, so a put from
+ipa_qmi_ready() cannot land between the flag change and the get; the
+flag is set only after a successful pm_runtime_resume_and_get(), and
+put stays idempotent. The debug log reads runtime_status/usage_count
+only under CONFIG_PM.
+
+The ipa.ssr_debug module parameter is for local debugging; an upstream
+version would use dev_dbg()/dynamic debug instead.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/ipa/ipa.h       |  5 +++
+ drivers/net/ipa/ipa_main.c  |  1 +
+ drivers/net/ipa/ipa_modem.c | 81 +++++++++++++++++++++++++++++++++++++
+ drivers/net/ipa/ipa_modem.h |  3 ++
+ drivers/net/ipa/ipa_qmi.c   |  7 ++++
+ drivers/net/ipa/ipa_smp2p.c |  3 ++
+ 6 files changed, 100 insertions(+)
+
+diff --git a/drivers/net/ipa/ipa.h b/drivers/net/ipa/ipa.h
+index 7ef10a4ff..2b85bd445 100644
+--- a/drivers/net/ipa/ipa.h
++++ b/drivers/net/ipa/ipa.h
+@@ -6,6 +6,7 @@
+ #ifndef _IPA_H_
+ #define _IPA_H_
+ 
++#include <linux/mutex.h>
+ #include <linux/notifier.h>
+ #include <linux/types.h>
+ 
+@@ -39,6 +40,8 @@ struct ipa_smp2p;
+  * @interrupt:		IPA Interrupt information
+  * @uc_powered:		true if power is active by proxy for microcontroller
+  * @uc_loaded:		true after microcontroller has reported it's ready
++ * @modem_proxy:	true while power is held by proxy for a booting modem
++ * @modem_proxy_mutex:	Serializes @modem_proxy with its power get/put
+  * @reg_virt:		Virtual address used for IPA register access
+  * @regs:		IPA register definitions
+  * @mem_addr:		DMA address of IPA-local memory space
+@@ -89,6 +92,8 @@ struct ipa {
+ 	struct ipa_interrupt *interrupt;
+ 	bool uc_powered;
+ 	bool uc_loaded;
++	bool modem_proxy;
++	struct mutex modem_proxy_mutex;	/* process context only: SSR notifier, QMI */
+ 
+ 	void __iomem *reg_virt;
+ 	const struct regs *regs;
+diff --git a/drivers/net/ipa/ipa_main.c b/drivers/net/ipa/ipa_main.c
+index 14ac2d2fa..c5a777f6e 100644
+--- a/drivers/net/ipa/ipa_main.c
++++ b/drivers/net/ipa/ipa_main.c
+@@ -844,6 +844,7 @@ static int ipa_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	ipa->dev = dev;
++	mutex_init(&ipa->modem_proxy_mutex);
+ 	dev_set_drvdata(dev, ipa);
+ 	ipa->interrupt = interrupt;
+ 	ipa->power = power;
+diff --git a/drivers/net/ipa/ipa_modem.c b/drivers/net/ipa/ipa_modem.c
+index d84c1dbd3..72f6b2726 100644
+--- a/drivers/net/ipa/ipa_modem.c
++++ b/drivers/net/ipa/ipa_modem.c
+@@ -8,6 +8,7 @@
+ #include <linux/etherdevice.h>
+ #include <linux/if_arp.h>
+ #include <linux/if_rmnet.h>
++#include <linux/moduleparam.h>
+ #include <linux/netdevice.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/skbuff.h>
+@@ -27,6 +28,69 @@
+ #define IPA_NETDEV_TAILROOM	0	/* for padding by mux layer */
+ #define IPA_NETDEV_TIMEOUT	10	/* seconds */
+ 
++static bool ssr_debug;
++module_param(ssr_debug, bool, 0644);
++MODULE_PARM_DESC(ssr_debug, "Log IPA runtime power state at modem SSR events");
++
++/* Log the IPA runtime power state at a modem SSR step (if requested) */
++void ipa_modem_power_log(struct ipa *ipa, const char *where)
++{
++	struct device *dev = ipa->dev;
++#ifdef CONFIG_PM
++	static const char * const status[] = {
++		"active", "resuming", "suspended", "suspending", "blocked",
++	};
++	int rs = dev->power.runtime_status;
++#endif
++
++	if (!ssr_debug)
++		return;
++
++#ifdef CONFIG_PM
++	dev_info(dev, "ssr-dbg %s: runtime %s usage %d uc_powered %d uc_loaded %d modem_proxy %d\n",
++		 where, rs >= 0 && rs < ARRAY_SIZE(status) ? status[rs] : "invalid",
++		 atomic_read(&dev->power.usage_count), ipa->uc_powered,
++		 ipa->uc_loaded, READ_ONCE(ipa->modem_proxy));
++#else
++	dev_info(dev, "ssr-dbg %s: uc_powered %d uc_loaded %d modem_proxy %d\n",
++		 where, ipa->uc_powered, ipa->uc_loaded,
++		 READ_ONCE(ipa->modem_proxy));
++#endif
++}
++
++/* Take a proxy power reference for a booting modem (once per boot) */
++static void ipa_modem_proxy_get(struct ipa *ipa)
++{
++	struct device *dev = ipa->dev;
++	int ret;
++
++	mutex_lock(&ipa->modem_proxy_mutex);
++
++	if (!ipa->modem_proxy) {
++		/* Dropped in ipa_modem_proxy_put(), once the modem has started */
++		ret = pm_runtime_resume_and_get(dev);
++		if (ret < 0)
++			dev_err(dev, "error %d getting modem proxy power\n", ret);
++		else
++			WRITE_ONCE(ipa->modem_proxy, true);
++	}
++
++	mutex_unlock(&ipa->modem_proxy_mutex);
++}
++
++/* Drop the proxy power reference taken in ipa_modem_proxy_get() (if held) */
++void ipa_modem_proxy_put(struct ipa *ipa)
++{
++	mutex_lock(&ipa->modem_proxy_mutex);
++
++	if (ipa->modem_proxy) {
++		WRITE_ONCE(ipa->modem_proxy, false);
++		(void)pm_runtime_put_autosuspend(ipa->dev);
++	}
++
++	mutex_unlock(&ipa->modem_proxy_mutex);
++}
++
+ enum ipa_modem_state {
+ 	IPA_MODEM_STATE_STOPPED	= 0,
+ 	IPA_MODEM_STATE_STARTING,
+@@ -458,23 +522,38 @@ static int ipa_modem_notify(struct notifier_block *nb, unsigned long action,
+ 	switch (action) {
+ 	case QCOM_SSR_BEFORE_POWERUP:
+ 		dev_info(dev, "received modem starting event\n");
++		ipa_modem_power_log(ipa, "before powerup");
++		/* ipa_uc_power() only takes its reference on the first
++		 * boot (the microcontroller is not reloaded after that).
++		 * Keep the IPA powered for every modem boot, like the
++		 * downstream driver's proxy vote at each powerup: take
++		 * the reference before ipa_smp2p_notify_reset() drops
++		 * the one held for the previous modem session.
++		 */
+ 		ipa_uc_power(ipa);
++		ipa_modem_proxy_get(ipa);
+ 		ipa_smp2p_notify_reset(ipa);
++		ipa_modem_power_log(ipa, "powerup voted");
+ 		break;
+ 
+ 	case QCOM_SSR_AFTER_POWERUP:
+ 		dev_info(dev, "received modem running event\n");
++		ipa_modem_power_log(ipa, "after powerup");
+ 		break;
+ 
+ 	case QCOM_SSR_BEFORE_SHUTDOWN:
+ 		dev_info(dev, "received modem %s event\n",
+ 			 notify_data->crashed ? "crashed" : "stopping");
++		ipa_modem_power_log(ipa, "before shutdown");
+ 		if (ipa->setup_complete)
+ 			ipa_modem_crashed(ipa);
+ 		break;
+ 
+ 	case QCOM_SSR_AFTER_SHUTDOWN:
+ 		dev_info(dev, "received modem offline event\n");
++		/* The modem went down before it started; drop its proxy */
++		ipa_modem_proxy_put(ipa);
++		ipa_modem_power_log(ipa, "after shutdown");
+ 		break;
+ 
+ 	default:
+@@ -511,4 +590,6 @@ void ipa_modem_deconfig(struct ipa *ipa)
+ 
+ 	ipa->notifier = NULL;
+ 	memset(&ipa->nb, 0, sizeof(ipa->nb));
++
++	ipa_modem_proxy_put(ipa);
+ }
+diff --git a/drivers/net/ipa/ipa_modem.h b/drivers/net/ipa/ipa_modem.h
+index b1d2c80ed..525b69042 100644
+--- a/drivers/net/ipa/ipa_modem.h
++++ b/drivers/net/ipa/ipa_modem.h
+@@ -19,6 +19,9 @@ void ipa_modem_skb_rx(struct net_device *netdev, struct sk_buff *skb);
+ void ipa_modem_suspend(struct net_device *netdev);
+ void ipa_modem_resume(struct net_device *netdev);
+ 
++void ipa_modem_proxy_put(struct ipa *ipa);
++void ipa_modem_power_log(struct ipa *ipa, const char *where);
++
+ int ipa_modem_config(struct ipa *ipa);
+ void ipa_modem_deconfig(struct ipa *ipa);
+ 
+diff --git a/drivers/net/ipa/ipa_qmi.c b/drivers/net/ipa/ipa_qmi.c
+index d771f3a71..1e29637e9 100644
+--- a/drivers/net/ipa/ipa_qmi.c
++++ b/drivers/net/ipa/ipa_qmi.c
+@@ -145,6 +145,13 @@ static void ipa_qmi_ready(struct ipa_qmi *ipa_qmi)
+ 	ret = ipa_modem_start(ipa);
+ 	if (ret)
+ 		dev_err(ipa->dev, "error %d starting modem\n", ret);
++
++	/* The modem's IPA driver is up: like downstream's handshake
++	 * complete, the proxy power for its boot is no longer needed.
++	 */
++	ipa_modem_power_log(ipa, "modem started");
++	ipa_modem_proxy_put(ipa);
++	ipa_modem_power_log(ipa, "proxy dropped");
+ }
+ 
+ /* All QMI clients from the modem node are gone (modem shut down or crashed). */
+diff --git a/drivers/net/ipa/ipa_smp2p.c b/drivers/net/ipa/ipa_smp2p.c
+index 331c00ad0..9e3da0a85 100644
+--- a/drivers/net/ipa/ipa_smp2p.c
++++ b/drivers/net/ipa/ipa_smp2p.c
+@@ -14,6 +14,7 @@
+ #include <linux/soc/qcom/smem_state.h>
+ 
+ #include "ipa.h"
++#include "ipa_modem.h"
+ #include "ipa_smp2p.h"
+ #include "ipa_uc.h"
+ 
+@@ -91,6 +92,8 @@ static void ipa_smp2p_notify(struct ipa_smp2p *smp2p)
+ 		return;
+ 
+ 	smp2p->power_on = pm_runtime_get_if_active(smp2p->ipa->dev) > 0;
++	ipa_modem_power_log(smp2p->ipa, smp2p->power_on ?
++			    "clock query: on" : "clock query: off");
+ 
+ 	/* Signal whether the IPA power is enabled */
+ 	mask = BIT(smp2p->enabled_bit);
+-- 
+2.53.0
+

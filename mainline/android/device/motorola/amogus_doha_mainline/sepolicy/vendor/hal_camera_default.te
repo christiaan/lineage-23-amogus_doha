@@ -39,5 +39,9 @@ dontaudit hal_camera_default default_prop:file read;
 
 # Torch (#253): the HAL's set_torch_mode writes the brightness of the rear
 # flash LED, /sys/class/leds/white:flash/brightness, and nothing else of the LEDs.
+# The flash LED has its own type (genfs_contexts); /sys/class/leds/white:flash is
+# a symlink with the platform's label sysfs_leds, which it must read to follow it.
 allow hal_camera_default sysfs_leds:dir search;
-allow hal_camera_default sysfs_leds:file rw_file_perms;
+allow hal_camera_default sysfs_leds:lnk_file read;
+allow hal_camera_default sysfs_leds_flash:dir search;
+allow hal_camera_default sysfs_leds_flash:file rw_file_perms;

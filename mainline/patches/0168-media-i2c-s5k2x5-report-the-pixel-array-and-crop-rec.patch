@@ -5,9 +5,9 @@ Subject: [PATCH] media: i2c: s5k2x5: report the pixel array and crop
  rectangles
 
 libcamera asks for them. Without them it warns that the driver needs to be
-fixed and takes the output size, 2880x2160, for the size of the pixel array.
-The sensor's physical size, which Android derives the field of view from, is
-then half of what it is.
+fixed and takes the output size, 2880x2160, for the size of the pixel
+array. The sensor's physical size, which Android derives the field of view
+from, is then half of what it is.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---

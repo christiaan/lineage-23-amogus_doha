@@ -140,7 +140,9 @@ of `mainline/patches/`). `mainline/build.sh` now refuses to overwrite
   Now: `policy4 cpus 4 5 6 7`, 300-2016 MHz; policy0 300-1804.8 MHz,
   idling at 300 MHz. Not fixed here: gold stayed at 2016 MHz for the
   whole run (it reached it during boot and the idle gold CPUs never ask
-  schedutil for less). Before, it sat at the bootloader's 300 MHz. To
+  schedutil for less). Later p1229 (Android, screen off, 2026-12-24): silver
+  idled at 614.4 MHz, gold at 652.8, 300 MHz never (the energy model from 0217 marks 300 MHz inefficient, schedutil skips it;
+  `THERMAL.md` "Why the CPUs idle at 614/653 MHz"). Before, it sat at the bootloader's 300 MHz. To
   look at again once a real userspace runs, together with CPU idle
   states, which `sm6125.dtsi` doesn't have yet.
 - **`psci: [Firmware Bug]: failed to set PC mode: -3`: harmless, left

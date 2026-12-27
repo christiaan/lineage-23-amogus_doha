@@ -1,0 +1,3 @@
+# Known findings of rc-lint.py on master (doha_android#87, backlog 511): check|subject|reason.
+# One line each. Delete the line when the product is fixed; a line that matches nothing fails the lint.
+prop-ctx|vendor.doha.callaudio.earpiece|patches/hardware/interfaces/0004 and 0006 read it in the audio HAL (setprop in test), but property_contexts has no vendor.doha.callaudio. line, so it falls to vendor_default_prop; the read is allowed: AOSP system/sepolicy/private/domain.te gives every non-core, non-app domain (hal_audio_default included) get_prop on vendor_default_prop; nothing sets it except a manual adb-root setprop (checked 2026-12-22, backlog 515)

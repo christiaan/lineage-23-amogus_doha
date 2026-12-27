@@ -177,7 +177,11 @@ touch device waits for its `panel` supplier forever (fw_devlink, then
 
 ## Riskiest guesses
 
-1. **ABL's panel name reaches a mainline boot.** Seen only on 4.14. If
+1. **ABL's panel name reaches a mainline boot.** Seen on 4.14 and, for
+   the Tianma name, on a mainline boot on hardware (2026-12-05, test unit:
+   `logs/m1-170b-run1-console-ramoops.txt`, `m1-170c-...`: `from
+   /chosen/mmi,panel_name "tm_ft8719_fhd_vid"`). The Himax name is not seen
+   on a mainline boot (qemu only). If
    neither `/chosen/mmi,panel_name` nor `msm_drm.dsi_display0=` is there,
    every unit gets the Tianma pair.
 2. **The table is complete.** doha's downstream DT lists only these two
@@ -220,4 +224,5 @@ Logs: `~/doha/mainline/logs/boot4/`.
   earlier patches.
 - Selector on qemu: above.
 - Series: `git apply` of 0001-0031 onto `693c2e04e3f1` gives a tree
-  identical to branch `doha`.
+  identical to branch `doha`. Checked against v7.4 on 2026-12-22 (#363):
+  `git apply` of 0001-0031, one after the other, applies clean.

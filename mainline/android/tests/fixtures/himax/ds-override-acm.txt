@@ -1,0 +1,7 @@
+5,1,0,-;Linux version 6.18.0-doha (selftest fixture)
+4,229,60000,-;doha-variant: doha.panel overrides the boot loader's panel
+6,230,60100,-;doha-variant: DS HX83112A panel and touchscreen, from doha.panel "ds"
+6,389,975451,-;msm_dpu 5e01000.display-controller: [drm] fb0: msm-kmsdrmfb frame buffer device
+6,395,990000,-;input: Himax HX83112A Touchscreen as /devices/platform/soc@0/4ac0000.geniqup/4a88000.spi/spi_master/spi2/spi2.0/input/input2
+14,612,26419718,-;doha5: doha6: touch down x=10 y=2000
+14,700,180000000,-;doha5: init: rebooting

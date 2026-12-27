@@ -1,0 +1,15 @@
+<!--
+    doha on a mainline kernel: vendor interfaces that the platform's
+    compatibility matrices don't list. check_vintf fails the build on a
+    device manifest HAL that no framework matrix allows (target level 202604).
+-->
+<compatibility-matrix version="1.0" type="framework">
+    <!-- NXP NFC HAL's extension service (#235), from its VINTF fragment -->
+    <hal format="aidl" optional="true">
+        <name>vendor.nxp.nxpnfc_aidl</name>
+        <interface>
+            <name>INxpNfc</name>
+            <instance>default</instance>
+        </interface>
+    </hal>
+</compatibility-matrix>

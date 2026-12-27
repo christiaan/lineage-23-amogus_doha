@@ -73,8 +73,11 @@ def main():
     ap.add_argument('--black', type=int, default=64)
     a = ap.parse_args()
 
-    with open(a.frames, 'rb') as f:
-        data = f.read()
+    try:
+        with open(a.frames, 'rb') as f:
+            data = f.read()
+    except OSError as e:
+        sys.exit(f'raw10.py: {e}')
     size = a.stride * a.height
     count, rest = divmod(len(data), size)
     if not count:

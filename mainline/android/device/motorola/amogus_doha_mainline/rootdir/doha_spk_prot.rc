@@ -1,0 +1,33 @@
+# CS35L41 speaker protection, userspace half (doha_android#366;
+# doha_spk_prot.sh says what and why). Installed as
+# /vendor/etc/init/doha_spk_prot.rc.
+# The mount point at post-fs, not post-fs-data: the mixer=ok trigger below
+# can fire before /data is up (the card shows ~3 s after doha-audio-init
+# starts at post-fs), and a mount onto a missing directory would leave
+# state nomount with the DSP off until the next ok. /mnt/vendor exists from
+# first-stage init.
+on post-fs
+    # persist's mount point, only used while apply runs
+    mkdir /mnt/vendor/persist-spk 0700 system system
+
+on post-fs-data
+    exec - system audio -- /vendor/bin/doha_spk_prot.sh check
+
+# Whenever doha-audio-init reports mixer=ok, i.e. the gain cap is set and
+# read back: at boot, and again after an ADSP restart (state gone/nocard,
+# then ok; the card starts with the DSP off again). Not the setups counter:
+# doha-audio-init bumps it before it sets the state. persist is
+# mounted only with the kernel read-only flag set (doha-partition-ro, see
+# doha-modem.rc); without it nothing is mounted and nothing applied.
+on property:vendor.doha.audio.mixer=ok && property:vendor.doha.ro.persist=1
+    mount ext4 /dev/block/by-name/persist /mnt/vendor/persist-spk ro nosuid nodev noexec noload,context=u:object_r:doha_persist_file:s0
+    exec - system audio -- /vendor/bin/doha_spk_prot.sh apply
+    # init's umount has no retry: a busy one is retried here, with a wait
+    # in between (postcheck sleeps 1 s when still mounted), and logged at
+    # error level if it still fails.
+    umount /mnt/vendor/persist-spk
+    exec - system audio -- /vendor/bin/doha_spk_prot.sh postcheck
+    umount /mnt/vendor/persist-spk
+    exec - system audio -- /vendor/bin/doha_spk_prot.sh postcheck
+    umount /mnt/vendor/persist-spk
+    exec - system audio -- /vendor/bin/doha_spk_prot.sh postcheck last

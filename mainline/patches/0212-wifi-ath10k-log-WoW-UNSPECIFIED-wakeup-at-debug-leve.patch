@@ -1,0 +1,63 @@
+From 6e26327dc285c2a2d527a082180296528cb68464 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 06:15:33 +0000
+Subject: [PATCH 212/213] wifi: ath10k: log WoW UNSPECIFIED wakeup at debug
+ level
+
+WOW_REASON_UNSPECIFIED is not a wake cause. It is the firmware's
+answer to the host's own WMI_WOW_HOSTWAKEUP_FROM_SLEEP command, sent at
+every resume: also when the RTC alarm or the charger woke the host, and
+when the suspend was aborted after ath10k had already entered WoW. The
+driver even waits for this event as the ack.
+
+Printing it as "wow wakeup host reason UNSPECIFIED" at info level reads
+like a Wi-Fi wake and sent the #256 investigation after a cause that
+does not exist (36 of 36 such lines coincided with RTC, charger or an
+aborted suspend). Log it with ath10k_dbg(WOW) instead, so the default
+log only shows real Wi-Fi wakes.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/ath/ath10k/debug.h |  1 +
+ drivers/net/wireless/ath/ath10k/wmi.c   | 13 +++++++++++++
+ 2 files changed, 14 insertions(+)
+
+diff --git a/drivers/net/wireless/ath/ath10k/debug.h b/drivers/net/wireless/ath/ath10k/debug.h
+index 0af787f49..498a7e11c 100644
+--- a/drivers/net/wireless/ath/ath10k/debug.h
++++ b/drivers/net/wireless/ath/ath10k/debug.h
+@@ -35,6 +35,7 @@ enum ath10k_debug_mask {
+ 	ATH10K_DBG_SNOC		= 0x00100000,
+ 	ATH10K_DBG_QMI		= 0x00200000,
+ 	ATH10K_DBG_STA		= 0x00400000,
++	ATH10K_DBG_WOW		= 0x00800000,
+ 	ATH10K_DBG_ANY		= 0xffffffff,
+ };
+ 
+diff --git a/drivers/net/wireless/ath/ath10k/wmi.c b/drivers/net/wireless/ath/ath10k/wmi.c
+index ae81c9711..b2eb49d45 100644
+--- a/drivers/net/wireless/ath/ath10k/wmi.c
++++ b/drivers/net/wireless/ath/ath10k/wmi.c
+@@ -4673,6 +4673,19 @@ void ath10k_wmi_event_wow_wakeup_host(struct ath10k *ar, struct sk_buff *skb)
+ 		return;
+ 	}
+ 
++	/* UNSPECIFIED is the firmware's acknowledgment of our own
++	 * WMI_WOW_HOSTWAKEUP_FROM_SLEEP command (sent at every resume,
++	 * also when the host was woken by something else, or when the
++	 * suspend was aborted), not a wake cause. Keep it out of the
++	 * default log so only real Wi-Fi wakes show up there.
++	 */
++	if (ev.wake_reason == WOW_REASON_UNSPECIFIED) {
++		ath10k_dbg(ar, ATH10K_DBG_WOW,
++			   "wow wakeup host ack (reason UNSPECIFIED) vdev %u data_len %u\n",
++			   ev.vdev_id, ev.data_len);
++		return;
++	}
++
+ 	dev_info_ratelimited(ar->dev,
+ 			     "wow wakeup host reason %s (%d) vdev %u data_len %u\n",
+ 			     wow_reason(ev.wake_reason), ev.wake_reason,
+-- 
+2.53.0
+

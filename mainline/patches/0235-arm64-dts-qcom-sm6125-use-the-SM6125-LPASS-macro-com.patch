@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 19:40:10 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125: use the SM6125 LPASS macro
+ compatibles
+
+Match the binding: qcom,sm6125-lpass-{rx,tx}-macro with the sm6115
+fallback for the RX and TX macros, and qcom,sm6125-lpass-va-macro alone
+for the VA macro. The sm6115 VA fallback was wrong (the sm6115 driver
+data cannot run this VA macro) and made dtbs_check reject the pair.
+
+No driver change: neither driver has an sm6125 RX/TX entry, so they
+still bind through the sm6115 fallback, and the VA driver already
+matched the sm6125 entry first. Clocks are unchanged: no "dcodec",
+which this ADSP refuses.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index de34ff4..3ec67a9 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -2835,7 +2835,7 @@
+ 		};
+ 
+ 		lpass_rx_macro: codec@a440000 {
+-			compatible = "qcom,sm6115-lpass-rx-macro";
++			compatible = "qcom,sm6125-lpass-rx-macro", "qcom,sm6115-lpass-rx-macro";
+ 			reg = <0x0 0x0a440000 0x0 0x1000>;
+ 
+ 			clocks = <&q6afecc LPASS_CLK_ID_RX_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+@@ -2887,7 +2887,7 @@
+ 		};
+ 
+ 		lpass_tx_macro: codec@a460000 {
+-			compatible = "qcom,sm6115-lpass-tx-macro";
++			compatible = "qcom,sm6125-lpass-tx-macro", "qcom,sm6115-lpass-tx-macro";
+ 			reg = <0x0 0x0a460000 0x0 0x1000>;
+ 
+ 			clocks = <&q6afecc LPASS_CLK_ID_TX_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+@@ -2945,7 +2945,7 @@
+ 		};
+ 
+ 		lpass_va_macro: codec@a4a0000 {
+-			compatible = "qcom,sm6125-lpass-va-macro", "qcom,sm6115-lpass-va-macro";
++			compatible = "qcom,sm6125-lpass-va-macro";
+ 			reg = <0x0 0x0a4a0000 0x0 0x1000>;
+ 
+ 			/*
+-- 
+2.53.0
+

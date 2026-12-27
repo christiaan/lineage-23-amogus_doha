@@ -1,0 +1,27 @@
+LOG INCOMPLETE: radio-hal-open went online but the log has 0 RILJ lines.
+The phone process lines were lost from the capture (logd pruning or a late
+logcat -d); this is not a telephony failure and "0 errors" below means nothing.
+Recapture with `logcat -G 16M` first, or stream `logcat -b all` from boot.
+
+RIL errors: 0 lines, 0 requests (0 answered without error)
+count  request                                        error                    status owner worklist method
+
+Seen in logcat, absent from the worklist (0):
+
+Worklist rows called at boot, never in this logcat (14):
+  SET_CELLULAR_IDENTIFIER_DISCLOSED_ENABLED
+  getBarringInfo
+  getCellInfoList
+  getDeviceIdentity
+  getIccCardStatus
+  getModemStackStatus
+  getSignalStrength
+  getSimTypeInfo
+  isCellularIdentifierTransparencyEnabled
+  isSecurityAlgorithmsUpdatedEnabled
+  setCellularIdentifierTransparencyEnabled
+  setLinkCapacityReportingCriteria
+  setNullCipherAndIntegrityEnabled
+  setSecurityAlgorithmsUpdatedEnabled
+
+Status disagrees with the log (0):

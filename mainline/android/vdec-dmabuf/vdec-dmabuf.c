@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 /*
  * Venus decoder with dma-buf buffers from /dev/dma_heap/system (doha_android
- * #238). Decodes an Annex-B H.264 stream on a V4L2 stateful decoder with
- * V4L2_MEMORY_DMABUF on both queues, the way Android's external/v4l2_codec2
- * does (V4L2Decoder.cpp: input and capture are DMABUF), then prints the
- * sha256 of the visible NV12 frames, to compare with a software-decoded
- * reference (run.sh).
+ * #238). Decodes an Annex-B H.264 or HEVC stream on a V4L2 stateful decoder
+ * with V4L2_MEMORY_DMABUF on both queues, the way Android's
+ * external/v4l2_codec2 does (V4L2Decoder.cpp: input and capture are DMABUF),
+ * one access unit per input buffer, then prints the sha256 of the visible
+ * NV12 frames, to compare with a software-decoded reference (run.sh).
  *
- * Usage: vdec-dmabuf [-d /dev/videoN] [-i] [-o out.nv12] CLIP.h264 WIDTH HEIGHT
- *        vdec-dmabuf --selftest CLIP.h264
+ * Usage: vdec-dmabuf [-d /dev/videoN] [-c h264|hevc] [-s] [-i] [-o out.nv12] CLIP WIDTH HEIGHT
+ *        vdec-dmabuf [-c h264|hevc] --selftest CLIP
  *   -d  decoder node; default: the node whose card name is "Qualcomm Venus video decoder"
+ *   -c  codec of CLIP, default h264
+ *   -s  the parameter sets (and SEI) in front of the first slice go in a
+ *       buffer of their own, the way Codec2 sends the CSD from the
+ *       container (avcC/hvcC); default: with the first slice, as in an
+ *       Annex-B file (backlog 1031: Codec2 HEVC stalled on p1230)
  *   -i  bitstream (OUTPUT queue) in MMAP instead of dma-buf (isolates the
  *       capture side)
  *   -o  also write the visible NV12 frames to a file
@@ -27,6 +32,7 @@
 #include <linux/dma-heap.h>
 #include <linux/videodev2.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,8 +41,33 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#define DIE(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); exit(2); } while (0)
-#define PDIE(...) do { fprintf(stderr, __VA_ARGS__); fprintf(stderr, ": %s\n", strerror(errno)); exit(2); } while (0)
+/* A test tool: DIE/PDIE exit at once and leave the mmaps, fds and heap
+ * buffers to the kernel (process exit frees them). They do remove a half
+ * written -o file, so a failed decode leaves no output that looks valid. */
+static const char *out_created;
+static void die_cleanup(void) { if (out_created) unlink(out_created); }
+#define DIE(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); die_cleanup(); exit(2); } while (0)
+#define PDIE(...) do { int e_ = errno; fprintf(stderr, __VA_ARGS__); fprintf(stderr, ": %s\n", strerror(e_)); die_cleanup(); exit(2); } while (0)
+
+/* The Venus decoder on sdm665 decodes up to 4096x2304. */
+#define MAX_DIM 4096u
+#define MAX_PIXELS (4096u * 2304u)
+#define MAX_CLIP ((size_t)1 << 30) /* clips are a few MiB; refuse 0 and absurd sizes */
+
+/* Whole decimal number in [1, max], nothing else (no sign, space, 0x, tail). */
+static unsigned parse_dim(const char *s, unsigned max, const char *what)
+{
+	unsigned long v = 0;
+	const char *p = s;
+	if (!*p) DIE("%s: empty", what);
+	for (; *p; p++) {
+		if (*p < '0' || *p > '9') DIE("%s: '%s' is not a decimal number", what, s);
+		v = v * 10 + (unsigned)(*p - '0');
+		if (v > max) DIE("%s: '%s' is above %u", what, s, max);
+	}
+	if (!v) DIE("%s: must be at least 1", what);
+	return (unsigned)v;
+}
 
 /* ---- sha256 ---- */
 struct sha { uint32_t h[8]; uint64_t len; uint8_t buf[64]; unsigned n; };
@@ -99,6 +130,7 @@ static void sha_final(struct sha *s, char *hex)
 }
 
 /* ---- Annex-B access unit splitter ---- */
+static int hevc; /* -c hevc */
 struct au { size_t off, len; };
 static size_t find_sc(const uint8_t *d, size_t n, size_t from, size_t *sclen)
 {
@@ -109,31 +141,69 @@ static size_t find_sc(const uint8_t *d, size_t n, size_t from, size_t *sclen)
 		}
 	return n;
 }
-/* One AU = optional AUD/SPS/PPS/SEI plus the slice(s) of one picture. A new
- * AU starts at a non-slice NAL once a slice was seen, or at a slice with
- * first_mb_in_slice == 0 (first payload bit set) once a slice was seen. */
+/* NAL classes for the splitter. H.264: slices 1 and 5, a first slice has
+ * first_mb_in_slice == 0 (first payload bit set); 12 (filler) stays in the
+ * AU. HEVC: VCL types 0-31, first_slice_segment_in_pic_flag is the first bit
+ * after the two-byte header; suffix SEI (40), end of sequence/bitstream (36,
+ * 37) and filler (38) stay in the AU; every other non-VCL NAL (VPS, SPS, PPS,
+ * AUD, prefix SEI, ...) starts the next one. */
+static int nal_is_slice(const uint8_t *d, size_t n, size_t nal)
+{
+	if (nal >= n) return 0;
+	if (hevc) return ((d[nal] >> 1) & 0x3f) < 32;
+	return (d[nal] & 0x1f) == 1 || (d[nal] & 0x1f) == 5;
+}
+static int nal_is_first_slice(const uint8_t *d, size_t n, size_t nal)
+{
+	size_t hdr = hevc ? 2 : 1;
+	return nal_is_slice(d, n, nal) && nal + hdr < n && (d[nal + hdr] & 0x80);
+}
+static int nal_stays_in_au(const uint8_t *d, size_t n, size_t nal)
+{
+	int t;
+	if (nal >= n) return 1;
+	if (!hevc) return (d[nal] & 0x1f) == 12;
+	t = (d[nal] >> 1) & 0x3f;
+	return t == 36 || t == 37 || t == 38 || t == 40;
+}
+/* Offset of the start code of the first slice in [off, off + len), or len
+ * if there is none (relative to off). */
+static size_t first_slice_offset(const uint8_t *d, size_t off, size_t len)
+{
+	size_t sl, pos = find_sc(d, off + len, off, &sl);
+	while (pos < off + len) {
+		size_t next, nsl;
+		if (nal_is_slice(d, off + len, pos + sl)) return pos - off;
+		next = find_sc(d, off + len, pos + sl, &nsl);
+		pos = next; sl = nsl;
+	}
+	return len;
+}
+/* One AU = optional AUD/parameter sets/SEI plus the slice(s) of one picture.
+ * A new AU starts at a NAL that does not stay in the AU once a slice was
+ * seen, or at a first slice once a slice was seen. */
 static int split_aus(const uint8_t *d, size_t n, struct au **out)
 {
 	size_t cap = 64, cnt = 0, pos, sl, start = n;
 	int seen_slice = 0;
 	struct au *a = malloc(cap * sizeof(*a));
+	if (!a) DIE("out of memory");
 	pos = find_sc(d, n, 0, &sl);
-	if (pos == n) return 0;
+	if (pos == n) { free(a); *out = NULL; return 0; }
 	start = pos;
 	while (pos < n) {
 		size_t nal = pos + sl, next, nsl;
-		int type = nal < n ? d[nal] & 0x1f : 0;
-		int first_slice = (type == 1 || type == 5) && nal + 1 < n && (d[nal+1] & 0x80);
-		if (seen_slice && (type != 1 && type != 5 ? type != 12 : first_slice)) {
-			if (cnt == cap) a = realloc(a, (cap *= 2) * sizeof(*a));
+		int slice = nal_is_slice(d, n, nal);
+		if (seen_slice && (!slice ? !nal_stays_in_au(d, n, nal) : nal_is_first_slice(d, n, nal))) {
+			if (cnt == cap) { a = realloc(a, (cap *= 2) * sizeof(*a)); if (!a) DIE("out of memory"); }
 			a[cnt].off = start; a[cnt].len = pos - start; cnt++;
 			start = pos; seen_slice = 0;
 		}
-		if (type == 1 || type == 5) seen_slice = 1;
+		if (slice) seen_slice = 1;
 		next = find_sc(d, n, nal, &nsl);
 		pos = next; sl = nsl;
 	}
-	if (cnt == cap) a = realloc(a, (cap + 1) * sizeof(*a));
+	if (cnt == cap) { a = realloc(a, (cap + 1) * sizeof(*a)); if (!a) DIE("out of memory"); }
 	a[cnt].off = start; a[cnt].len = n - start; cnt++;
 	*out = a;
 	return cnt;
@@ -142,12 +212,18 @@ static int split_aus(const uint8_t *d, size_t n, struct au **out)
 static uint8_t *slurp(const char *path, size_t *n)
 {
 	FILE *f = fopen(path, "rb");
-	long sz;
+	struct stat st;
+	size_t sz;
 	uint8_t *b;
 	if (!f) PDIE("open %s", path);
-	fseek(f, 0, SEEK_END); sz = ftell(f); fseek(f, 0, SEEK_SET);
+	if (fstat(fileno(f), &st) < 0) PDIE("stat %s", path);
+	if (!S_ISREG(st.st_mode)) DIE("%s is not a regular file", path);
+	if (st.st_size <= 0 || (uint64_t)st.st_size > MAX_CLIP)
+		DIE("%s: size %lld is not between 1 and %zu bytes", path, (long long)st.st_size, MAX_CLIP);
+	sz = (size_t)st.st_size;
 	b = malloc(sz);
-	if (fread(b, 1, sz, f) != (size_t)sz) DIE("short read %s", path);
+	if (!b) DIE("out of memory for %s", path);
+	if (fread(b, 1, sz, f) != sz) DIE("short read %s", path);
 	fclose(f);
 	*n = sz;
 	return b;
@@ -203,8 +279,13 @@ static int selftest(const char *clip)
 	printf("sha256(abc) = %s\n", hex);
 	if (strcmp(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")) return 1;
 	d = slurp(clip, &n);
-	printf("access units: %d\n", split_aus(d, n, &a));
-	return 0;
+	int nau = split_aus(d, n, &a);
+	printf("access units: %d\n", nau);
+	if (nau > 0)
+		printf("first access unit: %zu bytes, %zu before its first slice\n", a[0].len,
+		       first_slice_offset(d, a[0].off, a[0].len));
+	free(a); free(d);
+	return nau > 0 ? 0 : 1;
 }
 
 int main(int argc, char **argv)
@@ -215,26 +296,54 @@ int main(int argc, char **argv)
 	FILE *outf = NULL;
 	enum v4l2_buf_type OT = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, CT = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 
+	int split_ps = 0;
+	if (argc == 5 && !strcmp(argv[1], "-c") && !strcmp(argv[3], "--selftest")) {
+		if (strcmp(argv[2], "h264") && strcmp(argv[2], "hevc")) DIE("-c: h264 or hevc");
+		hevc = !strcmp(argv[2], "hevc");
+		return selftest(argv[4]);
+	}
 	if (argc == 3 && !strcmp(argv[1], "--selftest")) return selftest(argv[2]);
-	while ((c = getopt(argc, argv, "d:io:")) != -1) {
-		if (c == 'd') snprintf(devpath, sizeof(devpath), "%s", optarg);
+	while ((c = getopt(argc, argv, "c:d:io:s")) != -1) {
+		if (c == 'd') {
+			if (!*optarg || snprintf(devpath, sizeof(devpath), "%s", optarg) >= (int)sizeof(devpath))
+				DIE("-d: empty or longer than %zu characters", sizeof(devpath) - 1);
+		}
+		else if (c == 'c') {
+			if (strcmp(optarg, "h264") && strcmp(optarg, "hevc")) DIE("-c: h264 or hevc");
+			hevc = !strcmp(optarg, "hevc");
+		}
+		else if (c == 's') split_ps = 1;
 		else if (c == 'i') in_dmabuf = 0;
 		else if (c == 'o') outpath = optarg;
-		else return 1;
+		else DIE("usage: %s [-d dev] [-c h264|hevc] [-s] [-i] [-o out.nv12] CLIP WIDTH HEIGHT", argv[0]);
 	}
-	if (argc - optind != 3) DIE("usage: %s [-d dev] [-i] [-o out.nv12] CLIP.h264 WIDTH HEIGHT", argv[0]);
+	if (argc - optind != 3) DIE("usage: %s [-d dev] [-c h264|hevc] [-s] [-i] [-o out.nv12] CLIP WIDTH HEIGHT", argv[0]);
 	const char *clip = argv[optind];
-	unsigned exp_w = atoi(argv[optind + 1]), exp_h = atoi(argv[optind + 2]);
+	/* every argument is checked before the clip is read or a device opened */
+	unsigned exp_w = parse_dim(argv[optind + 1], MAX_DIM, "WIDTH");
+	unsigned exp_h = parse_dim(argv[optind + 2], MAX_DIM, "HEIGHT");
+	if ((uint64_t)exp_w * exp_h > MAX_PIXELS) DIE("%ux%u is above the decoder maximum 4096x2304 pixels", exp_w, exp_h);
 
 	size_t n; uint8_t *data = slurp(clip, &n);
 	struct au *aus; int nau = split_aus(data, n, &aus);
-	if (nau <= 0) DIE("no H.264 access units in %s", clip);
+	if (nau <= 0) DIE("no %s access units in %s", hevc ? "HEVC" : "H.264", clip);
 	fprintf(stderr, "%d access units\n", nau);
+	if (split_ps) {
+		/* The first AU's NALs in front of its first slice become buffer 0. */
+		size_t pre = first_slice_offset(data, aus[0].off, aus[0].len);
+		if (pre == 0 || pre == aus[0].len) DIE("-s: the first access unit has no NAL before its first slice, or no slice");
+		struct au *a2 = malloc((nau + 1) * sizeof(*a2));
+		if (!a2) DIE("out of memory");
+		a2[0].off = aus[0].off; a2[0].len = pre;
+		a2[1].off = aus[0].off + pre; a2[1].len = aus[0].len - pre;
+		memcpy(a2 + 2, aus + 1, (nau - 1) * sizeof(*a2));
+		free(aus); aus = a2; nau++;
+		fprintf(stderr, "-s: %zu bytes of parameter sets/SEI in buffer 0, the first slice in buffer 1\n", pre);
+	}
 
 	if (!devpath[0] && find_decoder(devpath, sizeof(devpath))) DIE("no Venus decoder node found");
 	vfd = open(devpath, O_RDWR | O_NONBLOCK | O_CLOEXEC);
 	if (vfd < 0) PDIE("open %s", devpath);
-	if (outpath && !(outf = fopen(outpath, "wb"))) PDIE("open %s", outpath);
 
 	struct v4l2_event_subscription sub = { .type = V4L2_EVENT_SOURCE_CHANGE };
 	xioctl(vfd, VIDIOC_SUBSCRIBE_EVENT, &sub, "subscribe SOURCE_CHANGE");
@@ -244,18 +353,23 @@ int main(int argc, char **argv)
 	/* OUTPUT queue, size 0x0 like V4L2Decoder.cpp:205 */
 	size_t insize = 1 << 20;
 	struct v4l2_format f = { .type = OT };
-	f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_H264;
+	f.fmt.pix_mp.pixelformat = hevc ? V4L2_PIX_FMT_HEVC : V4L2_PIX_FMT_H264;
 	f.fmt.pix_mp.num_planes = 1;
 	f.fmt.pix_mp.plane_fmt[0].sizeimage = insize;
-	xioctl(vfd, VIDIOC_S_FMT, &f, "S_FMT OUTPUT H264");
+	xioctl(vfd, VIDIOC_S_FMT, &f, "S_FMT OUTPUT");
+	if (f.fmt.pix_mp.pixelformat != (hevc ? V4L2_PIX_FMT_HEVC : V4L2_PIX_FMT_H264))
+		DIE("the decoder does not take %s on its OUTPUT queue", hevc ? "HEVC" : "H.264");
 	insize = f.fmt.pix_mp.plane_fmt[0].sizeimage;
+	if (!insize || insize > MAX_CLIP) DIE("driver reports input buffer size %zu", insize);
 	for (i = 0; i < nau; i++) if (aus[i].len > insize) DIE("AU %d (%zu) larger than input buffer %zu", i, aus[i].len, insize);
 
 	struct v4l2_requestbuffers rb = { .type = OT, .count = 4,
 		.memory = in_dmabuf ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP };
 	xioctl(vfd, VIDIOC_REQBUFS, &rb, "REQBUFS OUTPUT");
 	int nin = rb.count;
+	if (nin < 1 || nin > 16) DIE("REQBUFS OUTPUT gave %d buffers (1..16 supported)", nin);
 	struct buf *in = calloc(nin, sizeof(*in));
+	if (!in) DIE("out of memory");
 	for (i = 0; i < nin; i++) {
 		if (in_dmabuf) {
 			in[i].size = insize;
@@ -272,9 +386,14 @@ int main(int argc, char **argv)
 	}
 	enum v4l2_buf_type t = OT;
 	xioctl(vfd, VIDIOC_STREAMON, &t, "STREAMON OUTPUT");
+	/* created only now: an early failure above leaves no (or no emptied) file */
+	if (outpath) {
+		if (!(outf = fopen(outpath, "wb"))) PDIE("open %s", outpath);
+		out_created = outpath;
+	}
 
 	struct buf *cap = NULL; int ncap = 0, cap_on = 0;
-	unsigned w = 0, h = 0, stride = 0, sclines = 0, frames = 0, next_au = 0, stop_sent = 0, done = 0;
+	unsigned w = 0, h = 0, stride = 0, sclines = 0, frames = 0, next_au = 0, stop_sent = 0, done = 0, returned = 0;
 	size_t csize = 0;
 	struct sha sh; sha_init(&sh);
 	int in_free[16], nfree = 0;
@@ -287,6 +406,7 @@ int main(int argc, char **argv)
 			struct v4l2_plane pl[VIDEO_MAX_PLANES] = {0};
 			struct v4l2_buffer b = { .type = OT, .index = k, .m.planes = pl, .length = 1,
 				.memory = in_dmabuf ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP };
+			if (aus[next_au].len > in[k].size) DIE("AU %u (%zu) larger than input buffer %d (%zu)", next_au, aus[next_au].len, k, in[k].size);
 			memcpy(in[k].map, data + aus[next_au].off, aus[next_au].len);
 			if (in_dmabuf) { sync_buf(in[k].fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE); pl[0].m.fd = in[k].fd; pl[0].length = in[k].size; }
 			pl[0].bytesused = aus[next_au].len;
@@ -326,7 +446,13 @@ int main(int argc, char **argv)
 					struct v4l2_requestbuffers cr = { .type = CT, .memory = V4L2_MEMORY_DMABUF, .count = ctl.value + 2 };
 					xioctl(vfd, VIDIOC_REQBUFS, &cr, "REQBUFS CAPTURE DMABUF");
 					ncap = cr.count;
+					if (ncap < 1 || ncap > 64) DIE("REQBUFS CAPTURE gave %d buffers", ncap);
+					/* every frame read below stays inside one buffer */
+					if (!stride || !sclines || w > stride || (w + 1) / 2 * 2 > stride || h > sclines ||
+					    (size_t)stride * sclines + (size_t)stride * ((h + 1) / 2) > csize)
+						DIE("capture layout does not fit its buffer (visible %ux%u, stride %u, scanlines %u, sizeimage %zu)", w, h, stride, sclines, csize);
 					cap = calloc(ncap, sizeof(*cap));
+					if (!cap) DIE("out of memory");
 					for (i = 0; i < ncap; i++) {
 						cap[i].size = (csize + 4095) & ~4095UL;
 						cap[i].fd = heap_alloc(cap[i].size);
@@ -354,7 +480,8 @@ int main(int argc, char **argv)
 			struct v4l2_buffer b = { .type = OT, .m.planes = pl, .length = 1,
 				.memory = in_dmabuf ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP };
 			if (ioctl(vfd, VIDIOC_DQBUF, &b) < 0) break;
-			in_free[nfree++] = b.index; idle = 0;
+			if (b.index >= (unsigned)nin || nfree >= nin) DIE("driver returned input buffer %u of %d", b.index, nin);
+			in_free[nfree++] = b.index; idle = 0; returned++;
 		}
 		/* decoded frames */
 		while (cap_on) {
@@ -363,6 +490,7 @@ int main(int argc, char **argv)
 			if (ioctl(vfd, VIDIOC_DQBUF, &b) < 0) break;
 			idle = 0;
 			if (pl[0].bytesused) {
+				if (b.index >= (unsigned)ncap) DIE("driver returned capture buffer %u of %d", b.index, ncap);
 				struct buf *cb = &cap[b.index];
 				if (b.flags & V4L2_BUF_FLAG_ERROR) DIE("frame %u has V4L2_BUF_FLAG_ERROR", frames);
 				sync_buf(cb->fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
@@ -386,9 +514,10 @@ int main(int argc, char **argv)
 			xioctl(vfd, VIDIOC_QBUF, &q, "QBUF CAPTURE (requeue)");
 		}
 	}
-	if (!done) DIE("timeout: %u frames out, no LAST buffer (stop_sent=%u, cap_on=%d)", frames, stop_sent, cap_on);
+	if (!done) DIE("timeout: %u frames out, no LAST buffer (stop_sent=%u, cap_on=%d, %u of %u queued input buffers returned)", frames, stop_sent, cap_on, returned, next_au);
 	sha_final(&sh, hex);
-	if (outf) fclose(outf);
+	if (outf && (ferror(outf) || fclose(outf))) PDIE("write %s", outpath);
+	out_created = NULL;
 	printf("RESULT size=%ux%u frames=%u sha256=%s\n", w, h, frames, hex);
 	if (w != exp_w || h != exp_h) { fprintf(stderr, "size %ux%u, expected %ux%u\n", w, h, exp_w, exp_h); return 1; }
 	return 0;

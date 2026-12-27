@@ -4,5 +4,5 @@ drivers/media/common/videobuf2/videobuf2-dma-sg.ko
 drivers/i2c/busses/i2c-qcom-cci.ko
 drivers/media/platform/qcom/camss/qcom-camss.ko
 # drivers/media/i2c/s5k2x5.ko needs patch 0158 and drivers/media/i2c/s5kgm1.ko
-# needs patch 0196, which are not in this repository.
+# needs patches 0196 and 0204, which are not in this repository.
 drivers/soc/qcom/motorola-doha-camera.ko

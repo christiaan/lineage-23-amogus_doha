@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 16:51:22 +0000
+Subject: [PATCH] ASoC: codecs: wcd937x: don't count a micbias off that wasn't
+ on
+
+The jack detection switches MIC BIAS2 off more often than on: after it
+found headphones without a microphone, it does so twice for one switch
+on, and once more when they are unplugged. micb_ref doesn't go below 0
+for this, but ana_clk_count, which it shares with the ADCs, is
+decremented each time. With a capture running on another microphone the
+count reaches 0 and the analog clock of the running ADC is switched off.
+
+Only decrement ana_clk_count along with micb_ref.
+
+Found by reading the code, not seen on hardware.
+
+Fixes: 9be3ec196da4 ("ASoC: codecs: wcd937x: add wcd937x codec driver")
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/soc/codecs/wcd937x.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/codecs/wcd937x.c b/sound/soc/codecs/wcd937x.c
+index e25bd014c..7e7cb70f0 100644
+--- a/sound/soc/codecs/wcd937x.c
++++ b/sound/soc/codecs/wcd937x.c
+@@ -1141,9 +1141,11 @@ static int wcd937x_micbias_control(struct snd_soc_component *component,
+ 		}
+ 		break;
+ 	case MICB_DISABLE:
+-		atomic_dec(&wcd937x->ana_clk_count);
+-		if (wcd937x->micb_ref[micb_index] > 0)
++		/* The MBHC disables more often than it enables */
++		if (wcd937x->micb_ref[micb_index] > 0) {
+ 			wcd937x->micb_ref[micb_index]--;
++			atomic_dec(&wcd937x->ana_clk_count);
++		}
+ 		if (wcd937x->micb_ref[micb_index] == 0 &&
+ 		    wcd937x->pullup_ref[micb_index] > 0)
+ 			snd_soc_component_update_bits(component, micb_reg,
+-- 
+2.53.0
+

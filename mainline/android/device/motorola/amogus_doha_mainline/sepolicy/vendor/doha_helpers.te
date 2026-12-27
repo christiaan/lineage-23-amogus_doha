@@ -1,7 +1,12 @@
 # The bring-up helpers a release needs (doha_android#231), each in its own
 # domain; the ones only test builds need (timer, return, adb over Wi-Fi,
 # stay-on, USB log copy) are in rootdir/test/doha-test.rc and run in `su`,
-# so no rule here is for them.
+# so no rule here is for them. That includes doha_return.sh's misc BCB write
+# (#232 option A): su is permissive on userdebug (system/sepolicy private/
+# su.te), and /dev/block/by-name/misc is labelled misc_block_device in
+# file_contexts, so the write needs no allow rule and no neverallow forbids it.
+# An allow rule for su would be dead code; a release build has no su and no
+# doha_return.sh (build.sh deletes it without ADB_KEY).
 
 ### doha_rtc: wall clock across reboots (#201). The RTC can't be set, so
 ### the script keeps an offset in a file and sets the clock from it.
@@ -20,6 +25,26 @@ allow doha_rtc doha_rtc_data_file:file create_file_perms;
 allow doha_rtc vendor_data_file:dir search;
 # log() writes /dev/kmsg
 allow doha_rtc kmsg_device:chr_file w_file_perms;
+
+### doha_battery: the battery level across reboots (#302). Reads the
+### charger's cc_saved on shutdown, keeps it with the RTC count in its own
+### directory, and writes it back once at post-fs-data.
+type doha_battery, domain;
+type doha_battery_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(doha_battery)
+
+allow doha_battery vendor_toolbox_exec:file rx_file_perms;
+# /sys/class/power_supply/pmi632-charger/cc_saved: the path, and the file
+r_dir_file(doha_battery, sysfs_batteryinfo)
+allow doha_battery sysfs_doha_cc:file rw_file_perms;
+# /sys/class/rtc/rtc0/since_epoch, read only: the saved level's age
+r_dir_file(doha_battery, sysfs_rtc)
+# its own directory /data/vendor/doha_battery: a temp file, sync, rename
+allow doha_battery doha_battery_data_file:dir create_dir_perms;
+allow doha_battery doha_battery_data_file:file create_file_perms;
+allow doha_battery vendor_data_file:dir search;
+# log() writes /dev/kmsg
+allow doha_battery kmsg_device:chr_file w_file_perms;
 
 ### doha_usb_bind: binds the gadget for MTP and PTP once their FunctionFS
 ### endpoints exist (#254), and reports it. It gets into the gadget's and
@@ -45,3 +70,91 @@ set_prop(doha_usb_bind, vendor_usb_config_prop)
 set_prop(doha_usb_bind, vendor_doha_usb_prop)
 get_prop(doha_usb_bind, usb_control_prop)
 allow doha_usb_bind kmsg_device:chr_file w_file_perms;
+
+### doha_usb_wd: usb-host-check.sh's USB watchdog (#254, backlog 767b). Puts
+### the USB functions back when the host's heartbeat stops. Only properties
+### and its log; no file, configfs or sysfs access.
+type doha_usb_wd, domain;
+type doha_usb_wd_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(doha_usb_wd)
+
+# getprop, setprop, sleep
+allow doha_usb_wd vendor_toolbox_exec:file rx_file_perms;
+# reads its inputs vendor.doha.usb_wd.{restore,secs,hb,cancel}, sets .state
+set_prop(doha_usb_wd, vendor_doha_usb_wd_prop)
+# the restore: vendor.usb.config, which init.doha.rc copies to sys.usb.config
+# (the gadget HAL's path; sys.usb.config itself is usb_control_prop, which a
+# vendor domain may not set)
+set_prop(doha_usb_wd, vendor_usb_config_prop)
+# waits for sys.usb.state (usb_control_prop) to show the mode it set
+get_prop(doha_usb_wd, usb_control_prop)
+# log() writes /dev/kmsg
+allow doha_usb_wd kmsg_device:chr_file w_file_perms;
+
+### doha_nfc_sku: whether this doha has the NFC chip (#235). Looks at
+### /dev/nq-nci (kernel patch 0214 creates it only if the PN553 answers)
+### and reports it; init.doha.rc turns that into the vendor SKU.
+type doha_nfc_sku, domain;
+type doha_nfc_sku_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(doha_nfc_sku)
+
+allow doha_nfc_sku vendor_toolbox_exec:file rx_file_perms;
+# `[ -c /dev/nq-nci ]`: a stat, the node is never opened
+allow doha_nfc_sku nfc_device:chr_file getattr;
+set_prop(doha_nfc_sku, vendor_doha_nfc_prop)
+
+### doha_fps_id: which fingerprint sensor this doha has (#130). Reads the
+### factory tags in the hw partition (od, read only), reports in
+### vendor.doha.fps_id; init.doha.rc turns that into ro.vendor.hw.fps_id.
+type doha_fps_id, domain;
+type doha_fps_id_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(doha_fps_id)
+
+allow doha_fps_id vendor_toolbox_exec:file rx_file_perms;
+allow doha_fps_id block_device:dir search;
+allow doha_fps_id hw_block_device:blk_file r_file_perms;
+set_prop(doha_fps_id, vendor_doha_fps_prop)
+# log() writes /dev/kmsg
+allow doha_fps_id kmsg_device:chr_file w_file_perms;
+# The downstream utags driver rewrites a hw partition it can't parse; nothing
+# here may write it (su, on test builds, aside).
+neverallow { domain userdebug_or_eng(`-su') } hw_block_device:blk_file { append write };
+
+### doha_spk_prot: CS35L41 protection firmware check and calibration write
+### (#366). Reads /vendor/firmware/cirrus and persist's factory/audio (mounted
+### read only by init for the run, never written), drives the sound card's
+### mixer through tinymix, reports in vendor.doha.audio.spkprot.
+type doha_spk_prot, domain;
+type doha_spk_prot_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(doha_spk_prot)
+
+allow doha_spk_prot vendor_toolbox_exec:file rx_file_perms;
+allow doha_spk_prot vendor_tinymix_exec:file rx_file_perms;
+allow doha_spk_prot vendor_firmware_file:dir r_dir_perms;
+allow doha_spk_prot vendor_firmware_file:file r_file_perms;
+# the calibration files, read only
+allow doha_spk_prot mnt_vendor_file:dir search;
+allow doha_spk_prot doha_persist_file:dir r_dir_perms;
+allow doha_spk_prot doha_persist_file:file r_file_perms;
+# the card's id link and its control node
+# is_mounted reads /proc/mounts; without this it would always see "not
+# mounted" and refuse with nomount (fail safe, but never applies)
+allow doha_spk_prot proc_mounts:{ file lnk_file } r_file_perms;
+allow doha_spk_prot proc_asound:dir r_dir_perms;
+allow doha_spk_prot proc_asound:lnk_file r_file_perms;
+allow doha_spk_prot audio_device:dir r_dir_perms;
+# audio_device covers all of /dev/snd (file_contexts: /dev/snd(/.*)?); the 24.0
+# sepolicy has no narrower type for controlC*, so this stays as wide as that.
+allow doha_spk_prot audio_device:chr_file rw_file_perms;
+get_prop(doha_spk_prot, vendor_doha_audio_prop)
+get_prop(doha_spk_prot, vendor_doha_ro_prop)
+get_prop(doha_spk_prot, vendor_doha_spkprot_prop)
+set_prop(doha_spk_prot, vendor_doha_spkprot_prop)
+# kmsg() writes /dev/kmsg_debug (0622 on debuggable builds): /dev/kmsg is
+# 0600 root:root and this runs as uid system, so DAC refused it in p1223b
+# (no avc, no line). kmsg_device stays for a root caller.
+# kmsg() tests the node first ([ -c ]/[ -w ] = stat): p1223c denied getattr
+# on both, so it skipped them and dmesg had no doha-spk-prot line. w_file_perms
+# has no getattr.
+allow doha_spk_prot kmsg_debug_device:chr_file { getattr w_file_perms };
+allow doha_spk_prot kmsg_device:chr_file { getattr w_file_perms };

@@ -1,4 +1,4 @@
-From 7b8a6fa929e99e954c301122cd85ed973ac99c22 Mon Sep 17 00:00:00 2001
+From 9576d03c052cbff657cab0985de3d4d68b2c200e Mon Sep 17 00:00:00 2001
 From: Christiaan <christiaan@baartse.nl>
 Date: Sat, 5 Dec 2026 14:18:23 +0000
 Subject: [PATCH 54/57] dt-bindings: power: supply: add the Qualcomm PMI632
@@ -11,14 +11,34 @@ The charger measures nothing itself: battery voltage and temperature,
 USB input voltage and current and the charger temperature come from
 the PMIC's ADC5.
 
+Reference the binding from qcom,spmi-pmic.yaml as a charger@ child, so a
+pmic node with this charger validates: without it the node only matched
+the pm8916, pm8941 and pmi8998 charger bindings and dtbs_check failed on
+its compatible. The charger node needs no interrupts and no
+monitored-battery or fast-charge-safe properties: the driver reads only
+reg and the five ADC channels.
+
 For the Motorola Moto G8 Plus (doha) out-of-tree work, doha_android #153
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
+ .../bindings/mfd/qcom,spmi-pmic.yaml          |  1 +
  .../power/supply/qcom,pmi632-charger.yaml     | 72 +++++++++++++++++++
- 1 file changed, 72 insertions(+)
+ 2 files changed, 73 insertions(+)
  create mode 100644 Documentation/devicetree/bindings/power/supply/qcom,pmi632-charger.yaml
 
+diff --git a/Documentation/devicetree/bindings/mfd/qcom,spmi-pmic.yaml b/Documentation/devicetree/bindings/mfd/qcom,spmi-pmic.yaml
+index d7c057bc6..78e434a7a 100644
+--- a/Documentation/devicetree/bindings/mfd/qcom,spmi-pmic.yaml
++++ b/Documentation/devicetree/bindings/mfd/qcom,spmi-pmic.yaml
+@@ -164,6 +164,7 @@ patternProperties:
+       - $ref: /schemas/power/supply/qcom,pm8941-charger.yaml#
+       - $ref: /schemas/power/supply/qcom,pm8941-coincell.yaml#
+       - $ref: /schemas/power/supply/qcom,pmi8998-charger.yaml#
++      - $ref: /schemas/power/supply/qcom,pmi632-charger.yaml#
+ 
+   "gpio@[0-9a-f]+$":
+     type: object
 diff --git a/Documentation/devicetree/bindings/power/supply/qcom,pmi632-charger.yaml b/Documentation/devicetree/bindings/power/supply/qcom,pmi632-charger.yaml
 new file mode 100644
 index 000000000..45272727d

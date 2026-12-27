@@ -1,0 +1,7 @@
+  2. Handle: 18; "r_submix"
+  3. Handle: 26; "bluetooth"
+        1. "BT SCO"; {AUDIO_DEVICE_OUT_BLUETOOTH_SCO, @:}
+        2. "BT SCO Headset"; {AUDIO_DEVICE_OUT_BLUETOOTH_SCO_HEADSET, @:}
+        3. "BT SCO Car Kit"; {AUDIO_DEVICE_OUT_BLUETOOTH_SCO_CARKIT, @:}
+        1. "BT SCO Headset Mic"; {AUDIO_DEVICE_IN_BLUETOOTH_SCO_HEADSET, @:}
+  - "a2dp output"; sco output; sco input

@@ -282,6 +282,7 @@ int main(int argc, char **argv)
 	const char *types[MAX_TYPES];
 	int n_types = 0, ms = 3000, first_attr, replied = 0, with_attrs = 0, physical = 0;
 	int i, opt;
+	unsigned long ul;
 	struct suid lookup = { SUID_LOOKUP, SUID_LOOKUP };
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -290,7 +291,11 @@ int main(int argc, char **argv)
 			fprintf(stderr, "usage: %s [-t MS] [DATATYPE...]\n", argv[0]);
 			return 2;
 		}
-		ms = atoi(optarg);
+		if (ssc_parse_uint(optarg, 600000, &ul)) {
+			fprintf(stderr, "usage: %s [-t MS] [DATATYPE...]\n", argv[0]);
+			return 2;
+		}
+		ms = ul;
 	}
 	types[n_types++] = "";
 	if (optind < argc)

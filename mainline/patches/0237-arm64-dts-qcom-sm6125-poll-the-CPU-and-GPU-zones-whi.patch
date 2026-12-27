@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 23 Dec 2026 12:00:00 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125: poll the CPU and GPU zones while
+ throttling
+
+The CPU zones (cpuss0-2, cpu4-7) and the GPU zone map their first
+passive trip to the cpufreq and GPU cooling devices, but set no
+polling-delay-passive. thermal_of then uses 0, so the zone is only
+re-evaluated when a TSENS up/low interrupt fires, i.e. when a trip is
+crossed. step_wise raises the cooling state by one per evaluation, so
+between the 90 C trip and the 110 C critical trip the gold cluster
+would drop at most two OPPs (one at 90 C, one at 95 C) and then run on
+until the critical shutdown.
+
+Poll every 250 ms while a passive trip is active, as sm8250, sm6350 and
+the sm6115 GPU zone do, so step_wise keeps stepping down while the
+temperature rises and steps back up when it falls. Idle polling stays
+off (interrupt driven).
+
+The trip temperatures stay as they are (90/95 C passive, 110 C
+critical, from sm6115). Downstream trinket-thermal.dtsi throttles in
+the kernel only at 110 C (step_wise to the lowest frequency, 10 C
+hysteresis) and leaves earlier throttling to thermal-engine on the skin
+thermistor (msm_therm, 42-50 C), which the mainline image does not have.
+
+Seen on the Moto G8 Plus (#232, run p1223o-3): 8 busy loops took cpu5
+from 41 to 73 C within one 2 s sample, well below 90 C, so that run
+did not reach a trip. Needs an image test with a longer load.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -3512,6 +3512,8 @@
+ 		};
+ 
+ 		cpuss0-thermal {
++			polling-delay-passive = <250>;
++
+ 			thermal-sensors = <&tsens0 6>;
+ 
+ 			cooling-maps {
+@@ -3546,6 +3548,8 @@
+ 		};
+ 
+ 		cpuss1-thermal {
++			polling-delay-passive = <250>;
++
+ 			thermal-sensors = <&tsens0 7>;
+ 
+ 			cooling-maps {
+@@ -3580,6 +3584,8 @@
+ 		};
+ 
+ 		cpuss2-thermal {
++			polling-delay-passive = <250>;
++
+ 			thermal-sensors = <&tsens0 8>;
+ 
+ 			cooling-maps {
+@@ -3614,6 +3620,8 @@
+ 		};
+ 
+ 		cpu4-thermal {
++			polling-delay-passive = <250>;
++
+ 			thermal-sensors = <&tsens0 9>;
+ 
+ 			cooling-maps {
+@@ -3648,6 +3656,8 @@
+ 		};
+ 
+ 		cpu5-thermal {
++			polling-delay-passive = <250>;
++
+ 			thermal-sensors = <&tsens0 10>;
+ 
+ 			cooling-maps {
+@@ -3682,6 +3692,8 @@
+ 		};
+ 
+ 		cpu6-thermal {
++			polling-delay-passive = <250>;
++
+ 			thermal-sensors = <&tsens0 11>;
+ 
+ 			cooling-maps {
+@@ -3716,6 +3728,8 @@
+ 		};
+ 
+ 		cpu7-thermal {
++			polling-delay-passive = <250>;
++
+ 			thermal-sensors = <&tsens0 12>;
+ 
+ 			cooling-maps {
+@@ -3786,6 +3800,8 @@
+ 		};
+ 
+ 		gpu-thermal {
++			polling-delay-passive = <250>;
++
+ 			thermal-sensors = <&tsens0 15>;
+ 
+ 			cooling-maps {
+-- 
+2.43.0
+

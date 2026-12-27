@@ -2,10 +2,14 @@
 # finds each A/B partition by name and edits the table on the whole disk.
 # Wrong contents stop the phone from booting, so only this HAL may write it.
 allow hal_bootctl_default block_device:dir r_dir_perms;
+# It stats <ptn>_a and <ptn>_b of each partition in its list and silently
+# skips a pair it can't stat, so every A/B label needs getattr, or that pair
+# keeps its old bits (fsg_[ab] is modem_efs_block_device, #252).
 allow hal_bootctl_default {
     block_device
     boot_block_device
     dtbo_block_device
+    modem_efs_block_device
     super_block_device
 }:blk_file getattr;
 allow hal_bootctl_default gpt_block_device:blk_file rw_file_perms;

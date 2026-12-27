@@ -4,6 +4,8 @@ type doha_btaddr, domain;
 type doha_btaddr_exec, exec_type, vendor_file_type, file_type;
 init_daemon_domain(doha_btaddr)
 
-allow doha_btaddr self:bluetooth_socket { create bind read write getattr setopt };
+# Only what doha_btaddr.c calls: socket(), bind(), write(), read(). No
+# setsockopt/getsockname (second review batch, #231).
+allow doha_btaddr self:bluetooth_socket { create bind read write };
 # MGMT_OP_SET_PUBLIC_ADDRESS is for CAP_NET_ADMIN only
 allow doha_btaddr self:capability net_admin;

@@ -3,5 +3,5 @@ rmtfs https://github.com/linux-msm/rmtfs b30a3eb38f9af283f18dbd3c7755653efc52c09
 tqftpserv https://github.com/linux-msm/tqftpserv eb4b9a04ff92d2753ededf32cc3b6ed287f6e29b
 hexagonrpc https://github.com/linux-msm/hexagonrpc da7a3742ab8d5273a281b70ee11f16fb2cb6a690
 tinyalsa https://github.com/tinyalsa/tinyalsa a7cd26a17fe2add2ff38d2f281ed0b919187a068
-qcom-open-daemons https://github.com/christiaan/qcom-open-daemons.git 21047ea9ecd98cef9f4303550bcffa3b1d507183
+qcom-open-daemons https://github.com/christiaan/qcom-open-daemons.git 0ddbb85e2729841581f5952d97d26a1f8e9e7207
 libcamera https://github.com/raspberry-vanilla/android_external_libcamera 5ca8580d5622dd3aa5eec31bf0d202e465f8f1cc

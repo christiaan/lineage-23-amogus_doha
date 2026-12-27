@@ -1,0 +1,11 @@
+dumpsys-media-camera-p1222d.txt and dumpsys-rec-p1222d.txt: excerpts of the real
+`dumpsys media.camera` of run p1222d-cam3 (mainline, rear=1; camera 0 = rear
+with [60 60], camera 1 = front). dumpsys-rec is a dynamic-info excerpt with
+the request's aeTargetFpsRange (15 30: the photo-mode client of that run).
+ui-aperture-*.xml: uiautomator dumps built from the real label list of that run
+(labels-*.txt) plus the labels Aperture's source defines for video mode
+("60 FPS"/"AUTO FPS" button text, "Pause/resume video recording"); the
+bounds are invented. Replace with a real dump once a run saves one
+(video/ui-*.xml).
+ui-aperture-bar-closed-p1222e.xml: a REAL dump (p1222e-cam, VIDEO tab tapped, secondary top bar
+collapsed): no fps button in it, "Pro settings" opens the bar that holds it.

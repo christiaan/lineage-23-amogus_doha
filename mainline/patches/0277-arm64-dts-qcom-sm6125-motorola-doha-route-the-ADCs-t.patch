@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 17:34:34 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125-motorola-doha: route the ADCs to the
+ TX macro
+
+ADC1_OUTPUT and ADC2_OUTPUT of the WCD9370 had no route. DAPM takes an
+output that leads nowhere for the end of a path, so the microphone path
+AMIC1 -> ADC1 -> ADC1_OUTPUT was complete as soon as its mixer switch was
+on, and Android sets that switch once at boot. ADC1 stayed on without a
+recording, with its bias from the CS48L32. The codec's bias level stayed
+On, for which DAPM holds a runtime PM reference. The codec has device links
+to both of its SoundWire devices, so neither bus ever stopped its clock and
+the RX, TX and VA macros kept theirs. Nothing in this chain has system
+sleep callbacks either, so it also stayed on in suspend.
+
+Connect the outputs to the TX macro inputs that they arrive on: ADC1 on
+SWR_MIC0 and ADC2 on SWR_MIC2, following qcom,tx-port-mapping and the
+values userspace selects in TX SMIC MUX0. The ADC is then on only while a
+capture stream runs through it, as on the other boards with these macros.
+
+Not tested on hardware (doha #224): DAPM's state with nothing recording was
+read on the phone without this patch, and the dtb was built (W=1).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 27c574e40..7acebb007 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -298,7 +298,9 @@ sound {
+ 				"AMIC3", "MICBIAS1B",
+ 				"AMIC2", "MIC BIAS2",
+ 				"IN1_HPHL", "HPHL_OUT",
+-				"IN2_HPHR", "HPHR_OUT";
++				"IN2_HPHR", "HPHR_OUT",
++				"TX SWR_INPUT0", "ADC1_OUTPUT",
++				"TX SWR_INPUT2", "ADC2_OUTPUT";
+ 
+ 		/*
+ 		 * The receiver amp, on the "Speaker Amp" link. Not in that
+-- 
+2.53.0
+

@@ -1,0 +1,956 @@
+From 97eca33f9e5c248242b7da8af89bf6400f7787cc Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 19:37:13 +0000
+Subject: [PATCH] soundwire: qcom: don't let ASoC take the data pin off a
+ running bus
+
+After a recording on doha the TX bus often didn't start again ("link
+failed to connect"), and a recording could be all zeros.
+
+The bus has "default" and "sleep" pin states since "soundwire: qcom: hand
+the data pin to its GPIO while the clock is stopped". ASoC selects those
+two for every component: "sleep" as soon as the last stream closes. The
+bus runs on for its autosuspend delay of 3 s, without its data line. The
+codec doesn't hear the clock stop then, and the wake irq is on while the
+bus runs (its disable depth goes wrong too) and wakes the bus just as it
+stops.
+
+Measured on the phone with autosuspend at 100 ms: 112 failed starts in 91
+recordings; none in 144 wake-ups without a stream, but 64 in 102 such
+wake-ups when the pin was set to GPIO first. With the pin set back at once
+at the end of each stream, which is what this patch comes down to: none
+in 139 recordings. With the usual 3 s, 5 of 10 recordings were all zeros,
+and none of 16 with the pin set back.
+
+Give the states names of their own, "bus-active" and "clock-stop", that
+only this driver selects.
+
+Also make sure that the bus can't stay dead, whatever the cause:
+
+- If there are no frames after a clock stop, reset the controller, up to
+  three times, and set up the devices again as after a DSP restart. If
+  that fails too, fail the resume: the next one starts with a reset.
+  Until now the driver went on as if the bus were up.
+- Runtime PM keeps an error from a suspend and refuses every resume after
+  it. So don't return one if the clock stop fails: stop anyway and reset at
+  the next start. The same if no device came back after a reset.
+- Don't wait for the irq thread in the suspend. If it handles an alert, it
+  waits for the end of that suspend to resume the device: a deadlock.
+  Likewise leave alerts to the irq thread when a resume resets the
+  controller. Found by reading, not seen.
+- After a start that went wrong, don't arm the wake irq: the level of the
+  data line means nothing then and could wake the bus over and over. Start
+  the bus again after 5 s, then with growing gaps up to a minute, until a
+  start needs no reset. So a plug can be noticed late, but isn't lost.
+
+Release the clock if the probe fails at the wake irq or the pins.
+
+The driver has not run on hardware (doha #224): the touched objects and
+the dtb are built (W=1 KCFLAGS=-Werror), and a host test runs these
+functions with injected faults (mainline/tests/swr-link-test.sh).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125.dtsi |   6 +-
+ drivers/soundwire/qcom.c             | 227 ++++++++++++++++++++++-----
+ 2 files changed, 197 insertions(+), 36 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 273e9a9e7..d4414c8e5 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -2975,45 +2975,49 @@ lpass_tx_macro: codec@a460000 {
+ 		swr1: soundwire@a470000 {
+ 			compatible = "qcom,soundwire-v1.5.1";
+ 			reg = <0x0 0x0a470000 0x0 0x2000>;
+ 			interrupts-extended = <&intc GIC_SPI 184 IRQ_TYPE_LEVEL_HIGH>,
+ 					      <&tlmm 107 IRQ_TYPE_LEVEL_HIGH>;
+ 			interrupt-names = "core", "wakeup";
+ 
+ 			clocks = <&lpass_tx_macro>;
+ 			clock-names = "iface";
+ 			label = "TX";
+ 
++			/*
++			 * Not "default" and "sleep": ASoC selects those when a
++			 * stream closes, while the bus still runs.
++			 */
+ 			pinctrl-0 = <&tx_swr_data0_active>;
+ 			pinctrl-1 = <&tx_swr_data0_sleep>;
+-			pinctrl-names = "default", "sleep";
++			pinctrl-names = "bus-active", "clock-stop";
+ 
+ 			/*
+ 			 * The controller reports 1 data-out + 6 data-in ports
+ 			 * (SWRM_COMP_PARAMS): port 1 PCM_OUT1 (master to WCD,
+ 			 * unused), 2 ADC1/2, 3 ADC3/4, 4-5 DMIC, 6-7 unused.
+ 			 * Ports 2-5 as downstream trinket's
+ 			 * tx_frame_params_superset (the non-"perf" table its
+ 			 * WCD937x always used): sample interval 4, all on data
+ 			 * lane 0. sm8250's values (interval 2, ports 3/5 on
+ 			 * lane 1) put the WCD's ADC2/3 port on a lane it
+ 			 * doesn't drive.
+ 			 */
+ 			qcom,din-ports = <6>;
+ 			qcom,dout-ports = <1>;
+ 
+ 			qcom,ports-sinterval-low =	/bits/ 8 <0xff 0x03 0x03 0x03 0x03 0xff 0xff>;
+ 			qcom,ports-offset1 =		/bits/ 8 <0xff 0x01 0x02 0x01 0x00 0xff 0xff>;
+ 			qcom,ports-offset2 =		/bits/ 8 <0xff 0x00 0x00 0x00 0x00 0xff 0xff>;
+ 			qcom,ports-block-pack-mode =	/bits/ 8 <0xff 0xff 0xff 0xff 0xff 0xff 0xff>;
+ 			qcom,ports-hstart =		/bits/ 8 <0xff 0xff 0xff 0xff 0xff 0xff 0xff>;
+ 			qcom,ports-hstop =		/bits/ 8 <0xff 0xff 0xff 0xff 0xff 0xff 0xff>;
+ 			qcom,ports-word-length =	/bits/ 8 <0xff 0xff 0xff 0xff 0xff 0xff 0xff>;
+ 			qcom,ports-block-group-count =	/bits/ 8 <0xff 0xff 0xff 0xff 0xff 0xff 0xff>;
+ 			qcom,ports-lane-control =	/bits/ 8 <0xff 0x00 0x00 0x00 0x00 0xff 0xff>;
+ 
+ 			#sound-dai-cells = <1>;
+ 			#address-cells = <2>;
+ 			#size-cells = <0>;
+ 
+ 			status = "disabled";
+ 		};
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index fd43ed18a..d9b45e7b3 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1,152 +1,155 @@
+ // SPDX-License-Identifier: GPL-2.0
+ // Copyright (c) 2019, Linaro Limited
+ 
+ #include <linux/clk.h>
+ #include <linux/completion.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/debugfs.h>
+ #include <linux/of.h>
+ #include <linux/of_irq.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
+ #include <linux/slab.h>
+ #include <linux/pm_wakeirq.h>
+ #include <linux/slimbus.h>
+ #include <linux/soundwire/sdw.h>
+ #include <linux/soundwire/sdw_registers.h>
+ #include <sound/pcm_params.h>
+ #include <sound/qcom-lpass-restart.h>
+ #include <sound/soc.h>
+ #include "bus.h"
+ 
+ #define SWRM_COMP_SW_RESET					0x008
+ #define SWRM_COMP_STATUS					0x014
+ #define SWRM_LINK_MANAGER_EE					0x018
+ #define SWRM_EE_CPU0						0
+ #define SWRM_EE_CPU1						1
+ #define SWRM_EE_CPU						SWRM_EE_CPU1
+ #define SWRM_FRM_GEN_ENABLED					BIT(0)
+ #define SWRM_VERSION_1_3_0					0x01030000
+ #define SWRM_VERSION_1_5_1					0x01050001
+ #define SWRM_VERSION_1_7_0					0x01070000
+ #define SWRM_VERSION_2_0_0					0x02000000
+ #define SWRM_VERSION_3_1_0					0x03010000
+ #define SWRM_COMP_HW_VERSION					0x00
+ #define SWRM_COMP_CFG_ADDR					0x04
+ #define SWRM_COMP_CFG_IRQ_LEVEL_OR_PULSE_MSK			BIT(1)
+ #define SWRM_COMP_CFG_ENABLE_MSK				BIT(0)
+ #define SWRM_COMP_PARAMS					0x100
+ #define SWRM_COMP_PARAMS_WR_FIFO_DEPTH				GENMASK(14, 10)
+ #define SWRM_COMP_PARAMS_RD_FIFO_DEPTH				GENMASK(19, 15)
+ #define SWRM_COMP_PARAMS_DOUT_PORTS_MASK			GENMASK(4, 0)
+ #define SWRM_COMP_PARAMS_DIN_PORTS_MASK				GENMASK(9, 5)
+ #define SWRM_V3_COMP_PARAMS_WR_FIFO_DEPTH			GENMASK(17, 10)
+ #define SWRM_V3_COMP_PARAMS_RD_FIFO_DEPTH			GENMASK(23, 18)
+ 
+ #define SWRM_COMP_MASTER_ID					0x104
+ #define SWRM_V1_3_INTERRUPT_STATUS				0x200
+ #define SWRM_V2_0_INTERRUPT_STATUS				0x5000
+ #define SWRM_INTERRUPT_STATUS_RMSK				GENMASK(16, 0)
+ #define SWRM_INTERRUPT_STATUS_SLAVE_PEND_IRQ			BIT(0)
+ #define SWRM_INTERRUPT_STATUS_NEW_SLAVE_ATTACHED		BIT(1)
+ #define SWRM_INTERRUPT_STATUS_CHANGE_ENUM_SLAVE_STATUS		BIT(2)
+ #define SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET			BIT(3)
+ #define SWRM_INTERRUPT_STATUS_RD_FIFO_OVERFLOW			BIT(4)
+ #define SWRM_INTERRUPT_STATUS_RD_FIFO_UNDERFLOW			BIT(5)
+ #define SWRM_INTERRUPT_STATUS_WR_CMD_FIFO_OVERFLOW		BIT(6)
+ #define SWRM_INTERRUPT_STATUS_CMD_ERROR				BIT(7)
+ #define SWRM_INTERRUPT_STATUS_DOUT_PORT_COLLISION		BIT(8)
+ #define SWRM_INTERRUPT_STATUS_READ_EN_RD_VALID_MISMATCH		BIT(9)
+ #define SWRM_INTERRUPT_STATUS_SPECIAL_CMD_ID_FINISHED		BIT(10)
+ #define SWRM_INTERRUPT_STATUS_AUTO_ENUM_FAILED			BIT(11)
+ #define SWRM_INTERRUPT_STATUS_AUTO_ENUM_TABLE_IS_FULL		BIT(12)
+ #define SWRM_INTERRUPT_STATUS_BUS_RESET_FINISHED_V2		BIT(13)
+ #define SWRM_INTERRUPT_STATUS_CLK_STOP_FINISHED_V2		BIT(14)
+ #define SWRM_INTERRUPT_STATUS_EXT_CLK_STOP_WAKEUP		BIT(16)
+ #define SWRM_INTERRUPT_STATUS_CMD_IGNORED_AND_EXEC_CONTINUED	BIT(19)
+ #define SWRM_INTERRUPT_MAX					17
+ #define SWRM_V1_3_INTERRUPT_MASK_ADDR				0x204
+ #define SWRM_V1_3_INTERRUPT_CLEAR				0x208
+ #define SWRM_V2_0_INTERRUPT_CLEAR				0x5008
+ #define SWRM_V1_3_INTERRUPT_CPU_EN				0x210
+ #define SWRM_V2_0_INTERRUPT_CPU_EN				0x5004
+ #define SWRM_V1_3_CMD_FIFO_WR_CMD				0x300
+ #define SWRM_V2_0_CMD_FIFO_WR_CMD				0x5020
+ #define SWRM_V1_3_CMD_FIFO_RD_CMD				0x304
+ #define SWRM_V2_0_CMD_FIFO_RD_CMD				0x5024
+ #define SWRM_CMD_FIFO_CMD					0x308
+ #define SWRM_CMD_FIFO_FLUSH					0x1
+ #define SWRM_V1_3_CMD_FIFO_STATUS				0x30C
+ #define SWRM_V2_0_CMD_FIFO_STATUS				0x5050
+ #define SWRM_RD_CMD_FIFO_CNT_MASK				GENMASK(20, 16)
+ #define SWRM_WR_CMD_FIFO_CNT_MASK				GENMASK(12, 8)
+ #define SWRM_CMD_FIFO_CFG_ADDR					0x314
+ #define SWRM_CONTINUE_EXEC_ON_CMD_IGNORE			BIT(31)
+ #define SWRM_RD_WR_CMD_RETRIES					0x7
+ #define SWRM_V1_3_CMD_FIFO_RD_FIFO_ADDR				0x318
+ #define SWRM_V2_0_CMD_FIFO_RD_FIFO_ADDR				0x5040
+ #define SWRM_RD_FIFO_CMD_ID_MASK				GENMASK(11, 8)
+ #define SWRM_ENUMERATOR_CFG_ADDR				0x500
+ #define SWRM_ENUMERATOR_SLAVE_DEV_ID_1(m)		(0x530 + 0x8 * (m))
+ #define SWRM_ENUMERATOR_SLAVE_DEV_ID_2(m)		(0x534 + 0x8 * (m))
+ #define SWRM_MCP_FRAME_CTRL_BANK_ADDR(m)		(0x101C + 0x40 * (m))
+ #define SWRM_MCP_FRAME_CTRL_BANK_COL_CTRL_BMSK			GENMASK(2, 0)
+ #define SWRM_MCP_FRAME_CTRL_BANK_ROW_CTRL_BMSK			GENMASK(7, 3)
+ #define SWRM_MCP_BUS_CTRL					0x1044
+ #define SWRM_MCP_BUS_CLK_START					BIT(1)
+ #define SWRM_MCP_CFG_ADDR					0x1048
+ #define SWRM_MCP_CFG_MAX_NUM_OF_CMD_NO_PINGS_BMSK		GENMASK(21, 17)
+ #define SWRM_DEF_CMD_NO_PINGS					0x1f
+ #define SWRM_MCP_STATUS						0x104C
+ #define SWRM_MCP_STATUS_BANK_NUM_MASK				BIT(0)
+ #define SWRM_MCP_SLV_STATUS					0x1090
+ #define SWRM_MCP_SLV_STATUS_MASK				GENMASK(1, 0)
+ #define SWRM_MCP_SLV_STATUS_SZ					2
+ 
+ #define SWRM_DPn_PORT_CTRL_BANK(offset, n, m)	(offset + 0x100 * (n - 1) + 0x40 * m)
+ #define SWRM_DPn_PORT_CTRL_2_BANK(offset, n, m)	(offset + 0x100 * (n - 1) + 0x40 * m)
+ #define SWRM_DPn_BLOCK_CTRL_1(offset, n)	(offset + 0x100 * (n - 1))
+ #define SWRM_DPn_BLOCK_CTRL2_BANK(offset, n, m)	(offset + 0x100 * (n - 1) + 0x40 * m)
+ #define SWRM_DPn_PORT_HCTRL_BANK(offset,  n, m)	(offset + 0x100 * (n - 1) + 0x40 * m)
+ #define SWRM_DPn_BLOCK_CTRL3_BANK(offset, n, m)	(offset + 0x100 * (n - 1) + 0x40 * m)
+ #define SWRM_DPn_SAMPLECTRL2_BANK(offset, n, m)	(offset + 0x100 * (n - 1) + 0x40 * m)
+ 
+ #define SWR_V1_3_MSTR_MAX_REG_ADDR				0x1740
+ #define SWR_V2_0_MSTR_MAX_REG_ADDR				0x50ac
+ 
+ #define SWRM_V2_0_CLK_CTRL					0x5060
+ #define SWRM_V2_0_CLK_CTRL_CLK_START				BIT(0)
+ #define SWRM_V2_0_LINK_STATUS					0x5064
+ #define SWRM_V2_REG_EE_STRIDE					0x1000
+ 
+ #define SWRM_DP_PORT_CTRL_EN_CHAN_SHFT				0x18
+ #define SWRM_DP_PORT_CTRL_OFFSET2_SHFT				0x10
+ #define SWRM_DP_PORT_CTRL_OFFSET1_SHFT				0x08
+ #define SWRM_AHB_BRIDGE_WR_DATA_0				0xc85
+ #define SWRM_AHB_BRIDGE_WR_ADDR_0				0xc89
+ #define SWRM_AHB_BRIDGE_RD_ADDR_0				0xc8d
+ #define SWRM_AHB_BRIDGE_RD_DATA_0				0xc91
+ 
+ #define SWRM_REG_VAL_PACK(data, dev, id, reg)	\
+ 			((reg) | ((id) << 16) | ((dev) << 20) | ((data) << 24))
+ 
+ #define MAX_FREQ_NUM						1
+ #define TIMEOUT_MS						100
+ #define QCOM_SWRM_MAX_RD_LEN					0x1
+ #define DEFAULT_CLK_FREQ					9600000
+ #define SWR_INVALID_PARAM					0xFF
+ #define SWR_HSTOP_MAX_VAL					0xF
+ #define SWR_HSTART_MIN_VAL					0x0
+ #define SWR_BROADCAST_CMD_ID					0x0F
+ #define SWR_MAX_CMD_ID						14
+ #define MAX_FIFO_RD_RETRY					3
+ #define SWR_OVERFLOW_RETRY_COUNT				30
+ #define SWRM_LINK_STATUS_RETRY_CNT				100
++#define SWRM_LINK_RESET_TRIES					3
++#define SWRM_RETRY_MIN_S					5
++#define SWRM_RETRY_MAX_S					60
+ 
+ enum {
+ 	MASTER_ID_WSA = 1,
+@@ -192,52 +195,59 @@ enum {
+ struct qcom_swrm_ctrl {
+ 	struct sdw_bus bus;
+ 	struct device *dev;
+ 	struct regmap *regmap;
+ 	u32 max_reg;
+ 	const unsigned int *reg_layout;
+ 	void __iomem *mmio;
+ 	/* Called before the other LPASS blocks, @lpass_nb after them */
+ 	struct notifier_block lpass_block_nb;
+ 	struct notifier_block lpass_nb;
+ 	/* Makes @down exclusive with MMIO accesses */
+ 	spinlock_t mmio_lock;
+ 	/* The DSP is down: no clocks, an MMIO access could hang the SoC */
+ 	bool down;
+ 	/* The controller lost its state and needs a full reset */
+ 	bool reset_needed;
+ 	struct reset_control *audio_cgcr;
+ #ifdef CONFIG_DEBUG_FS
+ 	struct dentry *debugfs;
+ #endif
+ 	struct completion broadcast;
+ 	struct completion enumeration;
+ 	/* Port alloc/free lock */
+ 	struct mutex port_lock;
+ 	struct clk *hclk;
+ 	int irq;
+ 	u32 ee;
+ 	unsigned int version;
+ 	int wake_irq;
++	struct pinctrl *pinctrl;
++	/* Data pin: with the controller, or with the GPIO of the wake irq */
++	struct pinctrl_state *pins_run;
++	struct pinctrl_state *pins_stop;
++	struct delayed_work retry_work;
++	/* Starts in a row that needed a reset or failed */
++	unsigned int bad_starts;
+ 	int num_din_ports;
+ 	int num_dout_ports;
+ 	int nports;
+ 	int cols_index;
+ 	int rows_index;
+ 	unsigned long port_mask;
+ 	u32 intr_mask;
+ 	u8 rcmd_id;
+ 	u8 wcmd_id;
+ 	/* Port numbers are 1 - 14 */
+ 	struct qcom_swrm_port_config *pconfig;
+ 	struct sdw_stream_runtime **sruntime;
+ 	enum sdw_slave_status status[SDW_MAX_DEVICES + 1];
+ 	int (*reg_read)(struct qcom_swrm_ctrl *ctrl, int reg, u32 *val);
+ 	int (*reg_write)(struct qcom_swrm_ctrl *ctrl, int reg, int val);
+ 	u32 slave_status;
+ 	u32 wr_fifo_depth;
+ 	bool clock_stop_not_supported;
+ 	/* Per-Slave SCP_ADDRPAGE1/2 shadow; -1 = unknown. */
+ 	s16 page1_cache[SDW_MAX_DEVICES + 1];
+ 	s16 page2_cache[SDW_MAX_DEVICES + 1];
+ 	unsigned int reg_layout_local[SWRM_OFFSET_DP_SAMPLECTRL2_BANK + 1];
+ };
+@@ -943,19 +953,18 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
+ static bool swrm_wait_for_frame_gen_enabled(struct qcom_swrm_ctrl *ctrl)
+ {
+ 	int retry = SWRM_LINK_STATUS_RETRY_CNT;
+ 	int comp_sts;
+ 
+ 	do {
+ 		ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_FRAME_GEN_ENABLED],
+ 			       &comp_sts);
+ 		if (comp_sts & SWRM_FRM_GEN_ENABLED)
+ 			return true;
+ 
+ 		usleep_range(500, 510);
+ 	} while (retry--);
+ 
+-	dev_err(ctrl->dev, "%s: link status not %s\n", __func__,
+-		comp_sts & SWRM_FRM_GEN_ENABLED ? "connected" : "disconnected");
++	dev_warn(ctrl->dev, "%s: no frames, link status 0x%x\n", __func__, comp_sts);
+ 
+ 	return false;
+ }
+@@ -1656,226 +1665,285 @@ static void qcom_swrm_lpass_unregister(void *nb)
+ 	qcom_lpass_restart_unregister(nb);
+ }
+ 
++/*
++ * After a start that went wrong the wake irq stays off: the level of the data
++ * line means nothing then, and could wake the bus over and over. Start the bus
++ * after a while instead, so that a plug isn't missed for good.
++ */
++static void qcom_swrm_retry_later(struct qcom_swrm_ctrl *ctrl)
++{
++	unsigned int shift = clamp(ctrl->bad_starts, 1U, 5U) - 1;
++	unsigned int delay = min(SWRM_RETRY_MIN_S << shift, SWRM_RETRY_MAX_S);
++
++	if (ctrl->wake_irq > 0)
++		queue_delayed_work(system_freezable_wq, &ctrl->retry_work, delay * HZ);
++}
++
++static void qcom_swrm_retry_work(struct work_struct *work)
++{
++	struct qcom_swrm_ctrl *ctrl = container_of(to_delayed_work(work),
++						   struct qcom_swrm_ctrl, retry_work);
++
++	/* If this fails, the resume has queued the next try */
++	if (pm_runtime_resume_and_get(ctrl->dev) < 0)
++		return;
++
++	pm_runtime_mark_last_busy(ctrl->dev);
++	pm_runtime_put_autosuspend(ctrl->dev);
++}
++
++/*
++ * The pin states have names of their own because others select "default" and
++ * "sleep": ASoC does when a stream closes, seconds before the bus stops.
++ */
++static int qcom_swrm_get_pins(struct qcom_swrm_ctrl *ctrl)
++{
++	struct pinctrl_state *run, *stop;
++
++	ctrl->pinctrl = devm_pinctrl_get(ctrl->dev);
++	if (IS_ERR(ctrl->pinctrl))
++		return PTR_ERR(ctrl->pinctrl) == -ENODEV ? 0 : PTR_ERR(ctrl->pinctrl);
++
++	run = pinctrl_lookup_state(ctrl->pinctrl, "bus-active");
++	stop = pinctrl_lookup_state(ctrl->pinctrl, "clock-stop");
++	if (IS_ERR(run) || IS_ERR(stop))
++		return 0;
++
++	ctrl->pins_run = run;
++	ctrl->pins_stop = stop;
++
++	return 0;
++}
++
+ static int qcom_swrm_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct sdw_master_prop *prop;
+ 	struct sdw_bus_params *params;
+ 	struct qcom_swrm_ctrl *ctrl;
+ 	const struct qcom_swrm_data *data;
+ 	int ret;
+ 	u32 val;
+ 
+ 	ctrl = devm_kzalloc_obj(dev, *ctrl);
+ 	if (!ctrl)
+ 		return -ENOMEM;
+ 
+ 	spin_lock_init(&ctrl->mmio_lock);
+ 	memset(ctrl->page1_cache, 0xff, sizeof(ctrl->page1_cache));
+ 	memset(ctrl->page2_cache, 0xff, sizeof(ctrl->page2_cache));
+ 
+ 	data = of_device_get_match_data(dev);
+ 	ctrl->ee = data->ee;
+ 	ctrl->max_reg = data->max_reg;
+ 	ctrl->reg_layout = data->reg_layout;
+ 	ctrl->rows_index = sdw_find_row_index(data->default_rows);
+ 	ctrl->cols_index = sdw_find_col_index(data->default_cols);
+ #if IS_REACHABLE(CONFIG_SLIMBUS)
+ 	if (dev->parent->bus == &slimbus_bus) {
+ #else
+ 	if (false) {
+ #endif
+ 		ctrl->reg_read = qcom_swrm_ahb_reg_read;
+ 		ctrl->reg_write = qcom_swrm_ahb_reg_write;
+ 		ctrl->regmap = dev_get_regmap(dev->parent, NULL);
+ 		if (!ctrl->regmap)
+ 			return -EINVAL;
+ 	} else {
+ 		ctrl->reg_read = qcom_swrm_cpu_reg_read;
+ 		ctrl->reg_write = qcom_swrm_cpu_reg_write;
+ 		ctrl->mmio = devm_platform_ioremap_resource(pdev, 0);
+ 		if (IS_ERR(ctrl->mmio))
+ 			return PTR_ERR(ctrl->mmio);
+ 	}
+ 
+ 	if (data->sw_clk_gate_required) {
+ 		ctrl->audio_cgcr = devm_reset_control_get_optional_exclusive(dev, "swr_audio_cgcr");
+ 		if (IS_ERR(ctrl->audio_cgcr)) {
+ 			dev_err(dev, "Failed to get cgcr reset ctrl required for SW gating\n");
+ 			ret = PTR_ERR(ctrl->audio_cgcr);
+ 			goto err_init;
+ 		}
+ 	}
+ 
+ 	ctrl->irq = of_irq_get(dev->of_node, 0);
+ 	if (ctrl->irq < 0) {
+ 		ret = ctrl->irq;
+ 		goto err_init;
+ 	}
+ 
+ 	ctrl->hclk = devm_clk_get(dev, "iface");
+ 	if (IS_ERR(ctrl->hclk)) {
+ 		ret = dev_err_probe(dev, PTR_ERR(ctrl->hclk), "unable to get iface clock\n");
+ 		goto err_init;
+ 	}
+ 
+ 	/*
+ 	 * From here on the registers are accessed. If the DSP goes during the
+ 	 * probe, this only stops the accesses, and the probe fails at its end.
+ 	 * Behind SLIMbus, the registers are not in the LPASS.
+ 	 */
+ 	if (ctrl->mmio) {
+ 		ctrl->lpass_block_nb.notifier_call = qcom_swrm_lpass_block;
+ 		ctrl->lpass_block_nb.priority = QCOM_LPASS_PRIO_BLOCK_ACCESS;
+ 		ret = qcom_lpass_restart_register(&ctrl->lpass_block_nb);
+ 		if (ret)
+ 			return ret;
+ 
+ 		ret = devm_add_action_or_reset(dev, qcom_swrm_lpass_unregister,
+ 					       &ctrl->lpass_block_nb);
+ 		if (ret)
+ 			return ret;
+ 	}
+ 
+ 	clk_prepare_enable(ctrl->hclk);
+ 
+ 	ctrl->dev = dev;
+ 	dev_set_drvdata(&pdev->dev, ctrl);
+ 	mutex_init(&ctrl->port_lock);
+ 	init_completion(&ctrl->broadcast);
+ 	init_completion(&ctrl->enumeration);
++	INIT_DELAYED_WORK(&ctrl->retry_work, qcom_swrm_retry_work);
+ 
+ 	ctrl->bus.ops = &qcom_swrm_ops;
+ 	ctrl->bus.port_ops = &qcom_swrm_port_ops;
+ 	ctrl->bus.compute_params = &qcom_swrm_compute_params;
+ 	ctrl->bus.clk_stop_timeout = 300;
+ 
+ 	ret = qcom_swrm_get_port_config(ctrl);
+ 	if (ret)
+ 		goto err_clk;
+ 
+ 	params = &ctrl->bus.params;
+ 	params->max_dr_freq = DEFAULT_CLK_FREQ;
+ 	params->curr_dr_freq = DEFAULT_CLK_FREQ;
+ 	params->col = data->default_cols;
+ 	params->row = data->default_rows;
+ 	ctrl->reg_read(ctrl, SWRM_MCP_STATUS, &val);
+ 	params->curr_bank = val & SWRM_MCP_STATUS_BANK_NUM_MASK;
+ 	params->next_bank = !params->curr_bank;
+ 
+ 	prop = &ctrl->bus.prop;
+ 	prop->max_clk_freq = DEFAULT_CLK_FREQ;
+ 	prop->mclk_freq = DEFAULT_CLK_FREQ;
+ 	prop->num_clk_gears = 0;
+ 	prop->num_clk_freq = MAX_FREQ_NUM;
+ 	prop->clk_freq = &qcom_swrm_freq_tbl[0];
+ 	prop->default_col = data->default_cols;
+ 	prop->default_row = data->default_rows;
+ 
+ 	ctrl->reg_read(ctrl, SWRM_COMP_HW_VERSION, &ctrl->version);
+ 	qcom_swrm_set_ee_register_layout(ctrl, data);
+ 
+ 	ret = devm_request_threaded_irq(dev, ctrl->irq, NULL,
+ 					qcom_swrm_irq_handler,
+ 					IRQF_TRIGGER_RISING |
+ 					IRQF_ONESHOT,
+ 					"soundwire", ctrl);
+ 	if (ret) {
+ 		dev_err(dev, "Failed to request soundwire irq\n");
+ 		goto err_clk;
+ 	}
+ 
+ 	ctrl->wake_irq = of_irq_get(dev->of_node, 1);
+ 	if (ctrl->wake_irq > 0) {
+ 		ret = devm_request_threaded_irq(dev, ctrl->wake_irq, NULL,
+ 						qcom_swrm_wake_irq_handler,
+ 						IRQF_TRIGGER_HIGH | IRQF_ONESHOT,
+ 						"swr_wake_irq", ctrl);
+ 		if (ret) {
+ 			dev_err(dev, "Failed to request soundwire wake irq\n");
+-			goto err_init;
++			goto err_clk;
+ 		}
++	}
+ 
+-		/*
+-		 * If the wake irq is the GPIO of the bus's own data pin, the
+-		 * request took the pin away from the controller. Give it back:
+-		 * the detour makes the pin controller set the pins again.
+-		 */
+-		pinctrl_pm_select_sleep_state(dev);
+-		pinctrl_pm_select_default_state(dev);
++	ret = qcom_swrm_get_pins(ctrl);
++	if (ret)
++		goto err_clk;
++
++	/*
++	 * If the wake irq is the GPIO of the bus's own data pin, the request
++	 * took the pin away from the controller. Give it back: the detour makes
++	 * the pin controller set the pin again.
++	 */
++	if (ctrl->pins_run) {
++		pinctrl_select_state(ctrl->pinctrl, ctrl->pins_stop);
++		ret = pinctrl_select_state(ctrl->pinctrl, ctrl->pins_run);
++		if (ret)
++			goto err_clk;
+ 	}
+ 
+ 	ctrl->bus.controller_id = -1;
+ 
+ 	if (ctrl->version > SWRM_VERSION_1_3_0) {
+ 		ctrl->reg_read(ctrl, SWRM_COMP_MASTER_ID, &val);
+ 		ctrl->bus.controller_id = val;
+ 	}
+ 
+ 	ret = sdw_bus_master_add(&ctrl->bus, dev, dev->fwnode);
+ 	if (ret) {
+ 		dev_err(dev, "Failed to register Soundwire controller (%d)\n",
+ 			ret);
+ 		goto err_clk;
+ 	}
+ 
+ 	qcom_swrm_init(ctrl);
+ 	wait_for_completion_timeout(&ctrl->enumeration,
+ 				    msecs_to_jiffies(TIMEOUT_MS));
+ 	ret = qcom_swrm_register_dais(ctrl);
+ 	if (ret)
+ 		goto err_master_add;
+ 
+ 	dev_dbg(dev, "Qualcomm Soundwire controller v%x.%x.%x registered\n",
+ 		(ctrl->version >> 24) & 0xff, (ctrl->version >> 16) & 0xff,
+ 		ctrl->version & 0xffff);
+ 
+ 	pm_runtime_set_autosuspend_delay(dev, 3000);
+ 	pm_runtime_use_autosuspend(dev);
+ 	pm_runtime_mark_last_busy(dev);
+ 	pm_runtime_get_noresume(dev);
+ 	pm_runtime_set_active(dev);
+ 	pm_runtime_enable(dev);
+ 
+ 	/* After runtime PM is on, which the notifier needs */
+ 	if (ctrl->mmio) {
+ 		ctrl->lpass_nb.notifier_call = qcom_swrm_lpass_notify;
+ 		ctrl->lpass_nb.priority = QCOM_LPASS_PRIO_SOUNDWIRE;
+ 		ret = qcom_lpass_restart_register(&ctrl->lpass_nb);
+ 		if (ret)
+ 			goto err_pm;
+ 
+ 		/* The DSP went before that. It may be back, but nobody reset us */
+ 		if (READ_ONCE(ctrl->down)) {
+ 			qcom_lpass_restart_unregister(&ctrl->lpass_nb);
+ 			ret = -EPROBE_DEFER;
+ 			goto err_pm;
+ 		}
+ 	}
+ 
+ 	pm_runtime_put_autosuspend(dev);
+ 
+ #ifdef CONFIG_DEBUG_FS
+ 	ctrl->debugfs = debugfs_create_dir("qualcomm-sdw", ctrl->bus.debugfs);
+ 	debugfs_create_file("qualcomm-registers", 0400, ctrl->debugfs, ctrl,
+ 			    &swrm_reg_fops);
+ #endif
+ 
+ 	return 0;
+ 
+ err_pm:
+ 	pm_runtime_disable(dev);
+ 	pm_runtime_set_suspended(dev);
+ 	pm_runtime_put_noidle(dev);
+ 	pm_runtime_dont_use_autosuspend(dev);
+ err_master_add:
+ 	sdw_bus_master_delete(&ctrl->bus);
+ err_clk:
+ 	clk_disable_unprepare(ctrl->hclk);
+ err_init:
+ 	/* Whatever failed, it may be because the registers read as 0 */
+ 	if (READ_ONCE(ctrl->down))
+ 		ret = -EPROBE_DEFER;
+ 
+ 	return ret;
+ }
+@@ -1883,166 +1951,255 @@ static int qcom_swrm_probe(struct platform_device *pdev)
+ static void qcom_swrm_remove(struct platform_device *pdev)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(&pdev->dev);
+ 
++	disable_delayed_work_sync(&ctrl->retry_work);
+ 	if (ctrl->mmio)
+ 		qcom_lpass_restart_unregister(&ctrl->lpass_nb);
+ 	sdw_bus_master_delete(&ctrl->bus);
+ 	clk_disable_unprepare(ctrl->hclk);
+ }
+ 
+-static void qcom_swrm_reset(struct qcom_swrm_ctrl *ctrl)
++/*
++ * Returns false if there are no frames. The next resume resets again then, and
++ * also if no device came back.
++ */
++static bool qcom_swrm_reset(struct qcom_swrm_ctrl *ctrl)
+ {
+ 	struct sdw_bus_params *params = &ctrl->bus.params;
++	enum sdw_slave_status status[SDW_MAX_DEVICES + 1];
+ 	u32 val;
++	int i;
+ 
+ 	ctrl->reset_needed = false;
+ 
+ 	reinit_completion(&ctrl->enumeration);
+ 	ctrl->reg_write(ctrl, SWRM_COMP_SW_RESET, 0x01);
+ 	usleep_range(100, 105);
+ 
+ 	qcom_swrm_init(ctrl);
+ 
+ 	/* The reset also went back to the first register bank */
+ 	ctrl->reg_read(ctrl, SWRM_MCP_STATUS, &val);
+ 	scoped_guard(mutex, &ctrl->bus.bus_lock) {
+ 		params->curr_bank = val & SWRM_MCP_STATUS_BANK_NUM_MASK;
+ 		params->next_bank = !params->curr_bank;
+ 	}
+ 
+ 	usleep_range(100, 105);
+-	if (!swrm_wait_for_frame_gen_enabled(ctrl))
+-		dev_err(ctrl->dev, "link failed to connect\n");
++	if (!swrm_wait_for_frame_gen_enabled(ctrl)) {
++		ctrl->reset_needed = true;
++		return false;
++	}
+ 
+ 	/* wait for hw enumeration to complete */
+ 	if (!wait_for_completion_timeout(&ctrl->enumeration,
+ 					 msecs_to_jiffies(TIMEOUT_MS)))
+ 		dev_warn(ctrl->dev, "no device enumerated after the reset\n");
+ 	qcom_swrm_get_device_status(ctrl);
+-	sdw_handle_slave_status(&ctrl->bus, ctrl->status);
++	if (!ctrl->slave_status)
++		ctrl->reset_needed = true;
++
++	/*
++	 * Handling an alert resumes the device, which waits for this bus: never
++	 * from here, the bus may be resuming. The irq thread does it.
++	 */
++	for (i = 0; i <= SDW_MAX_DEVICES; i++) {
++		status[i] = ctrl->status[i];
++		if (status[i] == SDW_SLAVE_ALERT)
++			status[i] = SDW_SLAVE_ATTACHED;
++	}
++	sdw_handle_slave_status(&ctrl->bus, status);
++
++	return true;
++}
++
++/* For a bus that is out of step: start over, and set up the devices again */
++static int qcom_swrm_restart_link(struct qcom_swrm_ctrl *ctrl)
++{
++	int i;
++
++	/* So that the devices are initialized again once they are back */
++	sdw_clear_slave_status(&ctrl->bus, SDW_UNATTACH_REQUEST_MASTER_RESET);
++
++	for (i = 0; i < SWRM_LINK_RESET_TRIES; i++) {
++		if (i)
++			usleep_range(5000, 5500);
++		if (qcom_swrm_reset(ctrl)) {
++			ctrl->bad_starts++;
++			return 0;
++		}
++		if (READ_ONCE(ctrl->down))
++			break;
++	}
++
++	dev_err(ctrl->dev, "link failed to connect\n");
++
++	return -EBUSY;
+ }
+ 
+ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
+ 	int ret;
+ 
+ 	/* -EBUSY, unlike other errors, lets a later resume try again */
+ 	if (READ_ONCE(ctrl->down))
+ 		return -EBUSY;
+ 
++	cancel_delayed_work(&ctrl->retry_work);
++
+ 	if (ctrl->wake_irq > 0) {
+ 		if (!irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
+ 			disable_irq_nosync(ctrl->wake_irq);
+ 	}
+ 
+ 	/* The data pin back from the wake irq, see below */
+-	ret = pinctrl_pm_select_default_state(dev);
+-	if (ret)
+-		return ret;
++	if (ctrl->pins_run) {
++		ret = pinctrl_select_state(ctrl->pinctrl, ctrl->pins_run);
++		if (ret)
++			goto err_start;
++	}
+ 
+ 	/* Without the clock the first register access could hang */
+ 	ret = clk_prepare_enable(ctrl->hclk);
+ 	if (ret)
+-		return ret;
++		goto err_start;
+ 
+ 	enable_irq(ctrl->irq);
+ 
+-	if (ctrl->clock_stop_not_supported || ctrl->reset_needed) {
+-		qcom_swrm_reset(ctrl);
++	if (ctrl->reset_needed) {
++		ret = qcom_swrm_restart_link(ctrl);
++		if (ret)
++			goto err_link;
++	} else if (ctrl->clock_stop_not_supported) {
++		if (!qcom_swrm_reset(ctrl)) {
++			ret = qcom_swrm_restart_link(ctrl);
++			if (ret)
++				goto err_link;
++		} else {
++			ctrl->bad_starts = 0;
++		}
+ 	} else {
+ 		reset_control_reset(ctrl->audio_cgcr);
+ 
+ 		if (ctrl->version == SWRM_VERSION_1_7_0) {
+ 			ctrl->reg_write(ctrl, SWRM_LINK_MANAGER_EE, ctrl->ee);
+ 			ctrl->reg_write(ctrl, SWRM_MCP_BUS_CTRL,
+ 					SWRM_MCP_BUS_CLK_START << ctrl->ee);
+ 		} else if (ctrl->version >= SWRM_VERSION_2_0_0) {
+ 			ctrl->reg_write(ctrl, SWRM_LINK_MANAGER_EE, ctrl->ee);
+ 			ctrl->reg_write(ctrl, SWRM_V2_0_CLK_CTRL +
+ 					((int)ctrl->ee - SWRM_EE_CPU) *
+ 					SWRM_V2_REG_EE_STRIDE,
+ 					SWRM_V2_0_CLK_CTRL_CLK_START);
+ 		} else {
+ 			ctrl->reg_write(ctrl, SWRM_MCP_BUS_CTRL, SWRM_MCP_BUS_CLK_START);
+ 		}
+ 
+ 		ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CLEAR],
+ 			SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET);
+ 
+ 		ctrl->intr_mask |= SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET;
+ 		if (ctrl->version < SWRM_VERSION_2_0_0)
+ 			ctrl->reg_write(ctrl,
+ 					ctrl->reg_layout[SWRM_REG_INTERRUPT_MASK_ADDR],
+ 					ctrl->intr_mask);
+ 		ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CPU_EN],
+ 				ctrl->intr_mask);
+ 
+ 		usleep_range(100, 105);
+-		if (!swrm_wait_for_frame_gen_enabled(ctrl))
+-			dev_err(ctrl->dev, "link failed to connect\n");
++		if (!swrm_wait_for_frame_gen_enabled(ctrl)) {
++			dev_warn(ctrl->dev, "link did not start, resetting the controller\n");
++			ret = qcom_swrm_restart_link(ctrl);
++			if (ret)
++				goto err_link;
++			return 0;
++		}
++		ctrl->bad_starts = 0;
+ 
+ 		ret = sdw_bus_exit_clk_stop(&ctrl->bus);
+ 		if (ret < 0)
+ 			dev_err(ctrl->dev, "bus failed to exit clock stop %d\n", ret);
+ 	}
+ 
+ 	return 0;
++
++err_link:
++	/*
++	 * The next resume resets again. Don't wait for the irq thread, it may be
++	 * waiting for this resume; it holds the clock itself.
++	 */
++	disable_irq_nosync(ctrl->irq);
++	clk_disable_unprepare(ctrl->hclk);
++err_start:
++	ctrl->bad_starts++;
++	qcom_swrm_retry_later(ctrl);
++
++	return ret;
+ }
+ 
+ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
+ 	int ret;
+ 
+ 	swrm_wait_for_wr_fifo_done(ctrl);
+ 	/* After a DSP stop there is no bus to prepare until it has been reset */
+ 	if (!ctrl->clock_stop_not_supported && !READ_ONCE(ctrl->down) &&
+ 	    !READ_ONCE(ctrl->reset_needed)) {
+ 		/* Mask bus clash interrupt */
+ 		ctrl->intr_mask &= ~SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET;
+ 		if (ctrl->version < SWRM_VERSION_2_0_0)
+ 			ctrl->reg_write(ctrl,
+ 					ctrl->reg_layout[SWRM_REG_INTERRUPT_MASK_ADDR],
+ 					ctrl->intr_mask);
+ 		ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CPU_EN],
+ 				ctrl->intr_mask);
+ 		/* Prepare slaves for clock stop */
+ 		ret = sdw_bus_prep_clk_stop(&ctrl->bus);
++		if (ret >= 0 || ret == -ENODATA)
++			ret = sdw_bus_clk_stop(&ctrl->bus);
++		/*
++		 * Runtime PM would keep an error from here and refuse every
++		 * later resume. Stop anyway and start over next time.
++		 */
+ 		if (ret < 0 && ret != -ENODATA) {
+-			dev_err(dev, "prepare clock stop failed %d", ret);
+-			return ret;
+-		}
+-
+-		ret = sdw_bus_clk_stop(&ctrl->bus);
+-		if (ret < 0 && ret != -ENODATA) {
+-			dev_err(dev, "bus clock stop failed %d", ret);
+-			return ret;
++			dev_warn(dev, "clock stop failed: %d, the next start resets the controller\n",
++				 ret);
++			ctrl->reset_needed = true;
+ 		}
+ 	}
+ 
+-	disable_irq(ctrl->irq);
++	/*
++	 * Not disable_irq(): the irq thread may be handling an alert, and wait
++	 * for this suspend to end so that it can resume the device. It holds
++	 * the clock itself.
++	 */
++	disable_irq_nosync(ctrl->irq);
+ 	clk_disable_unprepare(ctrl->hclk);
+ 
+ 	usleep_range(300, 305);
+ 
+ 	/*
+ 	 * A peripheral wakes the stopped bus by driving the data line high.
+ 	 * Boards where that is seen through the GPIO of the data pin have a
+-	 * sleep state that hands the pin to the GPIO.
++	 * "clock-stop" state that hands the pin to the GPIO.
+ 	 */
+-	pinctrl_pm_select_sleep_state(dev);
++	if (ctrl->pins_stop)
++		pinctrl_select_state(ctrl->pinctrl, ctrl->pins_stop);
+ 
+-	if (ctrl->wake_irq > 0) {
++	if (READ_ONCE(ctrl->reset_needed) || ctrl->bad_starts) {
++		qcom_swrm_retry_later(ctrl);
++	} else if (ctrl->wake_irq > 0) {
+ 		if (irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
+ 			enable_irq(ctrl->wake_irq);
+ 	}
+ 
+ 	return 0;
+ }
+ 
+ /*
+  * The DSP may have crashed, with the clocks gone already, so stop the register
+  * accesses before the other LPASS blocks take their time. What has to wait
+  * follows in qcom_swrm_lpass_down().
+  */
+@@ -2072,24 +2229,24 @@ static void qcom_swrm_lpass_down(struct qcom_swrm_ctrl *ctrl)
+ static void qcom_swrm_lpass_up(struct qcom_swrm_ctrl *ctrl)
+ {
+ 	struct device *dev = ctrl->dev;
+ 	int ret;
+ 
+ 	scoped_guard(spinlock_irqsave, &ctrl->mmio_lock) {
+ 		ctrl->reset_needed = true;
+ 		ctrl->down = false;
+ 	}
+ 	enable_irq(ctrl->irq);
+ 
+ 	/* Resets the controller if it was suspended, does nothing if it wasn't */
+ 	ret = pm_runtime_resume_and_get(dev);
+ 	if (ret < 0) {
+ 		dev_err(dev, "failed to resume after a DSP restart: %d\n", ret);
+ 		return;
+ 	}
+ 
+ 	if (ctrl->reset_needed)
+-		qcom_swrm_reset(ctrl);
++		qcom_swrm_restart_link(ctrl);
+ 
+ 	pm_runtime_mark_last_busy(dev);
+ 	pm_runtime_put_autosuspend(dev);
+ }
+-- 
+2.53.0
+

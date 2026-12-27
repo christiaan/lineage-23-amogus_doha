@@ -365,7 +365,7 @@ timeout 600 bash -c 'until [ "$(adb -s <test-unit> shell getprop sys.boot_comple
 mainline/android/test-boot.sh bt m7a-199c-run1     # M7a regression (off/on, address, discovery)
 adb -s <test-unit> root; sleep 3
 adb -s <test-unit> push mainline/android/bt-profile-check.sh /data/local/tmp/
-adb -s <test-unit> shell sh /data/local/tmp/bt-profile-check.sh 2 > ~/doha/mainline/logs/m7a-199c-run1/bt-profiles.txt 2>&1
+timeout -k 2 300 adb -s <test-unit> shell sh /data/local/tmp/bt-profile-check.sh 2 > ~/doha/mainline/logs/m7a-199c-run1/bt-profiles.txt 2>&1
 adb -s <test-unit> shell rm /data/local/tmp/bt-profile-check.sh
 grep -E 'FAIL|verdict' ~/doha/mainline/logs/m7a-199c-run1/bt-profiles.txt
 mainline/android/test-boot.sh back                 # unless the owner checks follow
@@ -558,6 +558,47 @@ check see `mainline/android/sleep-check.sh`.
   that call returns, so a HAL stuck waiting for `hci0` holds the lock
   with no timeout. Fixed by the two patches above (the HAL no longer
   waits for a controller that never comes back).
+- Desk check of the Android 17 sources (2026-12-22, #334 items 3 and 4;
+  paths under `packages/modules/Bluetooth/system/` and
+  `hardware/interfaces/bluetooth/`; no hardware test yet):
+  - Does the stack give the wake lock up on a timeout? **Yes, but only by
+    dying.** `StackImpl::Start()` takes the lock at `main/shim/stack_impl.cc:94`
+    and releases it at `:136` once the modules are up. The start timeout
+    (3 s, `:105-118`) runs on `future.wait_for` after the management
+    thread was posted, and on expiry calls `management_thread_->Abort()`
+    (`:121`), so the process crashes and the kernel drops the lock.
+    Nothing releases it without the crash: `WakelockManager`
+    (`gd/os/linux_generic/wakelock_manager.cc:203-246`) has no timer, and
+    the stack's own timed lock (`main/shim/acl.cc:134-163`) only covers
+    ACL wakeups. After startup the lock is not held, so a controller
+    that dies later cannot pin it: a pending HCI command times out after
+    2 s (`gd/hci/hci_layer.h:160`, armed at `hci_layer.cc:382`,
+    `on_hci_timeout` at `:300`), then `log::fatal` (`:94`, after `:318`)
+    kills the stack; `Stop()` also takes and releases it
+    (`stack_impl.cc:172-190`, `CleanUp()` releases a held lock,
+    `wakelock_manager.cc:255-263`). The case the patches fixed (HAL
+    blocked inside `initialize()`) is the only one that held it, and
+    it is covered by the abort above once the HAL returns or the
+    timeout fires.
+  - Does the HAL raise a hardware error when a UART read fails? **No.**
+    `H4Protocol::OnDataReady()` (`hci/h4_protocol.cc:136-157`): a read
+    of 0 bytes calls the disconnect callback, which only logs and stops
+    the fd watcher (`aidl/default/BluetoothHci.cpp:~196-200`); `EPIPE`
+    is `LOG_ALWAYS_FATAL` (HAL restarts, stack reconnects); any other
+    error is just a warning and the read is retried. The AIDL HAL
+    never calls a hardware-error callback (grep finds none in
+    `hardware/interfaces/bluetooth` or in the stack's HAL glue). The
+    stack finds out only through the next HCI command timing out (2 s
+    plus the abort above), so with an idle stack a dead fd goes
+    unnoticed until something sends a command.
+  - Test sketch for a later phone slot (M): enable BT, confirm
+    `bluetooth_gd_timer` inactive in `/sys/kernel/debug/wakeup_sources`;
+    `rfkill block bluetooth` or unbind the serdev while the screen is
+    off in s2idle; wake and watch `logcat -b all` for `HCI socket
+    device disconnected`, the 2 s `Timed out waiting for` line and the
+    stack restart; check the wake lock stays inactive and the device
+    suspends again within ~10 s; repeat with the block done during
+    `enable` (the p334a race) to cover the start-timeout path.
 - **p334a (2026-12-20), image `p334a-t3600-enforcing-adbkey`, all 9
   steps PASS:** baseline, HAL `kill -9` (BT on after 4 s, new HAL pid),
   serdev unbind/bind (on after 2 s), and 6 rounds of `enable` followed
@@ -565,7 +606,7 @@ check see `mainline/android/sleep-check.sh`.
   hit the failure the patches are for (`Reading QCA version information
   failed (-4)` x4) and BT still came on, 1 s after resume. No `FD_SET`
   abort, `bluetooth_gd_timer` inactive after every step. Logs
-  `~/doha/mainline/logs/p334a/`, scripts in its `tools/`.
+  `~/doha/mainline/logs/p334a/`, scripts in its `tools/`, now `mainline/android/bt-s2idle-check.sh run <runname>` (the 9 steps plus step 10, the rfkill block during s2idle, WARN only).
 - The WCN3950 power-off only drops BT's votes on LDOs it shares with
   Wi-Fi, so they stay on while Wi-Fi runs.
 

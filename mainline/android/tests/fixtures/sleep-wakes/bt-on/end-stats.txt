@@ -1,0 +1,6 @@
+boottime 6531 monotonic 255 date 1797758531
+success 26
+fail 2
+failed_suspend 0
+last_failed_dev 
+wake_lock 

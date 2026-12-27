@@ -285,7 +285,7 @@ index 000000000..2a6910d96
 +
 +MODULE_AUTHOR("Stephan Gerhold <stephan@gerhold.net>");
 +MODULE_DESCRIPTION("Q6Voice driver");
-+MODULE_LICENSE("GPL v2");
++MODULE_LICENSE("GPL");
 diff --git a/sound/soc/qcom/qdsp6/q6voice.h b/sound/soc/qcom/qdsp6/q6voice.h
 new file mode 100644
 index 000000000..b760b85ad

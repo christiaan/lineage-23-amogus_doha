@@ -223,7 +223,7 @@ each phone's own `/mnt/vendor/persist/sensors/registry/registry`; the
 soc0 values come from SMEM (same SoC and bootloader on every doha), so
 the shim should hold for all units (**guess**, checked on one).
 
-### Android: hexagonrpcd as a service (#225 S3, 2026-12-14, desk work, not built or run)
+### Android: hexagonrpcd as a service (#225 S3, 2026-12-14, desk work; built and run since p1215e, see "S6 results")
 
 Android's image had no hexagonrpcd (the earlier Android products only
 staged the ADSP firmware with `FW_SENSORS=0`). What S3 adds, all under
@@ -289,7 +289,7 @@ non-secure node works as `system` under Android, the ADSP restart
 behaviour (`echo stop`/`start` on its remoteproc), and denials.
 Untested on other variants like everything here.
 
-### HAL: our AIDL sensors HAL over the SSC (#225 S4/S5, 2026-12-14, desk work, not built or run)
+### HAL: our AIDL sensors HAL over the SSC (#225 S4/S5, 2026-12-14, desk work; built and run since p1215e, see "S6 results")
 
 Route C of the #225 research: our own `ISensors` (AIDL V3, the current
 frozen version in the LineageOS 24 tree) instead of Qualcomm's
@@ -302,7 +302,7 @@ SSC client code of S2. Files in `mainline/android/sensors/`, copied by
 | File | What |
 |---|---|
 | `ssc_core.{h,cpp}` | Android-free: SSC requests (lookup, attributes, enable 513/514, flush 2, disable 10, with `ssc-common.h`'s framing), indication/attribute/event decoders, rate mapping, ticks to boottime, axis remap |
-| `ssc_core_test.cpp` | host test of the above (68 checks, plain g++, see below) |
+| `ssc_core_test.cpp` | host test of the above (71 checks, plain g++, see below) |
 | `SscSensors.{h,cpp}` | the `ISensors` implementation and its reader thread |
 | `sensors-service.cpp` | `main`: waits for the SSC, then registers `ISensors/default` |
 | `android.hardware.sensors-service.doha.{rc,xml}` | init service `vendor.sensors-doha` (class hal, user system, `BLOCK_SUSPEND`), VINTF fragment |
@@ -413,11 +413,11 @@ hal_sensors)`, `qipcrtr_socket`, `wakelock_use`,
 `block_suspend`; reading `vendor_default_prop` for the `vendor.doha.sensors.*`
 properties is a guess) and the binary's label in `file_contexts`.
 
-**Host test** (no Android): in a scratch directory,
+**Host test** (no Android): `ONLY='^ssc-core' bash mainline/tests/run-host-tests.sh` runs it (since PR 880, with ASan and UBSan, `-Wall -Wextra -Werror`). By hand, in a scratch directory,
 `g++ -std=c++17 -Wall -I<repo>/mainline/android/sensors
 -I<repo>/mainline/sensors <repo>/mainline/android/sensors/ssc_core.cpp
 <repo>/mainline/android/sensors/ssc_core_test.cpp -o ssc_core_test &&
-./ssc_core_test`: 68 checks, including the S1 spec's 56-byte enable
+./ssc_core_test`: 71 checks, including the S1 spec's 56-byte enable
 message byte for byte, packed and unpacked float events, attributes
 with nested range pairs, proximity/cal/config events, a QMI response
 and a jumbo indication through a socketpair, rate rounding and clamping,
@@ -581,8 +581,8 @@ AOSP has the generic AIDL sensors HAL and a multi-HAL framework
 
 | Sensor | Mainline driver | DT node needed | Verdict |
 |---|---|---|---|
-| ToF | `drivers/iio/proximity/vl53l0x-i2c.c` (`st,vl53l0x`) or `vl53l1x-i2c.c` (`st,vl53l1x`) | `compatible`, `reg = <0x29>`, `reset-gpios` (xshut, gpio57), `vdd-supply` (gpio70 is VANA; model as a GPIO regulator), `interrupts` gpio58 | Works with DT only once the part is known. Chip ID read over I2C (`i2c-1`, `0x29`) settles VL53L0 vs VL53L1 (#132 item 3). Both drivers exist in the mainline tree here. Mark: whether `vl53l0x-i2c` supports the interrupt is unchecked. |
-| SX933x SAR | none. Mainline has `sx9310`, `sx9324`, `sx9360`, `sx9500` (`drivers/iio/proximity/sx_common.*`). The SX933x family uses 32-bit registers at `0x4xxx`/`0x8xxx` (see the init table at `trinket-doha-sensor-overlay.dtsi:57-120`), which is a different map | new `Semtech,sx933x` node | New IIO driver on top of `sx_common` or a port of `sx933x_sar.c` (**guess**: ~1 week; large vendor init table in DT, tuned per phone). Needed only for SAR backoff in the modem (`vendor.ril.radio.sar_sensor_distance`, `clean-room/sensors.md:448`). Low priority. |
+| ToF | `drivers/iio/proximity/vl53l0x-i2c.c` (`st,vl53l0x`) or `vl53l1x-i2c.c` (`st,vl53l1x`) | `compatible`, `reg = <0x29>`, `reset-gpios` (xshut, gpio57), `vdd-supply` (gpio70 is VANA; model as a GPIO regulator), `interrupts` gpio58 | Works with DT only once the part is known. Chip ID read over I2C (`i2c-1`, `0x29`) settles VL53L0 vs VL53L1 (#132 item 3). Both drivers exist in the mainline tree here. `vl53l0x-i2c` does support the interrupt (`vl53l0x_configure_irq()`, `vl53l0x_threaded_irq()`, `vdd_supply`, `reset_gpio`). Drafted as `mainline/patches-draft/0248` (`proximity@29` in `&i2c3`, XSHUT 57, INT 58, VANA 70 as a `regulator-fixed`); it validates against `st,vl53l0x.yaml`. The I2C chip-id read (VL53L0 vs L1, step 1 of the table above) is the only phone step left. |
+| SX933x SAR | none. Mainline has `sx9310`, `sx9324`, `sx9360`, `sx9500` (`drivers/iio/proximity/sx_common.*`). The SX933x family uses 32-bit registers at `0x4xxx`/`0x8xxx` (see the init table at `trinket-doha-sensor-overlay.dtsi:57-120`), which is a different map | new `semtech,sx933x` node (downstream: `Semtech,sx933x`) | **Not on `sx_common` as it is** (checked 2026-12-24, #226): `struct sx_common_reg_default` is `u8 reg; u8 def;` (`sx_common.h:27-28`) and `sx_common_probe()` takes the front end's regmap as is, which is 8-bit register / 8-bit value in `sx9310`, `sx9324` and `sx9360`. The SX933x has 16-bit register addresses (`0x4000`, `0x4004`, `0x4054`, `0x8020`, ... in `include/linux/input/sx933x.h`) and 32-bit big-endian values, so it needs either a standalone IIO driver or a reviewed change to `sx_common` (wider register defaults and regmap config) that would touch four other drivers. Drafted as a standalone driver: `mainline/patches-draft/0251`. Port of `sx933x_sar.c` (**guess**: ~1 week; large vendor init table in DT, tuned per phone). Needed only for SAR backoff in the modem (`vendor.ril.radio.sar_sensor_distance`, `clean-room/sensors.md:448`). Low priority. **Web check, 2026-12-24 (backlog 977): no upstream or posted-for-review SX933x IIO driver found.** Searched lore.kernel.org / patchwork (lore's search page returned 403 to the fetch tool, so via web search only), "sx933x", "sx9330", "sx9335": only the sx_common series for SX9324/SX9360 ([v10, Jan 2022](https://lore.kernel.org/all/20220101203817.290512-1-gwendal@chromium.org/T/)) and an unmerged 2018 sx932x patch ([spinics msg41206](https://www.spinics.net/lists/linux-iio/msg41206.html), SX9320/21/24, Enrico Granata, one reply from Jonathan Cameron). Only a downstream port exists: `sx9330.c` in a Samsung S10 kernel fork ([omnipha PR 254](https://github.com/omnipha/linux-samsung-s10-exynos9820/pull/254), merged 2026-12-05, 16/32-bit big-endian regmap, PH0/PH1 channels, threshold events; no upstream submission mentioned), which could serve as a reference for the register map ([SX9330 datasheet Rev 8](https://www.mouser.com/pdfDocs/SX9330_Final_DS_Rev8_0810211.pdf)). So a port would be a new standalone `sx933x.c` plus binding (not a `sx_common` front end, see above): the downstream `sx933x_sar.c` is 1428 lines, of which the init table in `trinket-doha-sensor-overlay.dtsi:57-140` is 83 register/value pairs (`Semtech,reg-num = <83>`; an earlier version of this row said about 64); estimate stays ~1 week. Android side: the `sar` sensor type is consumed only for SAR power back-off (section 2, row "SAR / capsense"), so nothing user-visible needs it. |
 | Double tap | touch controller driver (FocalTech/Himax/Novatek variants) | in the touch DT | Belongs to the touch port (`TOUCH-*`), not here; LineageOS uses `/sys/class/sensors/dt-gesture/enable` today (`clean-room/sensors.md:355`). |
 | SSC chips if the SSC were skipped | `st_lsm6dsx` (LSM6DSO), `mmc5633.c` (MMC5603-family), `ltr501`/`tsl2772`/`tsl2591` for similar light parts; none matches LTR2568 or TSL2540 exactly (**guess**, not checked per ID) | would need DT nodes | Not possible anyway: the bus belongs to the ADSP. |
 
@@ -710,7 +710,7 @@ PDM: service 'sensor_process' crash: 'EX:sensor_process:0x1:frpc_dsp:0xd2:PC=0xb
   same crash is in p1215b's log, at all four suspends; nobody noticed.
 - **Without suspend:** `kill -STOP $(pidof hexagonrpcd); sleep 1; kill -CONT
   $(pidof hexagonrpcd)` crashed it 5 of 5 times on p1221c.
-- **Fix.** Kernel patches 0129-0135: the fix merged upstream as
+- **Fix.** Kernel patches 0129-0135 (0129-0134 are upstream in v7.4 and drop on the move, KERNEL-74-MOVE.md; 0135 stays): the fix merged upstream as
   `28b1f55cba43` with its follow-up `d2aa638ce218`, their prerequisites, and
   one patch of ours (0135) for a known regression: upstream frees buffers the
   DSP may still use when it restarts. Ours leaks them instead, once per DSP
@@ -718,3 +718,42 @@ PDM: service 'sensor_process' crash: 'EX:sensor_process:0x1:frpc_dsp:0xd2:PC=0xb
 - **Result.** p1221d: ten times STOP/CONT without a crash, with USB in.
 - What a DSP restart does to sound, and how that froze the phone: AUDIO.md,
   "After an ADSP restart".
+
+## 8. Adaptive brightness (#225, 2026-12-26; desk work, not built or run)
+
+**What the regular build uses.** Its `dumpsys display` (bug report of
+2026-11-15) shows `SimpleMappingStrategy` with lux 0, 10, 30, 60, 100,
+150, 210, 255 and brightness 10, 20, 40, 70, 110, 160, 200, 255 (of
+255). Those are `device/qcom/common`'s arrays
+(`FrameworksResCommon_Sys`, a product overlay, which wins over the vendor
+ones). Motorola's 19 lux levels and 20 nits values
+(`device/motorola/amogus`, also `DEVICE_PACKAGE_OVERLAYS`) are not used,
+so the mainline overlay copies the two arrays only.
+
+**Backlight mapping**, brightness `f` = (setting - 1) / 254, panel level
+of 4095:
+
+- LineageOS: the composer writes `int(f * 254 + 1)` to a 0..255 sysfs
+  node (`display_builtin.cpp`), the 4.14 driver scales it by 4095/255
+  (`sde_connector.c`; `bl-min-level` 1, `bl-max-level` 4095).
+- Mainline: drm_hwcomposer writes `41 + 4054 * f`.
+
+| Setting | 2 | 10 (0 lux) | 20 | 40 | 70 | 110 | 160 | 200 | 255 |
+|---|---|---|---|---|---|---|---|---|---|
+| LineageOS | 32 (or 16, float rounding) | 160 | 321 | 642 | 1124 | 1766 | 2569 | 3211 | 4095 |
+| Mainline | 57 | 185 | 344 | 663 | 1142 | 1781 | 2579 | 3217 | 4095 |
+
+So the same curve gives the same light, at most 25 levels more. The
+measured light matched too (#285). The dimmed state is
+`config_screenBrightnessDimFloat` 0.05 on both builds (LineageOS's
+integer `Dim=3` is not used): level 244 on mainline. Setting 2 and 3 are
+level 57 and 73, above LineageOS's own minimum, and 41 (brightness 0) was
+not black (0.4 lux on paper, #285). Himax panel: not measured.
+
+**Lux.** Same TSL2540, same ADSP code and the phone's own persist
+registry (per-unit calibration, read only); our HAL passes `data[0]`
+(lux) through unchanged. Not compared side by side with the regular
+build. The sensor is on-change: the framework keeps using the last value,
+and switches the sensor off with the screen (the HAL then disables the SSC
+stream). How often the SSC reports changes is not measured;
+`mainline/android/brightness-check.sh` checks that it follows a hand.

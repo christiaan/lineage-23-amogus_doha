@@ -46,8 +46,8 @@ include $(KERNEL_PATH)/kernel.mk
 # eMMC is /sys/devices/platform/soc@0/4744000.mmc (the 4.14 kernel used
 # soc/4744000.sdhci). kernel.mk also sets DOHA_SELINUX from build.sh's
 # SELINUX (#231). init only honours "permissive"; anything else, also an
-# empty value, means enforcing.
-DOHA_SELINUX ?= permissive
+# empty value, means enforcing; enforcing is the default (#231).
+DOHA_SELINUX ?= enforcing
 BOARD_KERNEL_CMDLINE += \
     androidboot.hardware=doha \
     androidboot.boot_devices=soc@0/4744000.mmc \
@@ -160,6 +160,10 @@ WIFI_HAL_INTERFACE_COMBINATIONS := {{{STA}, 1}, {{AP}, 1}}, {{{STA}, 1}, {{P2P},
 
 # VINTF
 DEVICE_MANIFEST_FILE := $(DEVICE_PATH)/manifest.xml
+# Vendor interfaces our HALs declare (the NXP NFC HAL's INxpNfc, #235):
+# with target level 202604 check_vintf refuses any manifest HAL that no
+# framework matrix lists.
+DEVICE_FRAMEWORK_COMPATIBILITY_MATRIX_FILE := $(DEVICE_PATH)/framework_compatibility_matrix.xml
 
 # SELinux (#231): our services, devices and labels on top of the platform
 # policy and the generic system/sepolicy/vendor domains. Permissive or

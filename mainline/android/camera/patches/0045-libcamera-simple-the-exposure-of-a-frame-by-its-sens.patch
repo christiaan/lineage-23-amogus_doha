@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 19:29:20 +0000
+Subject: [PATCH 45/48] libcamera: simple: the exposure of a frame by its
+ sensor frame number
+
+With the software ISP the exposure control needs to know with which exposure
+and gain each measured frame was made. The pipeline handler looked that up
+by the number of the request, but the list of delayed controls is filled by the
+number of the sensor frame. They are the same only while there is a request
+for every frame. The CPU software ISP of the Moto G8 Plus makes 10-14
+pictures a second from 30 frames, so the two run apart at once, and the
+exposure control calculated with the exposure of some other frame. Its first
+10 measurements are used as they are, so the preview jumped between almost
+black and overexposed for seconds when the camera started
+(doha_android#347, seen in a screen recording of image p1244).
+
+Remember the sensor frame number with the request and use that. The list
+also had room for 16 frames only, too few for a few requests in flight at
+2 or 3 sensor frames per picture: make it 64.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ include/libcamera/internal/delayed_controls.h |  7 +++++-
+ src/libcamera/pipeline/simple/simple.cpp      | 23 ++++++++++++++++---
+ 2 files changed, 26 insertions(+), 4 deletions(-)
+
+diff --git a/include/libcamera/internal/delayed_controls.h b/include/libcamera/internal/delayed_controls.h
+index 692b8ed..62f5328 100644
+--- a/include/libcamera/internal/delayed_controls.h
++++ b/include/libcamera/internal/delayed_controls.h
+@@ -55,7 +55,12 @@ private:
+ 	};
+ 
+ 	/* \todo Make the listSize configurable at instance creation time. */
+-	static constexpr int listSize = 16;
++	/*
++	 * Must cover the frames from the start of an exposure to the end of its
++	 * statistics. With a software ISP that is slower than the sensor, that
++	 * is several times the number of requests in flight.
++	 */
++	static constexpr int listSize = 64;
+ 	class ControlRingBuffer : public std::array<Info, listSize>
+ 	{
+ 	public:
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index e0699ec..d525145 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -197,6 +197,8 @@ struct SimpleFrameInfo {
+ 	}
+ 
+ 	uint32_t frame;
++	/* The number the sensor gave the frame, larger if frames were dropped */
++	uint32_t sensorFrame = 0;
+ 	Request *request;
+ 	bool metadataRequired;
+ 	bool metadataProcessed;
+@@ -966,9 +968,13 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ 			return;
+ 		}
+ 
+-		if (converter_)
++		if (converter_) {
+ 			converter_->queueBuffers(buffer, conversionQueue_.front().outputs);
+-		else
++		} else {
++			SimpleFrameInfo *info = frameInfo_.find(request->sequence());
++			if (info)
++				info->sensorFrame = buffer->metadata().sequence;
++
+ 			/*
+ 			 * request->sequence() cannot be retrieved from `buffer' inside
+ 			 * queueBuffers because unique_ptr's make buffer->request() invalid
+@@ -976,6 +982,7 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ 			 */
+ 			swIsp_->queueBuffers(request->sequence(), buffer,
+ 					     conversionQueue_.front().outputs);
++		}
+ 
+ 		conversionQueue_.pop();
+ 		return;
+@@ -1039,8 +1046,18 @@ void SimpleCameraData::conversionOutputDone(FrameBuffer *buffer)
+ 
+ void SimpleCameraData::ispStatsReady(uint32_t frame, uint32_t bufferId)
+ {
++	/*
++	 * The delayed controls count the sensor's frames, not the requests. The
++	 * two differ as soon as the sensor delivers a frame while no request is
++	 * waiting, which is most of the time if the software ISP is slower than
++	 * the sensor.
++	 */
++	SimpleFrameInfo *info = frameInfo_.find(frame);
++	if (!info)
++		return;
++
+ 	swIsp_->processStats(frame, bufferId,
+-			     delayedCtrls_->get(frame));
++			     delayedCtrls_->get(info->sensorFrame));
+ }
+ 
+ void SimpleCameraData::metadataReady(uint32_t frame, const ControlList &metadata)
+-- 
+2.53.0
+

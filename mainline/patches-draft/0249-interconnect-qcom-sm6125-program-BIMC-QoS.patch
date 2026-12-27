@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 24 Dec 2026 12:00:00 +0000
+Subject: [PATCH] interconnect: qcom: sm6125: program BIMC QoS
+
+Mark the two BIMC masters AP-owned that downstream programs: apps_proc
+(port 0) and tcu_0 (port 4). Downstream msm-4.14 trinket-bus.dtsi has
+both on fab_bimc, which has no qcom,bypass-qos-prg, as qcom,ap-owned
+with qcom,qos-mode "fixed": mas_apps_proc qport 0, prio-lvl/rd/wr 0;
+mas_tcu_0 qport 4, prio-lvl/rd/wr 6. The table already holds the same
+port, mode, prio_level and areq_prio; only ap_owned was missing. The
+other four BIMC masters (snoc_bimc_rt/nrt, snoc_bimc, gpu_cdsp_bimc)
+are "bypass" downstream and need nothing: bypass writes BKE_EN = 0,
+the reset value.
+
+With ap_owned set, qnoc_probe() calls qcom_icc_set_bimc_qos() once per
+node: for a non-bypass mode it writes the four M_BKE_HEALTH_CFG
+registers (priolvl, areq_prio, limitcmds) and sets M_BKE_EN = 1 at
+qos_offset 0x8000 + the port's registers (0x8000 is downstream
+msm_bus_bimc_adhoc.c M_REG_BASE, the same macro QCM2290 cites).
+qcom_icc_rpm_set() also skips ap_owned nodes, but both have
+mas_rpm_id = -1, so no RPM vote that exists is lost.
+
+Precedent: mainline QCM2290 qcm2290.c marks mas_appss_proc ap_owned
+(BIMC, FIXED, port 0, prio 0), and msm8916.c marks mas_tcu0 ap_owned
+(BIMC, FIXED, port 5, prio 2). tcu_0 has no QCM2290 counterpart.
+
+No interface clock is added: downstream lists none for the BIMC
+masters, and QCM2290 writes its BIMC port with none either.
+
+Risk: this changes arbitration at the memory controller for the CPUs
+and the SMMU table walker. A wrong value can starve display or GPU
+(underrun, jank) or, if the BIMC register block is not accessible at
+probe, hang the bus. Drafted only, untested on hardware.
+
+Sources: downstream trinket-bus.dtsi (:120-133, :188-201), icc-rpm.c
+qcom_icc_set_bimc_qos(), qcm2290.c, msm8916.c.
+---
+ drivers/interconnect/qcom/sm6125.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/interconnect/qcom/sm6125.c b/drivers/interconnect/qcom/sm6125.c
+index ea77ff5f5..561bd2737 100644
+--- a/drivers/interconnect/qcom/sm6125.c
++++ b/drivers/interconnect/qcom/sm6125.c
+@@ -113,6 +113,7 @@ static struct qcom_icc_node apps_proc = {
+ 	.id = SM6125_MASTER_AMPSS_M0,
+ 	.channels = 1,
+ 	.buswidth = 8,
++	.qos.ap_owned = true,
+ 	.qos.qos_port = 0,
+ 	.qos.qos_mode = NOC_QOS_MODE_FIXED,
+ 	.qos.prio_level = 0,
+@@ -190,6 +191,7 @@ static struct qcom_icc_node tcu_0 = {
+ 	.id = SM6125_MASTER_TCU_0,
+ 	.channels = 1,
+ 	.buswidth = 8,
++	.qos.ap_owned = true,
+ 	.qos.qos_port = 4,
+ 	.qos.qos_mode = NOC_QOS_MODE_FIXED,
+ 	.qos.prio_level = 6,
+-- 
+2.53.0
+

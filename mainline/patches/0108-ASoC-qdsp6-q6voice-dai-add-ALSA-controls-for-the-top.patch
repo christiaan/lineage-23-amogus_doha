@@ -27,11 +27,12 @@ index e8fb390b1..0da168ffd 100644
  #include <linux/module.h>
  #include <linux/platform_device.h>
  #include <sound/soc.h>
-@@ -187,6 +188,53 @@ static int q6voice_put_mixer_playback(struct snd_kcontrol *kcontrol, struct snd_
+@@ -187,6 +188,55 @@ static int q6voice_put_mixer_playback(struct snd_kcontrol *kcontrol, struct snd_
  	return q6voice_put_mixer(kcontrol, ucontrol, false);
  }
  
-+static int q6voice_get_topology_kctrl(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
++static int q6voice_get_topology_kctrl(struct snd_kcontrol *kcontrol,
++				      struct snd_ctl_elem_value *ucontrol)
 +{
 +	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
 +	struct soc_mixer_control *mc =
@@ -51,7 +52,8 @@ index e8fb390b1..0da168ffd 100644
 +	return 0;
 +}
 +
-+static int q6voice_put_topology_kctrl(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
++static int q6voice_put_topology_kctrl(struct snd_kcontrol *kcontrol,
++				      struct snd_ctl_elem_value *ucontrol)
 +{
 +	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
 +	struct soc_mixer_control *mc =
@@ -81,7 +83,7 @@ index e8fb390b1..0da168ffd 100644
  static const struct snd_kcontrol_new cs_voice_tx_mixer_controls[] = {
  	SOC_SINGLE_EXT("PRI_MI2S_TX", PRIMARY_MI2S_TX, CS_VOICE, 1, 0,
  		       q6voice_get_mixer_capture, q6voice_put_mixer_capture),
-@@ -326,6 +374,8 @@ static const struct snd_soc_component_driver q6voice_dai_component = {
+@@ -326,6 +376,8 @@ static const struct snd_soc_component_driver q6voice_dai_component = {
  	.name = DRV_NAME,
  	.open = q6voice_dai_open,
  

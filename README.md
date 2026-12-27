@@ -10,113 +10,139 @@ public, so ticket numbers like `#225` in the docs refer to issues you can't
 open; the docs themselves carry what was found. Serial numbers in the docs
 are replaced by `<test-unit>` (XT2019-1, Tianma FT8719 panel with FocalTech
 touch, FPC fingerprint) and `<himax-unit>` (Dongshan HX83112A panel with Himax
-touch).
+touch). In the scripts the same two are `TESTUNIT01` and `HIMAXUNIT1`, because
+most scripts refuse any other serial: put your own test phone's serial there
+(start with `DOHA_TEST_SERIAL` in `mainline/android/lib/doha-test.sh`). The
+SIMs and their networks are placeholders too (`DataSIM`, `othersim`,
+`20499`, ...).
 
-## Where things stand (2026-12-21)
+## Where things stand (2026-12-27)
 
-This snapshot goes with our image p253k (rear camera, flashlight). The pinned radio service is newer
-than any image (it was tested on the PC only, see below). Reached, on the
-Tianma/FocalTech unit:
+The newest image that ran on a phone is our p1245-install. It is installed on
+slot B of the Tianma/FocalTech unit, without the bring-up timer of the test
+images, next to LineageOS 24.0 on slot A, and is in normal use. Two caveats
+about this copy:
 
-- Kernel: mainline with 195 patches (`mainline/patches/`; 193 in this copy,
-  0158 and 0196 are private, see the camera below): SM6125 interconnect, DSI panels, SPI touch (FocalTech and Himax), PMI632 charger,
-  remoteprocs (ADSP, CDSP, modem), Wi-Fi fixes, CPU idle states, microphones,
-  call audio (the q6voice series by its upstream authors), and more.
-- Android boots to the home screen: SurfaceFlinger on drm_hwcomposer, Mesa
-  freedreno on the Adreno 610, touch and keys, Bluetooth, Wi-Fi, the modem,
-  speaker playback, USB adb/MTP, and the sensors over the ADSP (accelerometer,
-  light, proximity, ...).
-- With a SIM: LTE registration, outgoing calls with sound both ways on the
-  earpiece and the loudspeaker, incoming calls ring, sending an SMS
-  (`MODEM.md`, `AUDIO.md` section 5; on call audio, `AUDIO.md` is newer than
-  the session log in `MODEM.md`).
-- Mobile data worked once (IPv4 on LTE, 2026-12-17) with an earlier version of
-  the radio service; see below for the switch.
-- The phone survives a crash of the audio DSP: 40 forced crashes on image
-  p1221j without a freeze, and sound, microphone and sensors come back. The
-  crash at every suspend is fixed. An alarm rang from sleep on p1221d, but
-  suspend and alarms weren't tried again with the crash recovery that came
-  after it, nor was a crash during a call.
-- Android shows a battery level, estimated from the voltage (first seen on
-  p1221f).
-- Memory runs at full speed (p1221o): the CPUs vote DDR bandwidth (patches
-  0170-0172), and `ssbd=force-off` in `cmdline-doha.txt` removes a firmware
-  call on every big-core kernel entry. Big-core copy went from 581 to 5206
-  MB/s (`INTERCONNECT.md`).
-- The front camera works in Android (Aperture, images p1221o to p1221z):
-  preview at 30 fps, photos at 2872x2160, 720p and 1080p video, photo/video
-  switches, upright and not mirrored. 3-minute 1080p recordings no longer have
-  1 s gaps (patch 0174, p1221x). A GPU software ISP is opt-in
-  (`persist.vendor.doha.camera.gpu_isp=1`, p1221y); the CPU path stays the
-  default. Colours and lens shading aren't calibrated (`CAMERA.md`).
-  **This copy can't build its driver**: the sensor's register settings
-  (patch 0158) are the vendor's tuning and aren't published, so this copy
-  sets `persist.vendor.doha.camera=0` and leaves `s5k2x5.ko` out. The
-  scripts in `mainline/camera/` need that driver too.
-- The rear main camera (Samsung S5KGM1, 12 MP) works in Android on one unit
-  (image p253k, `rear=1` loaded by hand, `CAMERA.md` C4): Aperture takes
-  photos (2000x1500 JPEG) and 1080p video through the hardware encoder, at
-  19.4 fps because the CPU software ISP is the limit. Colours and lens shading
-  aren't calibrated, and there is no autofocus (the actuator isn't
-  described). Its register settings (patch 0196) are private too, so this
-  copy leaves `s5kgm1.ko` out as well. Camera ids swap between boots; the
-  facing is right.
-- The rear flashlight: the quick-settings tile switches the LED on and off
-  through the camera HAL (p253k). Flash mode (strobe) is untested.
-- Bluetooth survived 20 of 20 forced suspend cycles (image p331g, patches
-  0184-0188). With the Wi-Fi patches 0176/0177, a natural sleep run (cable out,
-  Wi-Fi on, Bluetooth off, 105 min, image p1219w) had 34 suspends, no WLAN
-  firmware assert and no modem restart; the same network without the patches
-  asserted after about 520 s of sleep (`WIFI.md`, `SLEEP.md`). One network,
-  one unit.
-- The PMI632 battery current is read from the gauge with the right sign
-  (p302r, `PMI632-CHARGER.md`). A battery level from the gauge (patches 0200,
-  0201, image p302t) ran with the cable in: 96 % at boot, it followed a CPU
-  load test sensibly. Not tested on battery, and the phone still doesn't
-  charge under mainline.
-- Hardware H.264 encoding through Venus (p1221u): 1080p recordings at
-  29.9 fps with the codec service at 18 % CPU instead of 272 % (`VIDEO.md`).
+- It is a little newer than that image. Not run on a phone yet: kernel patch
+  0281 (the audio codec after system sleep) and "Wake screen for
+  notifications" being on by default.
+- Our images also carry a few unfinished branches that aren't in the public
+  code: HEVC decoding, the routing for speaker protection, and work on USB
+  unbind. An image built from this copy doesn't have those.
 
-In the tree, but not or only partly tested on the phone (the docs say which):
-answering and rejecting calls, the earpiece as the default and the volume
-keys in a call, the screen going off at the ear, receiving SMS (fixed after
-a first test failed), the mobile data switch in Settings with a SIM in, approving
-mobile data for a new SIM through a property (PC only), the
-fix for recordings that went silent (patch 0126), hotspot, hardware H.264
-decode. Images boot with SELinux permissive by default; `SELINUX=enforcing` builds one that enforces, which
-ran on the phone (`ANDROID-USERSPACE.md` section 24).
+Reached on that unit (the image name says where it was seen):
+
+- **Kernel:** Linux 7.4 with 264 patches (261 in this copy in
+  `mainline/patches/`; 0158, 0196 and 0204 are private, see the cameras
+  below): interconnect, DSI panels, SPI touch (FocalTech and Himax), PMI632
+  charger, remoteprocs (ADSP, CDSP, modem), Wi-Fi fixes, CPU idle and deep
+  sleep, microphones, call audio (the q6voice series by its upstream
+  authors), and more.
+- **Installed for good:** boot, system and vendor on slot B with their own
+  userdata, 5 of 5 reboots clean, and the way back to LineageOS on slot A
+  tested (p1237-install, `SLOT-SWITCH-252.md`). Newer images go over it with
+  the data kept.
+- **Android** boots to the home screen with SELinux enforcing: SurfaceFlinger
+  on drm_hwcomposer, Mesa freedreno on the Adreno 610, touch and keys,
+  Bluetooth audio, Wi-Fi, speaker, microphones, USB adb.
+- **A night on battery: 1.1 %/h** (p1245-install, 2026-12-27): 10 h 35 min
+  unplugged with Wi-Fi on and mobile data on for most of it, deep sleep on, asleep
+  97.8 % of the time, no restart. One night, one unit.
+- **Calls:** outgoing calls over VoLTE, with both sides heard on the earpiece
+  and the call on LTE throughout; incoming calls ring and can be answered, but
+  so far only seen over 2G (p1235-install). The modem's own IMS client does
+  the work (`VOLTE-PLAN.md`). It only works with a SIM the modem firmware has
+  a carrier profile for (one of our two). The screen goes off at the ear.
+- **SMS** both ways and **mobile data** (p1235-install).
+- **Sensors** over the ADSP: rotation (p1232) and proximity (p1235-install)
+  work with SELinux enforcing.
+- **Front camera** (Aperture, images p1221o to p1221z): preview at 30 fps,
+  photos at 2872x2160, 720p and 1080p video at 30 fps.
+- **Rear main camera** (Samsung S5KGM1, 12 MP), on by default in our images
+  since p1243: photos, and 1080p video at 19 to 20 fps, because the software
+  ISP on the CPU is the limit (p1245-install). Fixed focus. The flashlight
+  tile works (p253k).
+  Colours of both cameras aren't calibrated (`CAMERA.md`).
+  **This copy can't build the two sensor drivers.** Their register settings
+  are the vendor's tuning and aren't published (patches 0158 for the front,
+  0196 and 0204 for the rear camera). So this copy sets
+  `persist.vendor.doha.camera=0` and leaves `s5k2x5.ko` and `s5kgm1.ko` out
+  of the config, the module list and the build check. Patch 0205 is here
+  without its change to the private header; 0205 and 0206 (the 1080p60
+  sensor mode) are of no use without it. The scripts in `mainline/camera/`
+  need those drivers too.
+- **Video:** H.264 encoding and H.264 and VP9 decoding through Venus
+  (p1221u, p1230, `VIDEO.md`).
+- **GNSS:** first fix 39 s after the start, at a window (combo-1214d). Not
+  tested outdoors with SELinux enforcing.
+- **Hotspot** comes up on 2.4 and 5 GHz (p1245-install); no client joined in
+  that test.
+- Notification LED (p74a), Bluetooth through suspend (p331g), recovery from a
+  crash of the audio DSP (40 forced crashes on p1221j).
+
+In the tree, but not or only partly tested on a phone (the docs say which):
+incoming VoLTE calls, the headphone jack (built in, no headset plugged in
+yet), charging at 1.5 A from a wall charger (off by default; only the detection
+of one charger was tried), adaptive brightness (available, not tried), the
+vibration motor (it runs, heard by the microphone, but no person has felt it
+yet), NFC (the chip answers; we have no result for reading a tag), the
+charging picture with the phone switched off, SIM swaps while running,
+microSD.
 
 **Know before you use it:**
 
-- **You can't call emergency services with this. Never rely on it as a
-  phone.** Since image p1220c the radio service refuses emergency numbers
-  and every number of up to 6 digits. The pinned radio service now has code
-  that dials an emergency call (`MODEM.md`, "Emergency calls"), but the
-  guard still refuses it, and it never ran on a phone. With the guard off it
-  would really call the emergency services: never test that.
+- **You can't call emergency services (112, 911) with this. Never rely on it
+  as your only phone.** A guard in the radio service refuses emergency numbers
+  and every number of up to 6 digits, on purpose, so that a test can't reach
+  the emergency services by accident. The code behind it that dials an
+  emergency call never ran on a phone (`MODEM.md`, "Emergency calls"). With
+  the guard off it would really call them: never test that. The guard only
+  covers calls made through the radio service, not SIM toolkit calls, eCall or
+  other programs that talk to the modem.
 - **Don't test calls with an older snapshot** (p1219c,
   `qcom-open-daemons` `78eb00b` or older): it has no such guard, so dialling
   112 or 911 there can really reach the emergency services. Leave the guard
-  on (`allow-real-emergency-calls` in `crates/qmi` switches it off). It only
-  covers calls made through the radio service, not SIM toolkit calls, eCall
-  or other programs that talk to the modem.
-- **The battery doesn't charge while mainline Android runs**, also with the
-  cable in: the level only goes down, and test builds (`ADB_KEY`) don't shut
-  down at 0 %. Reboot to your normal ROM to charge (`PMI632-CHARGER.md`).
-- **Mobile data can cost money.** It was off on a freshly wiped phone
-  (p1221h, no SIM in) and is meant to follow the switch in Settings. A new SIM
-  needs the switch on, off and on again with that SIM in; the pinned radio
-  service also takes an approval through `vendor.radio.open.approve_sim`
-  (as root, with the switch on; `ANDROID-USERSPACE.md`). None of this was
-  tried on a phone with a SIM in yet, only on the PC, so don't count on it to
-  protect you from costs. Roaming is on once the switch is on. Remove the value of
-  `persist.vendor.radio.open.data_sim` from logs you share: it can identify
-  your SIM.
+  on (`allow-real-emergency-calls` in `crates/qmi` switches it off).
+- **You will lose data.** A test run and the installation on slot B erase
+  userdata, and so does going back to the ROM on slot A. Both systems use the
+  same userdata partition and can't read each other's. There is no recovery,
+  no update mechanism and no backup. Once slot B is marked as booted
+  successfully, the phone no longer falls back to slot A by itself when mainline
+  doesn't boot; you need fastboot and a PC.
+- **It charges the battery by itself now, with our own driver**, on by default
+  (`CONFIG_CHARGER_QCOM_PMI632_CONTROL_DEFAULT=y`): up to 4.2 V (about 87 %
+  of a full battery) at 500 mA, with limits for temperature, voltage and
+  current in the driver. Seen charging and stopping at 4.2 V (p1234), but no
+  complete charge from low to full was watched yet, and only on one unit. A
+  mistake in a charger driver can damage a battery or worse: don't leave it
+  charging unattended, and leave `wall_charge` (1.5 A) off.
+  `qcom_pmi632_charger.allow_control=0` on the kernel command line turns
+  charging off (`PMI632-CHARGER.md`). The battery level is a software estimate.
+- **The loudspeaker has no working protection.** The amplifier's protection
+  isn't in the sound path in this copy, only a cap on its gain, which is why
+  it plays quieter than the regular ROM. Don't raise the gains: that can
+  destroy the speaker (`AUDIO.md`).
+- **Mobile data can cost money.** It is off after a wipe and then simply
+  follows the switch in Settings, for any SIM you put in, with roaming on once
+  the switch is on. `setprop persist.vendor.radio.open.data 0` as root blocks
+  it (`ANDROID-USERSPACE.md`, section 26). The scripts' check on the SIM only
+  knows our placeholder name `DataSIM`.
+- **VoLTE needs your own network codes.** The radio service opens the IMS
+  connection only on networks listed in `persist.vendor.radio.open.ims_plmn`,
+  and `device.mk` has the placeholder `20499` there in this copy.
+- **It can hang.** Two reboots of p1236 hung for good (fixed since,
+  `WATCHDOG.md`), and the cause of a later hang isn't known. A hang in deep
+  sleep wasn't seen, but nothing would catch it: the two safety nets for that
+  are off by default (`SLEEP.md`). A long press on power restarts the phone.
 - Builds made with `ADB_KEY` (test builds) have a debug hook: `setprop
   debug.doha.return 1` from any adb shell **erases userdata** and reboots to
   the other slot. Their bring-up timer does the same by itself when the kernel
   command line has `androidboot.doha.timeout=<seconds>` and that time is up.
-  Builds without `ADB_KEY` have neither.
+  They also don't shut down at 0 % battery. Builds without `ADB_KEY` have none
+  of this.
+- Android reports a locked bootloader and a verified boot, also when that
+  isn't so, as LineageOS does (`ANDROID-USERSPACE.md`, section 28). Keys and
+  storage encryption are done in software, without TrustZone.
 - The kernel command line has `ssbd=force-off`: the big cores run without
   Spectre v4 protection (the 4.14 kernel had none either).
 - Most hum measurements in `AUDIO.md` (runs 8-25) were made while the
@@ -125,17 +151,20 @@ ran on the phone (`ANDROID-USERSPACE.md` section 24).
 
 Open (rough order of the work):
 
-- Headset jack (WCD937x), VoLTE/IMS
-- Charging from Android, the battery level from the PMI632 QG gauge (only tried with the cable in), thermal, suspend and battery drain
-- GNSS and haptics (open HALs are in the tree; the docs here record no
-  working result on the phone yet)
-- NFC, notification LED, flash (strobe) mode
+- One watched charge from about 40 % to full, faster charging, a real battery
+  gauge driver
+- Incoming VoLTE, VoLTE on SIMs without a carrier profile, emergency calls
+- What a user still misses compared with the regular LineageOS build:
+  `LINEAGE-PARITY.md` lists it row by row
+- Speaker protection and volume, headphone jack with a real headset, haptics,
+  NFC
+- Rear camera: autofocus, colours, more than 20 fps; the other rear cameras
+  (desk study in `REAR-CAMERAS.md`)
+- HEVC decoding, Vulkan, second SIM, Bluetooth headset calls
 - Fingerprint and hardware KeyMint (needs the TrustZone path)
-- The other two rear cameras (desk study in `REAR-CAMERAS.md`), rear autofocus,
-  colour calibration of both working cameras
 - **HX83112A (Himax) panel and touch: written, but never tested on Android**,
   because our only Himax phone is a borrowed daily-use phone
-- SELinux enforcing by default, packaging/OTA (plan in `PACKAGING.md`)
+- Packaging and updates (plan in `PACKAGING.md`)
 
 The newest phone results are in the list above; some docs still say "not run
 yet" about the same work.
@@ -145,6 +174,9 @@ Start with:
 - `docs/mainline/ANDROID-USERSPACE.md`: the Android side, milestone by
   milestone (section 9 has the milestone table, sections 12 onward the
   results)
+- `docs/mainline/README.md`: an index of all docs with a line on each
+- `docs/mainline/LINEAGE-PARITY.md`: what differs for a user from the regular
+  LineageOS build
 - `docs/mainline/SM6125-STATUS.md`: kernel subsystem status
 - `docs/mainline/FIRST-BOOT.md`: how the kernel and boot image are built
 - `docs/clean-room/`: interface documents for the closed Qualcomm/Motorola
@@ -181,7 +213,7 @@ Useful without touching the phone:
 - read the patches in `mainline/patches/` against upstream Linux and point
   out bugs or upstream work we missed
 - the open items above: find existing upstream or postmarketOS work for
-  SM6125/SM6115 (PMI632 QG gauge, WCD937x headset jack, NQ-NCI NFC)
+  SM6125/SM6115 (PMI632 QG gauge, WCD937x headset jack, DW9767 focus motor)
 
 ### 3. Test on the phone
 
@@ -189,10 +221,20 @@ There are no prebuilt test images, and there won't be while the images
 carry Qualcomm/Motorola firmware: that firmware isn't ours to share. Phone
 tests have to wait until the image loads the firmware from the phone's own
 partitions (as stock Android does), or until you build it yourself with
-`mainline/firmware/extract.sh` on your own phone. For reference, a mainline test run currently **erases userdata and
-flashes the B slot's system and vendor**, then `fastboot boot`s the mainline
-kernel; the active slot stays A, so a plain reboot returns to your installed
-ROM (whose data is gone). Only do this on a phone whose data you don't need.
+`mainline/firmware/extract.sh` on your own phone. For reference, there are two
+ways to run the full image, and both **erase userdata**:
+
+- a test run (`mainline/android/test-boot.sh run`) flashes the B slot's system
+  and vendor, then `fastboot boot`s the mainline kernel; the active slot stays
+  A, so a plain reboot returns to your installed ROM (whose data is gone);
+- the installation (`mainline/android/install-slotb.sh`) also flashes
+  `boot_b` and makes slot B active. Read `SLOT-SWITCH-252.md` first: switching
+  slots with different firmware in A and B can hard-brick the phone, which is
+  why the script compares them.
+
+Only do this on a phone whose data you don't need. The build makes enforcing
+images by default and then insists on a bring-up timer (`SELINUX`,
+`SELINUX_NO_RETURN` in `mainline/android/build.sh`).
 
 ### 4. Testing with your own firmware (kernel-only boot)
 
@@ -233,8 +275,9 @@ not in an issue either. Send logs only.
    ```
 
 3. **Build the kernel and boot image** (`docs/mainline/FIRST-BOOT.md`,
-   "Build from scratch"): clone torvalds/linux, check out `693c2e04e3f1`
-   (the series is against it), `git am mainline/patches/*.patch`, then
+   "Build from scratch"): clone torvalds/linux, check out `v7.4`
+   (`87b69755cfd3`, the series is against it), `git am
+   mainline/patches/*.patch`, then
 
    ```
    KSRC=~/linux FW_STAGE=~/fw-stage FW_EFS=0 FW_SENSORS=0 \
@@ -289,7 +332,13 @@ after a failed boot).
 - `mainline/userspace/pins.txt`: pinned userspace sources;
   `qcom-open-daemons` (clean-room radio, GNSS, sensors and other
   services) is at github.com/christiaan/qcom-open-daemons, pinned commit
-  on its `main` branch
+  `0ddbb85e2729841581f5952d97d26a1f8e9e7207` on its `main` branch
+- `mainline/tests/run-host-tests.sh`: runs the host selftests of the scripts,
+  without a phone. Known failures: `container-build-selftest` (two
+  checks of `doha_bootlog.sh`), the coverage check for `volte-probe.sh` and
+  `deepsleep-check.sh` (the runner doesn't list them; they pass on their own)
+  and, only in this copy, `smoke-test-serial-selftest`, which tests a script
+  that isn't in this repository
 
 Build scripts assume our build host's layout (`~/android/...`, containers);
 expect to adapt paths.

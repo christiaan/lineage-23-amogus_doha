@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 23 Dec 2026 12:00:00 +0000
+Subject: [PATCH] interconnect: qcom: sm6125: program SNOC QoS
+
+Until now no SM6125 node was AP-owned, as in SM6115, so the QoS values
+in the tables were never written and the NoC kept its boot defaults.
+
+Mark ten system NoC masters AP-owned whose port, mode and priority
+come from the downstream msm-4.14 trinket-bus.dtsi (fab-sys_noc:
+qcom,base-offset 0x15000, qcom,qos-off 0x1000, the QNOC stride icc-rpm
+uses): crypto_c0 (port 22), qxm_pimem (20), qhm_qdss_bam (2), qhm_qup0
+(0), qhm_qup1 (1), qxm_ipa (3), xm_qdss_etr (12), xm_sdc1 (17), xm_sdc2
+(23) and xm_usb3_0 (24), all qcom,ap-owned, "fixed", prio 2 there.
+Probe then writes their default priority (2) and clears urgent
+forwarding, which is what downstream msm_bus_qnoc_adhoc.c
+noc_set_qos_dflt_prio() and noc_set_qos_forwarding() write. None of
+them has an RPM ID, so no RPM vote is lost.
+
+Left out on purpose:
+- BIMC: downstream trinket-bus.dtsi sets qos-mode "bypass" on its four
+  masters (mas_snoc_bimc_rt, _nrt, mas_snoc_bimc, mas_gpu_cdsp_bimc), so
+  they need no QoS write. Only apps_proc (port 0, prio 0) and tcu_0 (port
+  4, prio 6) are "fixed"; the offset 0x8000 is sourced (msm_bus_bimc_adhoc.c
+  M_REG_BASE), but they are a separate step.
+- The MM virt nodes (MDP, VFE, Venus, CPP, JPEG): a separate step.
+- Downstream's qnm_gpu_qos (port 16): the driver folds the GPU path
+  and has no such node.
+- xm_ufs_mem (port 25), although downstream marks it AP-owned too:
+  doha boots from eMMC, so UFS has no consumer, its AXI clock is
+  likely still off at SNOC probe, and QCM2290 has no precedent for it.
+
+No interface clocks are added. Downstream lists no QoS clocks for
+fab-sys_noc or its masters (no bus_qos_clk, no qcom,node-qos-clks in
+trinket-bus.dtsi; the masters' "node_clk" entries are RPM bandwidth
+clocks that msm_bus_fabric_adhoc.c msm_bus_init_qos() does not enable).
+Mainline QCM2290 (drivers/interconnect/qcom/qcm2290.c, qcm2290_snoc,
+same SNOC at 0x1880000) marks SNOC ports 22, 20, 2, 0, 3, 12, 17, 23
+and 24 AP-owned at prio 2, offset 0x15000, with no intf_clocks: nine
+of the ten ports here have that precedent. Port 1 (qhm_qup1) does not:
+there port 1 is mas_qpic, not QUP1. SM6115 lists cpu_axi, ufs_axi,
+usb_axi and ipa (drivers/interconnect/qcom/sm6115.c lines 17-22, used
+by sm6115_sys_noc) but marks no node AP-owned, so it never writes QoS
+with them.
+
+The risk of this patch is that a QoS write to a port whose AXI clock is
+off hangs the bus at probe. Residual: if the SNOC probe defers past
+late_initcall (it waits for the SMD RPM), clk_disable_unused may
+already have gated the SDC2, USB or IPA AXI clocks by then.
+
+Doha draft, untested on hardware.
+---
+ drivers/interconnect/qcom/sm6125.c | 21 ++++++++++++++++++---
+ 1 file changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/interconnect/qcom/sm6125.c b/drivers/interconnect/qcom/sm6125.c
+index ea77ff5..a0e1e89 100644
+--- a/drivers/interconnect/qcom/sm6125.c
++++ b/drivers/interconnect/qcom/sm6125.c
+@@ -13,9 +13,14 @@
+ #include "icc-rpm.h"
+ 
+ /*
+- * Like on SM6115, no node is marked AP-owned yet, so the QoS settings
+- * below are not written to the NoCs. Bandwidth is voted to the RPM only
+- * for the nodes the RPM owns (those with an RPM master or slave ID).
++ * Bandwidth is voted to the RPM only for the nodes the RPM owns (those
++ * with an RPM master or slave ID).
++ *
++ * The SNOC masters that downstream trinket-bus.dtsi marks qcom,ap-owned
++ * with a qport, qos-mode and prio are AP-owned here too, so probe writes
++ * their default priority and urgent forwarding, as downstream and
++ * QCM2290 do. The BIMC and the MM virt nodes keep their QoS values
++ * unwritten: BIMC bypass masters need none; apps_proc, tcu_0 not yet.
+  */
+ 
+ enum {
+@@ -603,6 +608,7 @@ static struct qcom_icc_node crypto_c0 = {
+ 	.id = SM6125_MASTER_CRYPTO_CORE0,
+ 	.channels = 1,
+ 	.buswidth = 8,
++	.qos.ap_owned = true,
+ 	.qos.qos_port = 22,
+ 	.qos.qos_mode = NOC_QOS_MODE_FIXED,
+ 	.qos.areq_prio = 2,
+@@ -678,6 +684,7 @@ static struct qcom_icc_node qxm_pimem = {
+ 	.id = SM6125_MASTER_PIMEM,
+ 	.channels = 1,
+ 	.buswidth = 8,
++	.qos.ap_owned = true,
+ 	.qos.qos_port = 20,
+ 	.qos.qos_mode = NOC_QOS_MODE_FIXED,
+ 	.qos.areq_prio = 2,
+@@ -692,6 +699,7 @@ static struct qcom_icc_node qhm_qdss_bam = {
+ 	.id = SM6125_MASTER_QDSS_BAM,
+ 	.channels = 1,
+ 	.buswidth = 4,
++	.qos.ap_owned = true,
+ 	.qos.qos_port = 2,
+ 	.qos.qos_mode = NOC_QOS_MODE_FIXED,
+ 	.qos.areq_prio = 2,
+@@ -706,6 +714,7 @@ static struct qcom_icc_node qhm_qup0 = {
+ 	.id = SM6125_MASTER_QUP_0,
+ 	.channels = 1,
+ 	.buswidth = 4,
++	.qos.ap_owned = true,
+ 	.qos.qos_port = 0,
+ 	.qos.qos_mode = NOC_QOS_MODE_FIXED,
+ 	.qos.areq_prio = 2,
+@@ -720,6 +729,7 @@ static struct qcom_icc_node qhm_qup1 = {
+ 	.id = SM6125_MASTER_QUP_1,
+ 	.channels = 1,
+ 	.buswidth = 4,
++	.qos.ap_owned = true,
+ 	.qos.qos_port = 1,
+ 	.qos.qos_mode = NOC_QOS_MODE_FIXED,
+ 	.qos.areq_prio = 2,
+@@ -745,6 +755,7 @@ static struct qcom_icc_node qxm_ipa = {
+ 	.id = SM6125_MASTER_IPA,
+ 	.channels = 1,
+ 	.buswidth = 8,
++	.qos.ap_owned = true,
+ 	.qos.qos_port = 3,
+ 	.qos.qos_mode = NOC_QOS_MODE_FIXED,
+ 	.qos.areq_prio = 2,
+@@ -770,6 +781,7 @@ static struct qcom_icc_node xm_qdss_etr = {
+ 	.id = SM6125_MASTER_QDSS_ETR,
+ 	.channels = 1,
+ 	.buswidth = 8,
++	.qos.ap_owned = true,
+ 	.qos.qos_port = 12,
+ 	.qos.qos_mode = NOC_QOS_MODE_FIXED,
+ 	.qos.areq_prio = 2,
+@@ -784,6 +796,7 @@ static struct qcom_icc_node xm_sdc1 = {
+ 	.id = SM6125_MASTER_SDCC_1,
+ 	.channels = 1,
+ 	.buswidth = 8,
++	.qos.ap_owned = true,
+ 	.qos.qos_port = 17,
+ 	.qos.qos_mode = NOC_QOS_MODE_FIXED,
+ 	.qos.areq_prio = 2,
+@@ -798,6 +811,7 @@ static struct qcom_icc_node xm_sdc2 = {
+ 	.id = SM6125_MASTER_SDCC_2,
+ 	.channels = 1,
+ 	.buswidth = 8,
++	.qos.ap_owned = true,
+ 	.qos.qos_port = 23,
+ 	.qos.qos_mode = NOC_QOS_MODE_FIXED,
+ 	.qos.areq_prio = 2,
+@@ -826,6 +840,7 @@ static struct qcom_icc_node xm_usb3_0 = {
+ 	.id = SM6125_MASTER_USB3,
+ 	.channels = 1,
+ 	.buswidth = 8,
++	.qos.ap_owned = true,
+ 	.qos.qos_port = 24,
+ 	.qos.qos_mode = NOC_QOS_MODE_FIXED,
+ 	.qos.areq_prio = 2,
+-- 
+2.53.0
+

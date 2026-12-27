@@ -51,8 +51,8 @@ The source is held while a host has the gadget configured, so a forced
 wakeup (intended). The policy helpers in core.h are local to this tree,
 not an upstream proposal.
 
-Link: Forgejo christiaan/doha_android#195
-Link: Forgejo christiaan/doha_android#244
+Forgejo: christiaan/doha_android#195
+Forgejo: christiaan/doha_android#244
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  drivers/usb/dwc3/core.h   | 59 +++++++++++++++++++++++++++++++++++++++

@@ -15,8 +15,11 @@
     address, and the HAL switches the amplifiers (DohaCallAudio). The policy
     engine prefers it for calls; media, ringtones and alarms go to the
     Speaker, which also stays the default. The HAL ignores it outside a
-    call, and plays on the speaker if the kernel has no earpiece. Headset
-    comes later.
+    call, and plays on the speaker if the kernel has no earpiece.
+    Wired headset, headphones and line out (#224) are removable: they have no
+    address and aren't attached, the framework connects them when the jack
+    reports a plug. The HAL plays them on device 4 (MultiMedia4) and switches
+    the mic to the headset's, on the same device 0.
     Playback and capture need two front ends: mainline's q6routing keeps
     one back-end port per front-end session, so routing MultiMedia1 to
     both PRI_MI2S_RX and PRI_MI2S_TX leaves only the last one set, and
@@ -54,7 +57,15 @@
         <devicePort tagName="Earpiece" type="AUDIO_DEVICE_OUT_EARPIECE" role="sink"
                     address="CARD_0_DEV_1">
         </devicePort>
+        <devicePort tagName="Wired Headset" type="AUDIO_DEVICE_OUT_WIRED_HEADSET" role="sink">
+        </devicePort>
+        <devicePort tagName="Wired Headphones" type="AUDIO_DEVICE_OUT_WIRED_HEADPHONE" role="sink">
+        </devicePort>
+        <devicePort tagName="Line Out" type="AUDIO_DEVICE_OUT_LINE" role="sink">
+        </devicePort>
         <devicePort tagName="Built-In Mic" type="AUDIO_DEVICE_IN_BUILTIN_MIC" role="source">
+        </devicePort>
+        <devicePort tagName="Wired Headset Mic" type="AUDIO_DEVICE_IN_WIRED_HEADSET" role="source">
         </devicePort>
     </devicePorts>
     <routes>
@@ -62,7 +73,13 @@
                sources="primary output"/>
         <route type="mix" sink="Earpiece"
                sources="primary output"/>
+        <route type="mix" sink="Wired Headset"
+               sources="primary output"/>
+        <route type="mix" sink="Wired Headphones"
+               sources="primary output"/>
+        <route type="mix" sink="Line Out"
+               sources="primary output"/>
         <route type="mix" sink="primary input"
-               sources="Built-In Mic"/>
+               sources="Built-In Mic,Wired Headset Mic"/>
     </routes>
 </module>

@@ -94,11 +94,37 @@ PRODUCT_COPY_FILES += \
 PRODUCT_COPY_FILES += \
     $(DOHA_TOUCH_FW_SRC)/aw8695_haptic_doha.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/aw8695_haptic_doha.bin
 
+# CS35L41 speaker protection firmware (#366). The ASoC driver asks for
+# cirrus/cs35l41-dsp1-spk-prot-doha-<spk|rcv>.wmfw and the same name with
+# .bin (wm_adsp naming, AUDIO.md "Exact load sequence"). Stock has one
+# wmfw for both amps and one tuning bin per amp, so the wmfw is installed
+# twice. A suffixed wmfw takes only the suffixed bin, so the stock names
+# (cs35l41-dsp1-spk-prot.*) are never installed: the loader's last-resort
+# fallback to them would pair the firmware with an unvouched tuning.
+# Nothing loads at probe; the load happens when DAPM powers the DSP1
+# widget (DSP1 Preload Switch or a stream). doha_spk_prot.sh checks the
+# files and keeps PCM Source on ASP. Copied from the vendor tree, never
+# committed; a missing source file fails the build (no rule to make
+# target), which is wanted: a bin-less load is silent.
+DOHA_SPKPROT_SRC := vendor/motorola/amogus/proprietary/vendor/firmware
+DOHA_SPKPROT_DST := $(TARGET_COPY_OUT_VENDOR)/firmware/cirrus/cs35l41-dsp1-spk-prot-doha
+PRODUCT_COPY_FILES += \
+    $(DOHA_SPKPROT_SRC)/cs35l41-dsp1-prot.wmfw:$(DOHA_SPKPROT_DST)-spk.wmfw \
+    $(DOHA_SPKPROT_SRC)/cs35l41-dsp1-prot.wmfw:$(DOHA_SPKPROT_DST)-rcv.wmfw \
+    $(DOHA_SPKPROT_SRC)/cs35l41-dsp1-spk-prot.bin:$(DOHA_SPKPROT_DST)-spk.bin \
+    $(DOHA_SPKPROT_SRC)/cs35l41-dsp1-rcv-prot.bin:$(DOHA_SPKPROT_DST)-rcv.bin
+
 # init and ueventd
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/rootdir/init.doha.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/hw/init.doha.rc \
     $(LOCAL_PATH)/rootdir/doha_rtc.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_rtc.sh \
+    $(LOCAL_PATH)/rootdir/doha_battery.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_battery.sh \
     $(LOCAL_PATH)/rootdir/doha_usb_bind.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_usb_bind.sh \
+    $(LOCAL_PATH)/rootdir/doha_usb_wd.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_usb_wd.sh \
+    $(LOCAL_PATH)/rootdir/doha_nfc_sku.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_nfc_sku.sh \
+    $(LOCAL_PATH)/rootdir/doha_fps_id.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_fps_id.sh \
+    $(LOCAL_PATH)/rootdir/doha_spk_prot.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_spk_prot.sh \
+    $(LOCAL_PATH)/rootdir/doha_spk_prot.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/doha_spk_prot.rc \
     $(LOCAL_PATH)/rootdir/ueventd.doha.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc
 
 # Graphics (M5, #180): Mesa freedreno for EGL/GLES on the Adreno 610,
@@ -231,20 +257,24 @@ PRODUCT_COPY_FILES += \
 #   No ro.bluetooth.a2dp_offload.supported: there is no offload path,
 #   and with it the stack would ask the HAL for an offload session.
 # - HFP AG: the headset's call controls and volume (signalling over
-#   RFCOMM). No call audio: the stack opens SCO on the controller's
-#   PCM/slimbus port, which mainline doesn't drive. Not set on purpose:
-#   bluetooth.hfp.software_datapath.enabled (SCO over HCI). The stack
-#   reads it only when SCO is managed by audio (bta_ag_sco.cc:
-#   bluetooth.sco.managed_by_audio plus the audio policy's BT SCO
-#   devices, which we don't have), but btm_sco_hfp_hal.cc reads it
-#   always and then offers super-wideband, which the PCM route can't
-#   carry. See docs/mainline/BLUETOOTH.md, "Profiles (#199)".
+#   RFCOMM), and since #233 call audio as SCO over HCI with a software
+#   datapath (no slimbus/btfm, which mainline doesn't drive).
+#   bluetooth.sco.managed_by_audio (system/libsysprop BluetoothProperties
+#   .sysprop; AudioDeviceBroker ANDs it with the aconfig flag
+#   android.media.audio.scoManagedByAudio, ENABLED in the 24.0 release
+#   configs) and bluetooth.hfp.software_datapath.enabled (read in
+#   bta_ag_sco.cc and btm_sco_hfp_hal.cc) go together: the second alone
+#   offers LC3-SWB without a data path. The policy's BT SCO devices are
+#   in rootdir/audio/bluetooth_audio_policy_configuration_7_0.xml.
+#   Untested on the phone. See docs/mainline/AUDIO.md, "BT SCO (#233)".
 # - OPP, PAN (user and NAP), BAS (LE battery levels): no audio, no extra
 #   hardware.
 # Class of device as Cuttlefish: smartphone, with the telephony, object
 # transfer, capturing and networking service bits.
 PRODUCT_VENDOR_PROPERTIES += \
     bluetooth.device.class_of_device=90,2,12 \
+    bluetooth.sco.managed_by_audio=true \
+    bluetooth.hfp.software_datapath.enabled=true \
     bluetooth.profile.hid.host.enabled=true \
     bluetooth.profile.a2dp.source.enabled=true \
     bluetooth.profile.avrcp.target.enabled=true \
@@ -253,6 +283,14 @@ PRODUCT_VENDOR_PROPERTIES += \
     bluetooth.profile.pan.panu.enabled=true \
     bluetooth.profile.pan.nap.enabled=true \
     bluetooth.profile.bas.client.enabled=true
+
+# Parity with the LineageOS 24.0 build (docs/mainline/LINEAGE-PARITY.md):
+# contacts and messages for car kits (PBAP, MAP servers) and the phone as a
+# Bluetooth keyboard (HID device). The stack alone, no HAL or kernel part.
+PRODUCT_VENDOR_PROPERTIES += \
+    bluetooth.profile.pbap.server.enabled=true \
+    bluetooth.profile.map.server.enabled=true \
+    bluetooth.profile.hid.device.enabled=true
 
 # Modem (M7b, #184): the MPSS remoteproc with its helpers from linux-msm,
 # as the test init of #150 runs it (docs/mainline/MODEM.md, "Android").
@@ -338,10 +376,14 @@ PRODUCT_PACKAGES += \
 # android.hardware.wifi-service.rc in /vendor/etc/init.
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/rootdir/wifi/doha-wifi.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/doha-wifi.rc
-# Station only for now: no wifi.direct (P2P untested on ath10k here) and
-# no wifi.passpoint (needs a Passpoint network to test).
+# wifi.direct since #255 (ath10k advertises P2P). The P2P interface is the
+# P2P-device wdev wpa_supplicant makes itself, see doha-wifi-hal.sh.
+PRODUCT_VENDOR_PROPERTIES += \
+    wifi.direct.interface=p2p-dev-wlan0
+# No wifi.passpoint (needs a Passpoint network to test).
 PRODUCT_COPY_FILES += \
-    frameworks/native/data/etc/android.hardware.wifi.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.wifi.xml
+    frameworks/native/data/etc/android.hardware.wifi.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.wifi.xml \
+    frameworks/native/data/etc/android.hardware.wifi.direct.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.wifi.direct.xml
 # wpa_supplicant copies the vendor template to /data/vendor/wifi/wpa/ on
 # first start and reads the overlay on top of it.
 PRODUCT_COPY_FILES += \
@@ -388,6 +430,17 @@ PRODUCT_PACKAGES += \
     android.hardware.usb-service.example \
     android.hardware.usb.gadget-service.example
 
+# The hardware_keystore feature file (#293): without it PackageManager
+# reports no hardware keystore and apps that check
+# hasSystemFeature(FEATURE_HARDWARE_KEYSTORE) treat the keystore as
+# software. The unversioned module is the latest version (500 = KeyMint V5,
+# the version the nonsecure service declares in its VINTF fragment);
+# Cuttlefish ships it the same way. Installed to vendor/etc/permissions.
+# Deliberately absent: android.hardware.strongbox_keystore (no secure
+# element) and android.hardware.keystore.app_attest_key.
+PRODUCT_PACKAGES += \
+    android.hardware.hardware_keystore.xml
+
 # KeyMint's boot patch level (#230), as Cuttlefish sets it: kernel and
 # ramdisk are built with the platform, so they share its level.
 PRODUCT_VENDOR_PROPERTIES += \
@@ -428,7 +481,7 @@ PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/rootdir/audio/audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_policy_configuration.xml \
     $(LOCAL_PATH)/rootdir/audio/primary_audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/primary_audio_policy_configuration.xml \
     $(AUDIO_POLICY_DIR)/r_submix_audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/r_submix_audio_policy_configuration.xml \
-    $(AUDIO_POLICY_DIR)/bluetooth_audio_policy_configuration_7_0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/bluetooth_audio_policy_configuration_7_0.xml \
+    $(LOCAL_PATH)/rootdir/audio/bluetooth_audio_policy_configuration_7_0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/bluetooth_audio_policy_configuration_7_0.xml \
     $(AUDIO_POLICY_DIR)/audio_policy_volumes.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_policy_volumes.xml \
     $(AUDIO_POLICY_DIR)/default_volume_tables.xml:$(TARGET_COPY_OUT_VENDOR)/etc/default_volume_tables.xml
 # ALSA period for the HAL's PCMs: q6asm only takes periods of a multiple
@@ -462,9 +515,15 @@ PRODUCT_VENDOR_PROPERTIES += \
 # DOHA_HW_VIDEO_DECODE := false leaves c2.v4l2.avc.decoder out, and apps
 # then use the software decoder: a broken hardware decoder takes all H.264
 # playback down, apps don't fall back by themselves. The module has its own
-# Soong namespace. H.264 decode and encode; add the other
-# ro.vendor.v4l2_codec2.*.supported.* properties (hevc, vp8, vp9) and
-# their XML entries one at a time after each passes.
+# Soong namespace. H.264 and VP9 decode, H.264 encode;
+# VP8 would need its supported.vp8 property and XML entry. VP9 was missing
+# from the store only because its supported.* property was unset
+# (V4L2ComponentStore.cpp reads one per codec); the HAL has it.
+# HEVC stays off for now (#238): on image p1230 it stalls (no frames) and
+# apps don't fall back to the software decoder when the hardware one is
+# listed. Fix in PR 952 (VIDEO.md "HEVC through Codec2 stalls"). Re-enable
+# (property true plus the XML entry) once PR 952's 0005 passes HEVC
+# 720p/1080p with a seek on an image.
 # The software c2.android.* codecs stay registered as the fallback (#203).
 # Hardware H.264 encode (c2.v4l2.avc.encoder, Venus /dev/video0) for camera
 # recording: the software encoder manages only ~26 fps at 1080p (#239).
@@ -488,6 +547,8 @@ PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/rootdir/media/android.hardware.media.c2-extended-seccomp_policy:$(TARGET_COPY_OUT_VENDOR)/etc/seccomp_policy/android.hardware.media.c2-extended-seccomp_policy
 PRODUCT_VENDOR_PROPERTIES += \
     ro.vendor.v4l2_codec2.decoder.supported.h264=$(DOHA_HW_VIDEO_DECODE) \
+    ro.vendor.v4l2_codec2.decoder.supported.hevc=false \
+    ro.vendor.v4l2_codec2.decoder.supported.vp9=$(DOHA_HW_VIDEO_DECODE) \
     ro.vendor.v4l2_codec2.decode_concurrent_instances=2 \
     ro.vendor.v4l2_codec2.encoder.supported.h264=$(DOHA_HW_VIDEO_ENCODE) \
     ro.vendor.v4l2_codec2.encode_concurrent_instances=1
@@ -515,7 +576,8 @@ PRODUCT_COPY_FILES += \
 # Tone and recording through the framework (AAudio), for unattended
 # tests (mainline/android/audio-check.sh); test builds only.
 PRODUCT_PACKAGES_DEBUG += \
-    doha_audiotest
+    doha_audiotest \
+    doha_proxinject
 # ADSP firmware (adsp.mdt and its .bNN segments, from the modem image like
 # the zap shader; staged by build.sh sync). The ADSP runs the audio
 # services (APR); doha-audio-init boots it once /vendor is mounted, so no
@@ -558,14 +620,36 @@ PRODUCT_PACKAGES += radio-hal-open
 # AOSP have both of Android's defaults off already (the switch, and data
 # before setup is finished); repeated here so that a change there fails the
 # build instead of turning data on. The radio service makes no data call
-# while the switch is off, or after a SIM swap until it is toggled again;
-# persist.vendor.radio.open.data=1 lets it look at the switch at all, and
-# "setprop persist.vendor.radio.open.data 0" keeps data off for good.
+# while the switch is off; there is no consent per SIM (owner, 2026-12-18),
+# data follows Android's switch as on stock. persist.vendor.radio.open.data=1
+# lets it look at the switch at all, and "setprop
+# persist.vendor.radio.open.data 0" keeps data off for good.
 PRODUCT_PRODUCT_PROPERTIES += \
     ro.com.android.mobiledata=false \
     ro.com.android.prov_mobiledata=false
 PRODUCT_VENDOR_PROPERTIES += \
     persist.vendor.radio.open.data=1
+# Allowed network types on a fresh /data (#240): without this property
+# Android 17 falls back to NETWORK_MODE_WCDMA_PREF (0, GSM/UMTS only, no
+# LTE), so VoLTE and data never saw LTE until `cmd phone
+# set-allowed-network-types-for-users` was run by hand. 9 is
+# NETWORK_MODE_LTE_GSM_WCDMA (the SM6125 has no NR). RILConstants reads
+# only the first entry of the list and uses it for every slot, so a plain
+# "9" covers this dual-SIM phone; "9,9" would behave the same.
+PRODUCT_PRODUCT_PROPERTIES += \
+    ro.telephony.default_network=9
+# IMS data (#240, VoLTE) is on by default. The radio service opens an IMS
+# PDN only when the registered network is in ims_plmn, a comma-separated list
+# of network codes (MCC and MNC, e.g. 00101). Public copy: 20499 is only a
+# placeholder. Put your own operator's codes here for VoLTE; on any network
+# that isn't in the list the radio service refuses the IMS PDN. This is a PDN
+# to the operator's IMS APN, not internet data: Android's mobile-data switch
+# stays off by default.
+# persist.* values stored in /data/property (setprop) override these
+# defaults; init only loads the build.prop value when nothing is stored.
+PRODUCT_VENDOR_PROPERTIES += \
+    persist.vendor.radio.open.ims=1 \
+    persist.vendor.radio.open.ims_plmn=20499
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.telephony.radio.access.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.radio.access.xml \
     frameworks/native/data/etc/android.hardware.telephony.subscription.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.subscription.xml \
@@ -577,6 +661,22 @@ PRODUCT_COPY_FILES += \
 # Navigation bar: doha has no hardware keys (#245). Static overlay of
 # frameworks/base's config.xml.
 DEVICE_PACKAGE_OVERLAYS += $(LOCAL_PATH)/overlay
+
+# NCM USB tethering (#254): RRO for the Tethering module (ncm0 regex).
+PRODUCT_PACKAGES += DohaTetheringOverlay
+
+# Parity with the LineageOS 24.0 build (docs/mainline/LINEAGE-PARITY.md).
+# DohaFrameworkOverlay: status bar height; DohaWifiOverlay: randomized MAC.
+# The features: apps that require them would not be offered or would not use
+# them (multi-finger games; the built-in IKEv2 VPN, kernel XFRM is built in;
+# MIDI).
+PRODUCT_PACKAGES += \
+    DohaFrameworkOverlay \
+    DohaWifiOverlay
+PRODUCT_COPY_FILES += \
+    frameworks/native/data/etc/android.hardware.touchscreen.multitouch.jazzhand.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.touchscreen.multitouch.jazzhand.xml \
+    frameworks/native/data/etc/android.software.ipsec_tunnels.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.ipsec_tunnels.xml \
+    frameworks/native/data/etc/android.software.midi.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.midi.xml
 
 # GNSS (#227): clean-room GNSS AIDL HAL (daemons/gnss-hal, same pinned
 # qcom-open-daemons as the radio HAL) over QMI LOC on QRTR; standalone
@@ -594,6 +694,48 @@ PRODUCT_COPY_FILES += \
 # vibrator service is not in this product, so nothing to remove.
 PRODUCT_PACKAGES += vibrator-hal-open
 
+# Thermal (#232): clean-room read-only IThermal V3 HAL (daemons/thermal-hal,
+# same pinned qcom-open-daemons) over /sys/class/thermal. It brings its init
+# service and VINTF fragment. Without an IThermal service ThermalManagerService
+# has no HAL; there is no SKIN entry (no skin sensor), see its README. AOSP's
+# example thermal service is not in this product.
+PRODUCT_PACKAGES += thermal-hal-open
+
+# Lights (#236): LineageOS's AIDL lights HAL (hardware/lineage/interfaces/light).
+# It finds red:status, green:status and blue:status in /sys/class/leds for
+# the notification, battery and attention lights. The panel's backlight
+# class device is named after its DSI device (5e94000.dsi.0), not one of
+# the names the HAL looks for, so it leaves the backlight to the composer
+# HAL (#285), as before.
+PRODUCT_PACKAGES += android.hardware.light-service.lineage
+
+# NFC (#235, docs/mainline/NFC.md): the NXP PN553 through NXP's open AIDL HAL
+# (hardware/nxp/nfc/snxxx, the one the 4.14 build uses), which speaks raw NCI
+# to /dev/nq-nci from kernel patch 0214. The NFC stack itself
+# (com.android.nfcservices) comes with base_system.mk. The config files are
+# Motorola's (RF tuning, clock, /dev/nq-nci), copied from the 4.14 build's
+# vendor tree, never committed.
+# No NXP firmware library (lib*_fw.so) is installed, on purpose: the HAL
+# rewrites the PN553's flash when it finds one whose version differs from
+# the chip's, and a failed write can leave the controller dead. Without a
+# library its download step fails to load an image and changes nothing.
+# Installing one needs the owner's go-ahead (NFC.md). NXP_FW_NAME in
+# libnfc-nxp.conf is only read by the older pn8x HAL, not by snxxx.
+# Not every doha has the chip: the feature files sit in sku_nfc, which
+# SystemConfig reads only when ro.boot.product.vendor.sku=nfc, and
+# init.doha.rc sets that only when kernel patch 0214 found a controller and
+# created /dev/nq-nci (doha_nfc_sku.sh). Without the feature the framework
+# doesn't start the NFC stack and the idle HAL finds no device.
+DOHA_NFC_CONF_SRC := vendor/motorola/amogus_doha/proprietary/vendor/etc
+PRODUCT_PACKAGES += \
+    android.hardware.nfc-service.nxp \
+    Tag
+PRODUCT_COPY_FILES += \
+    $(DOHA_NFC_CONF_SRC)/libnfc-nci.conf:$(TARGET_COPY_OUT_VENDOR)/etc/libnfc-nci.conf \
+    $(DOHA_NFC_CONF_SRC)/libnfc-nxp.conf:$(TARGET_COPY_OUT_VENDOR)/etc/libnfc-nxp.conf \
+    frameworks/native/data/etc/android.hardware.nfc.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/sku_nfc/android.hardware.nfc.xml \
+    frameworks/native/data/etc/android.hardware.nfc.hce.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/sku_nfc/android.hardware.nfc.hce.xml
+
 # Front camera (#239, docs/mainline/CAMERA.md section 6): libcamera with its
 # software ISP on the CPU, behind the AIDL camera provider. build.sh sync puts
 # the pinned source with android/camera/patches into $(LOCAL_PATH)-camera.
@@ -605,8 +747,12 @@ PRODUCT_PACKAGES += vibrator-hal-open
 # selects the GPU path's old shader (A/B comparison, same restart).
 # persist.vendor.doha.camera.ccm 1 or 0 forces the colour matrix on or off
 # (#239); unset: on with the GPU ISP, off with the CPU ISP.
-# persist.vendor.doha.camera.rear 1 (then reboot) also loads the rear main
-# camera (#347); unset or 0: front camera only.
+# persist.vendor.doha.camera.rear 1 also loads the rear main camera (#347),
+# on by default since the owner's check on 2026-12-26. Both cameras share
+# CAMSS: if the rear one fails to probe, the front one is gone too; set it
+# to 0 and reboot for the front camera only.
+PRODUCT_VENDOR_PROPERTIES += \
+    persist.vendor.doha.camera.rear=1
 PRODUCT_PACKAGES += \
     android.hardware.camera.provider-V1-libcamera-service \
     camera.libcamera \
@@ -618,8 +764,20 @@ PRODUCT_PACKAGES += \
 PRODUCT_VENDOR_PROPERTIES += \
     ro.hardware.camera=libcamera \
     persist.vendor.doha.camera=0
-# Public copy: off, the S5K2X5 driver needs patch 0158, which is not in this
-# repository. Set it to 1 if you add the driver yourself.
+# Public copy: off, the sensor drivers need patches 0158, 0196 and 0204, which
+# are not in this repository. Set it to 1 if you add the drivers yourself.
+
+# Deep sleep on by default (#232, #252): init.doha.rc writes the gates at
+# boot completion. "setprop persist.vendor.doha.deepsleep 0" (root) writes
+# them off now and keeps them off after a reboot.
+PRODUCT_VENDOR_PROPERTIES += \
+    persist.vendor.doha.deepsleep=1
+
+# DRM (#368): AOSP's ClearKey AIDL HAL as a plain vendor binary
+# (/vendor/bin/hw, with its own .rc and VINTF fragment). Cuttlefish uses
+# the APEX variant; the plain one needs no vendor APEX. No Widevine: it
+# is closed source and needs a licence.
+PRODUCT_PACKAGES += android.hardware.drm-service.clearkey
 # The drivers of this very kernel build, with its build ID (checked by
 # doha-camera). Not in a modules.load: nothing else may load them.
 DOHA_CAMERA_MODULES := $(notdir $(wildcard $(LOCAL_PATH)-kernel/camera-modules/*))

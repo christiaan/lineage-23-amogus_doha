@@ -25,16 +25,27 @@ front) W=2880 H=2160 CODE=SGRBG10_1X10 SENSOR=s5k2x5 CHIP=0x2185 PHY=2 PARAM= ;;
 rear) W=4000 H=3000 CODE=SGRBG10_1X10 SENSOR=s5kgm1 CHIP=0x08d1 PHY=0 PARAM=rear=1 ;;
 *) echo "CAM is front or rear"; exit 1 ;;
 esac
-DBG=/sys/kernel/debug
+# SIZE=WxH picks another sensor mode (rear: 1920x1080, the 60 fps mode, #347)
+case ${SIZE:-} in
+'') ;;
+*x*) W=${SIZE%x*} H=${SIZE#*x} ;;
+*) echo "SIZE is WxH"; exit 1 ;;
+esac
+# Only the sizes the drivers offer
+case ${CAM:-front}:$W"x"$H in
+front:2880x2160|rear:4000x3000|rear:1920x1080) ;;
+*) echo "${CAM:-front} has no ${W}x$H mode (front 2880x2160; rear 4000x3000, 1920x1080)"; exit 1 ;;
+esac
+DBG=${DOHA_CAMERA_DBG:-/sys/kernel/debug}
 
 # In the kernel log, so that pstore shows the last step after a hang
-say() { echo "== $*"; echo "doha-camera-step: $*" > /dev/kmsg; sync; }
-die() { echo "FAILED: $*"; echo "doha-camera-step: FAILED: $*" > /dev/kmsg; exit 1; }
+say() { echo "== $*"; echo "doha-camera-step: $*" > "${DOHA_CAMERA_KMSG:-/dev/kmsg}"; sync; }
+die() { echo "FAILED: $*"; echo "doha-camera-step: FAILED: $*" > "${DOHA_CAMERA_KMSG:-/dev/kmsg}"; exit 1; }
 klog() { dmesg | tail -n 400 | grep -iE 'camss|cci|s5k2x5|s5kgm1|csiphy|csid|ispif|vfe|doha_camera|arm-smmu|gdsc|doha-camera-step' | tail -n "${1:-25}"; }
-loaded() { grep -q "^$1 " /proc/modules; }
+loaded() { grep -q "^$1 " "${DOHA_CAMERA_PROC:-/proc}/modules"; }
 
 mdev() {
-	for m in /dev/media*; do
+	for m in "${DOHA_CAMERA_DEV:-/dev}"/media*; do
 		if ./media-ctl -d "$m" -p 2>/dev/null | grep -q msm_csiphy2; then
 			echo "$m"; return
 		fi
@@ -44,7 +55,7 @@ sensor() { ./media-ctl -d "$1" -p | sed -n "s/^- entity [0-9]*: \\($SENSOR [^ ]*
 
 case $1 in
 load)
-	grep -q "motorola,doha" /proc/device-tree/compatible || die "not doha"
+	grep -q "motorola,doha" "${DOHA_CAMERA_PROC:-/proc}/device-tree/compatible" || die "not doha"
 	# CAMSS also waits for the front sensor's driver (its endpoint is
 	# always enabled), so the rear run loads s5k2x5 as well (#347)
 	for m in v4l2-cci videobuf2-dma-sg i2c-qcom-cci qcom-camss $SENSOR s5k2x5; do
@@ -69,7 +80,7 @@ cci)
 camss)
 	loaded motorola_doha_camera || die "run cci first"
 	say "enable CAMSS (probe)"
-	echo 1 > /sys/module/motorola_doha_camera/parameters/camss || die "enable CAMSS"
+	echo 1 > "${DOHA_CAMERA_SYS:-/sys}/module/motorola_doha_camera/parameters/camss" || die "enable CAMSS"
 	sleep 2
 	klog
 	m=$(mdev)
@@ -98,6 +109,8 @@ setup)
 	;;
 capture)
 	n=${2:-5}
+	# 1..99: phone sh is 32-bit, n * fsize wraps from 144 frames (4000x3000)
+	case $n in ''|*[!0-9]*|???*|0?*|0) die "usage: capture [FRAMES 1..99]" ;; esac
 	m=$(mdev); [ -n "$m" ] || die "run camss first"
 	v=$(./media-ctl -d "$m" -e msm_vfe0_video0)
 	[ -c "$v" ] || die "no video node"

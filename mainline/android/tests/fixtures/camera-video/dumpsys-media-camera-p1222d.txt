@@ -1,0 +1,37 @@
+
+== Service global info: ==
+
+Number of camera devices: 2
+Number of normal camera devices: 2
+Number of public camera devices visible to API1: 2
+    Device 0 maps to "0"
+    Device 1 maps to "1"
+Active Camera Clients:
+[]
+Allowed user IDs: 0
+Active Client listener PIDs: 896, 1167
+
+== Camera service events log (most recent at top): ==
+  12-22 09:18:09 : ADD device 0, reason: (Device added)
+  12-22 09:18:09 : ADD device 1, reason: (Device added)
+  12-22 09:17:58 : USER_SWITCH previous allowed user IDs: <None>, current allowed user IDs: 0
+
+== Camera device 0 dynamic info: ==
+  Device 0 is closed, no client instance
+== Camera device 1 dynamic info: ==
+  Device 1 is closed, no client instance
+== Camera Provider HAL android.hardware.camera.provider.ICameraProvider/libcamera/0-0 (v2.0, remote) static info: 2 devices: ==
+== Camera HAL device device@1.0/libcamera/0 (v1.1) static information: ==
+        [33 3992 ]
+        [3000 33333333 ]
+      android.control.aeAvailableTargetFpsRanges (10014): int32[6]
+        [15 30 30 30 ]
+        [60 60 ]
+      android.scaler.availableStallDurations (d000c): int64[36]
+== Camera HAL device device@1.0/libcamera/0 (v1.1) dumpState: ==
+== Camera HAL device device@1.0/libcamera/1 (v1.1) static information: ==
+  Resource cost: 0
+        [2160 33333333 ]
+      android.control.aeAvailableTargetFpsRanges (10014): int32[4]
+        [15 30 30 30 ]
+      android.scaler.availableStallDurations (d000c): int64[40]

@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 23 Dec 2026 12:00:00 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125: add the LMh node and cpufreq
+ dcvsh interrupts
+
+Describe the LMh block that serves both CPU clusters (0xf550800,
+SPI 37, as on qcm2290/agatti, which has the same block at the same
+address but one cluster) and point cpufreq-hw's dcvsh-irq-0/1 at its
+two hwirqs, so cpufreq-hw reports the frequency the hardware runs and
+passes the hardware limit to the scheduler. The 65/94.5/95 C
+thresholds are the ones the downstream kernel programs
+(trinket-thermal.dtsi lmh-dcvs-00 zone) and agatti uses. Add
+qcom,sm6125-lmh to the binding.
+
+No qcom,sm8150-lmh fallback: a driver that only knows sm8150 creates a
+one-entry domain, so dcvsh-irq-1 would not map and the gold cpufreq
+policy would fail. The block is not compatible with it in that sense.
+
+Needs "thermal: qcom: lmh: support SM6125, one interrupt for both
+clusters" in the same kernel, and CONFIG_QCOM_LMH=y while
+CONFIG_ARM_QCOM_CPUFREQ_HW=y: cpufreq-hw looks the dcvsh interrupt up
+per policy, gets -EPROBE_DEFER while the LMh domain is missing, and when
+every policy fails the cpufreq core returns -ENODEV, which does not
+retry, so a later-loaded module would leave the CPUs without cpufreq.
+
+Draft for doha (Forgejo #232): compiled (dtc) only, no dtbs_check run,
+not booted.
+---
+ .../devicetree/bindings/thermal/qcom-lmh.yaml   |  1 +
+ arch/arm64/boot/dts/qcom/sm6125.dtsi            | 17 +++++++++++++++++
+ 2 files changed, 18 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/thermal/qcom-lmh.yaml b/Documentation/devicetree/bindings/thermal/qcom-lmh.yaml
+index ce72347e2..01ef6c80a 100644
+--- a/Documentation/devicetree/bindings/thermal/qcom-lmh.yaml
++++ b/Documentation/devicetree/bindings/thermal/qcom-lmh.yaml
+@@ -21,6 +21,7 @@ properties:
+       - enum:
+           - qcom,sc8180x-lmh
+           - qcom,sdm845-lmh
++          - qcom,sm6125-lmh
+           - qcom,sm8150-lmh
+       - items:
+           - const: qcom,sdm670-lmh
+diff --git a/arch/arm64/boot/dts/qcom/sm6125.dtsi b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+index 2c7a7331d..217c960fd 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6125.dtsi
+@@ -3415,9 +3415,26 @@ cpufreq_hw: cpufreq@f521000 {
+ 			clock-names = "xo",
+ 				      "alternate";
+ 
++			interrupts-extended = <&lmh_cluster 0>,
++					      <&lmh_cluster 1>;
++			interrupt-names = "dcvsh-irq-0",
++					  "dcvsh-irq-1";
++
+ 			#freq-domain-cells = <1>;
+ 			#clock-cells = <1>;
+ 		};
++
++		lmh_cluster: lmh@f550800 {
++			compatible = "qcom,sm6125-lmh";
++			reg = <0x0 0x0f550800 0x0 0x400>;
++			interrupts = <GIC_SPI 37 IRQ_TYPE_LEVEL_HIGH>;
++			cpus = <&cpu0>;
++			qcom,lmh-temp-arm-millicelsius = <65000>;
++			qcom,lmh-temp-low-millicelsius = <94500>;
++			qcom,lmh-temp-high-millicelsius = <95000>;
++			interrupt-controller;
++			#interrupt-cells = <1>;
++		};
+ 	};
+ 
+ 	thermal-zones {
+-- 
+2.53.0
+

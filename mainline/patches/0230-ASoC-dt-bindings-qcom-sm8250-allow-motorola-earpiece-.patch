@@ -1,0 +1,68 @@
+From 7c86660cf387655647ec1dcd143b396f89486e27 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 19:34:23 +0000
+Subject: [PATCH] ASoC: dt-bindings: qcom,sm8250: allow motorola,earpiece-dai
+ on the doha card
+
+Patch 0127 makes the Moto G8 Plus card take its receiver amplifier from a
+property of the card, `motorola,earpiece-dai`, so that the card still
+comes up with the loudspeaker alone when that amplifier doesn't probe.
+The binding only lists `*-dai-link` subnodes, so dtbs_check warned:
+'motorola,earpiece-dai' does not match '.*-dai-link$'.
+
+Describe the property (one phandle and DAI index) and allow it only when
+the compatible contains "motorola,doha-sndcard"; every other card in this
+binding still gets the "false schema" error for it. The driver and the
+device tree don't change, so no image test.
+
+Checked with dt-doc-validate on the file and dt-validate on a small DTB:
+a doha card with the property passes, a qcom,sm8250-sndcard with it is
+refused.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/sound/qcom,sm8250.yaml           | 21 +++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml b/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
+index 26c15ef..21c2e84 100644
+--- a/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
++++ b/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
+@@ -77,6 +77,16 @@ properties:
+     $ref: /schemas/types.yaml#/definitions/string
+     description: User visible long sound card name
+ 
++  motorola,earpiece-dai:
++    $ref: /schemas/types.yaml#/definitions/phandle-array
++    maxItems: 1
++    description:
++      The earpiece (receiver) amplifier's DAI, a phandle and its DAI index.
++      The driver puts it in front of the loudspeaker amplifier on the speaker
++      link when it probes, and goes on with the loudspeaker alone when it does
++      not. Listing it in that link's codec list would make the whole card wait
++      for it.
++
+ patternProperties:
+   ".*-dai-link$":
+     description:
+@@ -155,6 +165,17 @@ required:
+   - compatible
+   - model
+ 
++allOf:
++  - if:
++      not:
++        properties:
++          compatible:
++            contains:
++              const: motorola,doha-sndcard
++    then:
++      properties:
++        motorola,earpiece-dai: false
++
+ additionalProperties: false
+ 
+ examples:
+-- 
+2.53.0
+

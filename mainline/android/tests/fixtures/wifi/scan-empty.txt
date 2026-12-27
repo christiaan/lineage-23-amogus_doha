@@ -1,0 +1,1 @@
+    BSSID        Frequency      RSSI        Age(sec)     SSID                                  Flags

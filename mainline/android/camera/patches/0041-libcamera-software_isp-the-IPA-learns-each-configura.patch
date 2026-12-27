@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 21 Dec 2026 22:03:46 +0000
+Subject: [PATCH] libcamera: software_isp: the IPA learns each configuration's
+ sensor mode
+
+The software ISP's IPA got the sensor's IPACameraSensorInfo only at init(),
+for the mode the sensor was in then (the S5KGM1's full 4000x3000 one), and
+kept it for every later configure(). Its AGC computes FrameDurationLimits,
+the exposure range and the line duration from that info, and the lens
+shading from its analogue crop. So a configuration on another sensor mode
+(the S5KGM1's 1920x1080 mode at 60 fps, doha_android#347) reported the
+full mode's 33 ms shortest frame, and the Android HAL's probe for a faster
+mode (patch 0040) found none: on p347g it configured 1912x1080 on the
+1920x1080 mode but saw no shorter frames, logged no "Streams up to" line and
+offered no [60, 60] fps range.
+
+Pass the configured mode's sensor info in IPAConfigInfo, as the other IPAs
+get it, and use it in configure(). The generated files under
+meson_generated/ are regenerated from softisp.mojom with the tree's own
+utils/codegen/ipc (byte for byte the same output as the shipped files
+before the change).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/libcamera/ipa/softisp.mojom           |  1 +
+ .../libcamera/ipa/softisp_ipa_interface.h     | 12 +++++---
+ .../libcamera/ipa/softisp_ipa_serializer.h    | 29 +++++++++++++++++++
+ src/ipa/softisp/softisp.cpp                   |  6 ++++
+ src/libcamera/pipeline/simple/simple.cpp      |  1 +
+ 5 files changed, 45 insertions(+), 4 deletions(-)
+
+diff --git a/include/libcamera/ipa/softisp.mojom b/include/libcamera/ipa/softisp.mojom
+index e42742e..cae7155 100644
+--- a/include/libcamera/ipa/softisp.mojom
++++ b/include/libcamera/ipa/softisp.mojom
+@@ -9,6 +9,7 @@ module ipa.softisp;
+ import "include/libcamera/ipa/core.mojom";
+ 
+ struct IPAConfigInfo {
++	libcamera.IPACameraSensorInfo sensorInfo;
+ 	libcamera.ControlInfoMap sensorControls;
+ };
+ 
+diff --git a/meson_generated/include/libcamera/ipa/softisp_ipa_interface.h b/meson_generated/include/libcamera/ipa/softisp_ipa_interface.h
+index ec928c3..096f2ff 100644
+--- a/meson_generated/include/libcamera/ipa/softisp_ipa_interface.h
++++ b/meson_generated/include/libcamera/ipa/softisp_ipa_interface.h
+@@ -59,16 +59,20 @@ public:
+ 	IPAConfigInfo() = default;
+ 
+ 	template<
+-		typename T1 = ControlInfoMap,
+-		std::enable_if_t<std::is_convertible_v<T1&&, ControlInfoMap>> * = nullptr
++		typename T1 = IPACameraSensorInfo,
++		typename T2 = ControlInfoMap,
++		std::enable_if_t<std::is_convertible_v<T1&&, IPACameraSensorInfo>> * = nullptr,
++		std::enable_if_t<std::is_convertible_v<T2&&, ControlInfoMap>> * = nullptr
+ 	>
+-	IPAConfigInfo(T1 &&_sensorControls)
+-		: sensorControls(std::forward<T1>(_sensorControls))
++	IPAConfigInfo(T1 &&_sensorInfo, T2 &&_sensorControls)
++		: sensorInfo(std::forward<T1>(_sensorInfo))
++		, sensorControls(std::forward<T2>(_sensorControls))
+ 	{
+ 	}
+ #endif
+ 
+ 
++	IPACameraSensorInfo sensorInfo;
+ 	ControlInfoMap sensorControls;
+ };
+ 
+diff --git a/meson_generated/include/libcamera/ipa/softisp_ipa_serializer.h b/meson_generated/include/libcamera/ipa/softisp_ipa_serializer.h
+index f687d92..64fec1c 100644
+--- a/meson_generated/include/libcamera/ipa/softisp_ipa_serializer.h
++++ b/meson_generated/include/libcamera/ipa/softisp_ipa_serializer.h
+@@ -32,6 +32,12 @@ public:
+ 	{
+ 		std::vector<uint8_t> retData;
+ 
++		std::vector<uint8_t> sensorInfo;
++		std::tie(sensorInfo, std::ignore) =
++			IPADataSerializer<libcamera::IPACameraSensorInfo>::serialize(data.sensorInfo, cs);
++		appendPOD<uint32_t>(retData, sensorInfo.size());
++		retData.insert(retData.end(), sensorInfo.begin(), sensorInfo.end());
++
+ 		if (data.sensorControls.size() > 0) {
+ 			std::vector<uint8_t> sensorControls;
+ 			std::tie(sensorControls, std::ignore) =
+@@ -63,6 +69,29 @@ public:
+ 
+ 		size_t dataSize = std::distance(dataBegin, dataEnd);
+ 
++		if (dataSize < 4) {
++			LOG(IPADataSerializer, Error)
++				<< "Failed to deserialize " << "sensorInfoSize"
++				<< ": not enough data, expected "
++				<< (4) << ", got " << (dataSize);
++			return ret;
++		}
++		const size_t sensorInfoSize = readPOD<uint32_t>(m, 0, dataEnd);
++		m += 4;
++		dataSize -= 4;
++		if (dataSize < sensorInfoSize) {
++			LOG(IPADataSerializer, Error)
++				<< "Failed to deserialize " << "sensorInfo"
++				<< ": not enough data, expected "
++				<< (sensorInfoSize) << ", got " << (dataSize);
++			return ret;
++		}
++		ret.sensorInfo =
++			IPADataSerializer<libcamera::IPACameraSensorInfo>::deserialize(m, m + sensorInfoSize, cs);
++		m += sensorInfoSize;
++		dataSize -= sensorInfoSize;
++
++
+ 		if (dataSize < 4) {
+ 			LOG(IPADataSerializer, Error)
+ 				<< "Failed to deserialize " << "sensorControlsSize"
+diff --git a/src/ipa/softisp/softisp.cpp b/src/ipa/softisp/softisp.cpp
+index e35f077..c19d3a5 100644
+--- a/src/ipa/softisp/softisp.cpp
++++ b/src/ipa/softisp/softisp.cpp
+@@ -191,6 +191,12 @@ int IPASoftIsp::init(const IPASettings &settings,
+ 
+ int IPASoftIsp::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaControls)
+ {
++	/*
++	 * The sensor mode of this configuration, which may not be the one at
++	 * init(): its frame and line lengths give the frame duration limits
++	 * and the exposure range, its crop the lens shading window.
++	 */
++	context_.sensorInfo = configInfo.sensorInfo;
+ 	context_.sensorControls = configInfo.sensorControls;
+ 
+ 	/* Clear the IPA context before the streaming session. */
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 4b8c294..e0699ec 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -1659,6 +1659,7 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
+ 		return data->converter_->configure(inputCfg, outputCfgs);
+ 	} else {
+ 		ipa::softisp::IPAConfigInfo configInfo;
++		configInfo.sensorInfo = sensorInfo;
+ 		configInfo.sensorControls = data->sensor_->controls();
+ 		ret = data->swIsp_->configure(inputCfg, outputCfgs, configInfo, &data->controlInfo_);
+ 		if (ret)
+-- 
+2.53.0
+

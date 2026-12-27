@@ -249,8 +249,9 @@ and `cmd wifi` refused every command ("boot is not complete").
 Not done (owner checks and follow-ups):
 - **Connecting to a network**: failed at first (every station vdev
   start refused); fixed by patch 0058, see "Connecting (#190)" below.
-- Hotspot (hostapd is installed, AP mode untested), Wi-Fi Direct and
-  Passpoint (features not declared), suspend with Wi-Fi on (the
+- Hotspot and Wi-Fi Direct were done later (#255, see "Wi-Fi Direct
+  (#255)" below; data inside a group and a second phone on the hotspot
+  are still untested); Passpoint (feature not declared), suspend with Wi-Fi on (the
   product still holds a wake lock), SELinux (permissive).
 - SELinux: policy written in #231 (ANDROID-USERSPACE.md section 24), not
   tested enforcing.
@@ -302,12 +303,13 @@ fast pages load, not the network name.
   `WPA_SUPPLICANT_VERSION` in BoardConfig.mk). Config: AOSP's template
   as `/vendor/etc/wifi/wpa_supplicant.conf` (copied to
   `/data/vendor/wifi/wpa/` on first start) and our
-  `wpa_supplicant_overlay.conf` (`p2p_disabled=1`,
-  `disable_scan_offload=1`). `init.doha.rc` makes
+  `wpa_supplicant_overlay.conf` (`disable_scan_offload=1`; `p2p_disabled=1`
+  was removed for #255). `init.doha.rc` makes
   `/data/vendor/wifi/wpa{,/sockets}`; hostapd's rc makes its own.
 - **Features**: `android.hardware.wifi` only. Without it SystemServer
-  doesn't start the Wi-Fi service at all. No `wifi.direct` (P2P untested
-  on this firmware; ath10k would need a P2P-device interface) and no
+  doesn't start the Wi-Fi service at all. `wifi.direct` since #255 (see
+  "Wi-Fi Direct (#255)" below; discovery and group formation with a peer
+  tested in p255d) and no
   `wifi.passpoint` (needs a Passpoint network to test). The HAL's
   default interface combinations (STA + P2P, or AP) are left as they are.
 - **Regulatory database**: `regulatory.db` and `regulatory.db.p7s` from
@@ -330,6 +332,27 @@ fast pages load, not the network name.
   SSID, no BSSID and none of the phone's MAC addresses (those are
   compared on the phone), and it checks that no scanned BSSID or SSID
   appears in logcat or dmesg. It configures no network.
+
+### Wi-Fi test scripts: bounds and exit codes (#255, #254, 2026-12-24)
+
+- PR 833/834: every `cmd wifi`, `dumpsys wifi` and `settings` call in
+  `wifi-guard.sh`, `wifi-check.sh`, `wifi-connect-check.sh` and
+  `wifi-key-check.sh` runs under `timeout -k 2` (`DOHA_WG_TMO`, 10 s). A hang
+  prints INCONCLUSIVE (rc 3), later calls are skipped, and it is never a pass.
+  The Wi-Fi restore is read back; a failed one prints NOT RESTORED and exits 4.
+- Exit code precedence is 4 > 1 > 3 > 0 (`wifi-guard.sh`,
+  `wifi-connect-check.sh`, `wifi-key-check.sh`). In the last two (`bad()`), a
+  FAIL recorded before a hang stays rc 1 and a FAIL recorded after a hang counts
+  as 3, because it can be the hang's own consequence. `test-boot.sh wifi` passes the script's rc through and maps
+  its outer timeout (124/137) to rc 4 when NOT RESTORED was printed.
+- An unreadable or hung `settings get global adb_wifi_enabled` is unknown:
+  the TCP-adb refusal answers INCONCLUSIVE instead of treating it as off.
+- PR 830: `wifi-ap/iface-guard.sh` is shared by `run-ap.sh` and `run-p2p.sh`
+  (wireless interface, plain name, no LAN route); `p2p-action.sh` flushes only
+  `$1` or `p2p-$1-*`, so it refuses a foreign interface.
+- PR 816/835: `doha-adbwifi.sh` counts only sessions on wlan0's own address and
+  drops port 5555 elsewhere; `DOHA_ADBWIFI_IDLE` that is text or over 5 digits
+  falls back to 60 s, and IPv6 groups must be 1-4 hex digits.
 
 ## Connecting (#190)
 
@@ -418,7 +441,10 @@ Left over:
   (`IFACE`, default `wlp11s0`, a RTL8852BE): open network
   `doha190test`, 2437 MHz HT20, DHCP 192.168.190.10-50, host
   192.168.190.1. `run-ap.sh stop` removes it and puts the card back in
-  managed mode. On the phone: `cmd wifi connect-network doha190test
+  managed mode (and does the same if the AP doesn't come up or on
+  Ctrl-C). It refuses, for start and stop, an `IFACE` that isn't a plain
+  wireless interface name or carries the host's default route (IPv4 or
+  IPv6), and `stop` pulls no image. On the phone: `cmd wifi connect-network doha190test
   open`; ping the host with `ping -I wlan0` (Android doesn't route to a
   network without internet by default). A phone can't use its own soft
   AP for this: its station never hears its own beacons.
@@ -434,7 +460,8 @@ Left over:
   `Image.gz` and DTB and the same arguments; `w190*` were c203a's
   ramdisk and command line with this kernel. The super images on slot
   B stay as they are.
-- `mainline/android/wifi-connect-check.sh` (push and run as root):
+- `mainline/android/wifi-connect-check.sh` (push it with `wifi-guard.sh`,
+  which it sources, and run as root):
   auto-connect, off/on cycles, the test AP, a soft AP start and the
   kernel log, printing timings and link rates only (no SSID or
   address).
@@ -442,6 +469,21 @@ Left over:
   log_buf_len=8M`) logs every WMI command; its logs contain the owner's
   network name and the AP's address: keep them local
   (`~/doha/mainline/logs/w190d-*`).
+- PR 568's country and MAC path on the host test AP (p1223m2-2,
+  2026-12-23, enforcing image, no saved network): WPA2 AP
+  (`run-ap.sh start wpa2.conf`) joined and `wifi-key-check.sh 3` (pushed with `wifi-guard.sh` and `wpa2.conf`) ran 3
+  off/on cycles (link gone in <0.4 s, ping 3/3 each time, 0 "failed to
+  install key", 0 "failed to remove key"); the framework did not
+  rejoin the no-internet network by itself in 20 s, `connect-network`
+  did (script's fallback; a second run on a saved network just waits).
+  Open AP (`doha190test`): connected on 2437 MHz, ping 5/5, soft AP
+  started and stopped. Logcat: 18 `CTRL-EVENT-REGDOM-CHANGE` lines, all
+  `alpha2=NL` (`init=COUNTRY_IE` from the AP, plus `init=USER`), 0
+  failures; `iw reg get` after connecting: `country NL: DFS-ETSI`.
+  wpa_supplicant logs no `MACADDR` or "driver command" lines at this
+  log level (0 of each), so the MAC path is shown only by the
+  connects working, not by a log line. ath10k warn/fail lines 0,
+  `WARNING:` 0, vdev-start errors 0. Logs `logs/p1223m2-2/wifi-*`.
 
 ## Disconnect delay (#206)
 
@@ -498,7 +540,9 @@ ends on the firmware's answer, ~10 ms after the command.
 WPA2 test AP on the host (`mainline/android/wifi-ap/run-ap.sh start
 wpa2.conf`, network `doha206test`, 2437 MHz; an open network installs
 no keys and can't show the bug) and `mainline/android/wifi-key-check.sh
-<cycles>` on the phone. Kernel-only images: w188c's `boot.img`
+<cycles>` on the phone (push it with `wifi-guard.sh` and `wifi-ap/wpa2.conf`;
+the script deletes the pushed `wpa2.conf` from the phone at its end, so push
+it again for each run). Kernel-only images: w188c's `boot.img`
 repacked with the new `Image.gz` and DTB, super images of w188c on slot
 B. Logs in `~/doha/mainline/logs/w206*-run1/` (MACs masked).
 
@@ -517,6 +561,20 @@ reconnects with `cmd wifi connect-network` after 20 s; the owner's
 network (with internet) rejoins by itself (#190). Not tested: other
 WCN3990-family firmware and QCA6174/QCA9379, which use the same TLV
 event path.
+
+## No auto-reconnect after a modem restart on the test AP (#328)
+
+p1230's `ssr-check.sh go --wifi-race` proved 0243's wait path, but its
+Wi-Fi check FAILed: no reconnect within 60 s, while a manual connect worked
+at once. Not a Wi-Fi HAL fault: the saved test AP (`doha206test`, no
+internet) failed validation after the earlier `cmd wifi connect-network`
+(`WifiClientModeImpl: NETWORK_STATUS_UNWANTED_DISABLE_AUTOJOIN`, logcat
+13:34:43), so its autojoin was off. After `svc wifi enable` the scan list
+held the AP at -36 dBm and wpa_supplicant ran, but Android never selected
+the network. Same cause as the `w206` note above. `ssr-check.sh` now waits
+`SSR_JOIN_S` s (20) and then joins from `/data/local/tmp/wpa2.conf` like
+`wifi-key-check.sh`. Not product behaviour: a network with internet rejoins
+by itself (#190).
 
 ## adb over Wi-Fi from suspend (#220)
 
@@ -546,8 +604,21 @@ the script header):
 - `12+08:06:-x6:00:01:-x16:<ip>`: ARP request for our address (no ARP offload);
 - `12+88:8e`: EAPOL, the AP's group key handshake (no GTK rekey offload).
 
-While `/proc/net/tcp*` shows an established socket on port 5555 it holds
-wakelock `adbwifi`, and releases it 60 s after the last one is gone.
+While `/proc/net/tcp*` shows an established socket on port 5555 **whose
+local address is wlan0's current IPv4 or IPv6 address** (the IPv4-mapped form
+in tcp6 included) it holds wakelock `adbwifi`, and releases it 60 s after the
+last one is gone. A session over rmnet, USB or lo doesn't count (#254).
+
+adbd listens on every interface, rmnet_data* (mobile data) included. While
+the helper runs it therefore also installs chain `doha_adb` in filter INPUT
+(iptables and ip6tables) that drops TCP port 5555 from every interface except
+wlan0 and lo, re-checked every 10 s in case netd rebuilds the table, removed by
+`... adbwifi 0`. No sepolicy was needed: the helper already runs in the
+permissive `su` domain of the test product (never the release product). The
+limit: it needs an `iptables`/`ip6tables` binary on the phone (netd's) and was
+only tested on the host with stubs; without one the helper only logs
+`no iptables` and the host-side no-mobile-data checks stay the guard. Adb over
+a USB network function (ncm/rndis) on 5555 is dropped too.
 
 ### Kernel patches
 
@@ -605,10 +676,35 @@ bring ath10k closer, for `ATH10K_HW_WCN3990` (our WCN3950 included) only:
   it at resume.
 
 Both are checked against the 4.14 fw-api and qcacld sources (file:line in
-the commit messages); the 0176 commit message still says untested,
-but run C below passed on the phone. Image
+the commit messages); the 0176 commit message still says "Untested on hardware
+yet" (patch header line 30, checked 2026-12-23; the text is a patch edit, a
+separate item), but run C below passed on the phone. Image
 `p1219w-t7800-enforcing-adbkey` (kernel branch `wow-256`, p1222b's
 ramdisk) is for the WoW sleep runs on a home network.
+
+**Proposed header fix for 0176 and 0177 (not applied, desk 2026-12-23,
+backlog 700).** Both patch files end their message body with the same line
+(`0176...patch:30`, `0177...patch:51`): `Untested on hardware yet:
+hypothesis H1 of #256.` Run C below passed with both patches
+(`~/doha/mainline/logs/p1219w-c-sleep/`, 2026-12-19). Replace that line, in
+each patch, with:
+
+```
+Tested on hardware: #256 run C (2026-12-19, 105 min unplugged on Wi-Fi,
+34 suspends, no firmware assert); the same network asserted after
+about 520 s of sleep without 0176/0177.
+```
+
+Nothing hashes the patch files: `grep -rn 0176 mainline/*.sh
+mainline/kernel/*.sh mainline/tests/*.sh` finds no match, and
+`mainline/kernel/patch-header-check.sh` checks headers, not the body. Places
+to change with it: the two patch files; the commit messages of the same
+patches on the kernel branch `wow-256` (a reword there rewrites its
+hashes, so only do it with the next rebase of that branch); and the
+`UPSTREAM-READINESS.md` rows for 0176 and 0177 only if their test column
+should cite run C (the 0176 row cites #220 today). No pin file lists these
+patches. The 0177 line is also "untested" only because it was written
+together with 0176; run C covers both, so the same text applies.
 
 #### Run C result (2026-12-19): PASS
 
@@ -627,8 +723,366 @@ Wi-Fi, phone only (cable unplugged), `sleep-check.sh` from `sleep-256`
 - Wake reasons over the run (dmesg-now.txt, 47 wakes): 36
   `WOW_REASON_UNSPECIFIED (-1)`, 8 reason 38 (action frames), 3
   `PATTERN_MATCH_FOUND (9)`. No ath10k warnings or errors.
-- Open question: what wakes the host with `WOW_REASON_UNSPECIFIED`. It
-  does not hurt here (the awake time is tiny), but the firmware gives no
-  reason. Not yet investigated.
+- `WOW_REASON_UNSPECIFIED` is **not a wake cause** (desk study 2026-12-22,
+  `research/wow-unspecified-256.md`): it is the firmware's ack to our own
+  `WMI_WOW_HOSTWAKEUP_FROM_SLEEP` at every resume. All 36 coincided with
+  the RTC alarm (33), the charger (1) or an aborted suspend (1, no IRQ at
+  all); every IRQ 86 (Wi-Fi) wake carried a real reason. Patch 0212 logs
+  it only with `ath10k_dbg(WOW)`.
+- The only Wi-Fi wakes are the 11 (reason 38 and pattern match). Patch
+  0213 (debug only) prints the wake packet at info level, ratelimited:
+  `wow wake packet (N bytes, first M): <hex>`. If the firmware sends no
+  packet TLV it prints `wow wake packet: none in event (reason .. data_len
+  .. flag ..)` instead (not known which until the run). How to read it in
+  the next unplugged run on the owner's network: `dmesg | grep 'wow wake
+  packet'`. Hex is the 802.11 frame for reason 38 (frame control `d0 00`
+  is an action frame; byte 24 is the category, 25 the action code:
+  0 spectrum, 1 QoS, 4 public, 8 SA query, 10 WNM, 17 WMM, 21 VHT) and
+  for reason 9 an 802.11 data frame with LLC (after the 24-byte header
+  and `aa aa 03 00 00 00`: ethertype `08 06` ARP, `08 00` IPv4, `86 dd`
+  IPv6). The category narrows 0177's action bitmap.
 - Not tested: other networks or APs, other doha variants, a run longer
   than 105 min.
+- Decoding the dump (host script, no phone needed):
+  `python3 -I mainline/android/wifi-ap/wow-packet-decode.py dmesg.txt`
+  (dmesg or logcat text, several files or `-` for stdin; `--eth` if a
+  packet is 802.3 instead of 802.11). Per wake it prints the time, the WoW
+  reason, the 802.11 frame type (action category and code) or the
+  ethertype (802.11 data with LLC, or 802.3), IP protocol, src/dst and
+  ports, then a summary table of reason x category (ARP, IPv6 ND/RA, mDNS,
+  DHCP, TCP to port N, IPv4/IPv6 broadcast and multicast, action frame
+  category). `UNSPECIFIED` acks and "none in event" lines are counted too.
+  Limit: patch 0213 dumps the first 128 bytes (`ATH10K_WOW_DUMP_MAX`, hex
+  encoded by hand since `%*ph` stops at 64), enough for the IPv6 destination,
+  ports and ICMPv6 type on 802.11 frames. Logs from before that change
+  (64 bytes) still decode: the script then falls back to the multicast MAC
+  and says "dump cut". Tests with synthetic frames (documentation
+  addresses only): `python3 -I mainline/android/wifi-ap/tests/test-wow-packet-decode.py`.
+
+### Wake patterns on the test AP: ARP and EAPOL (#87, backlog 1046)
+
+Host side: `mainline/android/wifi-ap/wow-trigger.sh arp|eapol|tcp PHONE_IP`
+(selftest: `... wow-trigger.sh selftest`, in `run-host-tests.sh`). It sends one
+frame per call into the running test AP's container: `arp` an ARP who-has for
+the phone (busybox `arping`; the host has no `arping`), `eapol` a GTK rekey
+(`hostapd_cli rekey_gtk`, an EAPOL-Key frame, WPA2 config only), `tcp` a SYN to
+port 5555 as control (that pattern has fired). Host tools here: `wpa_cli`,
+`tcpdump`, `python3`; no `arping`, `hostapd_cli` or scapy outside the AP
+image. `REKEY_GTK` is a hostapd testing command
+([hostap list, 2017](https://lists.infradead.org/pipermail/hostap/2017-October/038043.html)),
+so the image's hostapd may refuse it: the script then exits 3. Fallback
+without a rebuild: `wpa_group_rekey=60` in a copy of `wpa2.conf`.
+`REKEY_PTK <sta mac>` exists too
+([commit](https://gitea.auro.re/jeltz/hostap/commit/04283cf36b427005cd8cadf1d79c21d0ad440ea2)).
+Neither the command's acceptance by the image nor the phone's reaction to
+ARP/EAPOL has been tested.
+
+Phone steps (timer image, hardware rules in the orchestrator skill):
+1. Start the AP (`wifi-ap/run-ap.sh start wpa2.conf`), connect the phone, read
+   its IP from `dumpsys connectivity`, `adb tcpip 5555`, `adb connect`, check
+   `doha-adbwifi.sh` armed WoWLAN (`iw phy phyN wowlan show` lists the three
+   patterns).
+2. Take a wakelock over TCP before unplugging; release it after the unplug
+   and check `/sys/power/wake_lock` holds none of ours.
+3. Suspend with the wake alarm: arm `/sys/class/rtc/rtc0/wakealarm` to
+   min(window end, timer deadline - boottime), as `doha_cycles.sh` does,
+   never leave it at 0, re-arm the timer deadline on exit (the alarm is
+   shared with the bring-up timer).
+4. When the phone is in s2idle (suspend counter up, Wi-Fi adb silent), from
+   the host: `wow-trigger.sh tcp IP` first (control, must wake), then after a
+   re-suspend `wow-trigger.sh arp IP`, then `wow-trigger.sh eapol IP`.
+5. Check the wake reason after each: dmesg shows `wow wakeup host reason
+   PATTERN_MATCH_FOUND (9)` and `wow wake packet (...)`; decode with
+   `wow-packet-decode.py`: ethertype ARP (0806), EAPOL (888e), TCP port 5555.
+   A wake by the RTC alarm instead means the pattern did not match.
+
+## Wi-Fi Direct (#255)
+
+Hotspot (AP only and STA+AP) is covered above and in #255. Wi-Fi Direct was
+off. First attempt (image `p255a-t2400-adbkey`; the `p2p0` part below was
+**dropped in p255c**, see "fix and rerun": the final code makes no `p2p0`,
+and `wifi.direct.interface=p2p-dev-wlan0` in device.mk points the HAL at
+wpa_supplicant's own P2P-device wdev):
+
+- `device.mk`: `android.hardware.wifi.direct.xml` in `/vendor/etc/permissions`
+  (starts the framework's P2P service).
+- `wpa_supplicant_overlay.conf`: `p2p_disabled=1` removed.
+- `doha-wifi-hal.sh`: makes `p2p0` (`iw phy phyN interface add p2p0 type
+  managed`) next to `wlan1`, because the framework asks the HAL for
+  `wifi.direct.interface` (default `p2p0`), the goldfish HAL accepts any
+  name, and wpa_supplicant needs the netdev. Vdev budget: wlan0, wlan1,
+  p2p0 and the P2P device = 4, the firmware's limit; if the P2P device
+  vdev fails, see dmesg. Failure to create `p2p0` is logged and harmless.
+
+Phone test steps (Wi-Fi on, `adb root`; updated for the final p255c code):
+1. `iw dev`: `wlan0`, `wlan1` and the P2P-device wdev `p2p-dev-wlan0`
+   (no `p2p0`).
+2. `pm list features | grep wifi.direct`; `dumpsys wifip2p | head -40`.
+3. Discovery: `cmd wifi` has no P2P commands, so use the Settings app
+   (Wi-Fi > Wi-Fi Direct) or `dumpsys wifip2p` after opening it; `iw dev`
+   should list `p2p-dev-wlan0` or `-p2p0` (P2P_DEVICE wdev). Watch
+   `logcat -s WifiP2pService,wpa_supplicant` and dmesg for ath10k errors.
+4. Peer: the host has `wlp11s0`: run `wpa_supplicant` with `p2p_disabled=0`
+   in a `--net=host` container, as in #255's client test (note only; not
+   run), then `wpa_cli p2p_find` / `p2p_peers`. A second phone also works.
+5. Hotspot regression: `cmd wifi start-softap t1 wpa2 <pass> -b 2` still
+   starts, `iw dev` shows `type AP`; STA+AP with `wlan0` connected.
+Pass: the P2P device exists, the P2P service starts, peers show up in
+both directions. Mobile data stays off.
+
+### Wi-Fi Direct (#255) phone run, 2026-12-21 (image p255a, test unit <test-unit>)
+
+Logs: `~/doha/mainline/logs/p255a/`. **Result: partly working; P2P does not
+start yet.** No peer device was available, so discovery with a peer is untested.
+
+- `pm list features`: `android.hardware.wifi.direct` present; `WifiP2pService`
+  started. `doha-wifi-hal` logged "created p2p0 on phy0". `iw dev` after Wi-Fi
+  on: `wlan0` (managed), `wlan1` (AP), `p2p0` (managed) and a P2P-device wdev
+  (`p2p-dev-wlan0`, created by wpa_supplicant). No ath10k errors in dmesg (only
+  the usual "chan info: invalid frequency 0"), no avc denials.
+- **Failure**: opening Wi-Fi Direct settings (by intent, no taps) makes
+  `WifiP2pService` try to bring P2P up: `ISupplicantP2pIface.addIface failed
+  (code 1)`, "Failed to setup P2p iface in supplicant", and the state machine
+  stays in `P2pDisabledState` (DISCOVER_PEERS is rejected). wpa_supplicant's
+  line: `Could not set interface p2p0 flags (UP): Name not unique on network`,
+  then `p2p0: Failed to initialize driver interface`.
+- **Cause (probable)**: `ip link` shows `wlan0`, `wlan1` and `p2p0` all with the
+  same MAC (`<mac>`, the bootloader's address). mac80211 refuses
+  to set a second interface up on an address another one already uses
+  (EEXIST, "Name not unique"). `wlan1` as AP works anyway because the
+  softap path gives it a random address (`macRandomization`).
+  Next step: give `p2p0` (and `wlan1`) their own locally administered address
+  in `doha-wifi-hal.sh` (`ip link set dev p2p0 address ...` or
+  `iw phy ... interface add ... ` with a derived address), then rerun.
+- **Hotspot regression: passes.** `cmd wifi start-softap doha255 wpa2 <pass>`:
+  SAP enabled on `wlan1`, 2427 MHz, `iw dev` shows `type AP`; `stop-softap`
+  worked. (After stop, `iw dev` still lists `wlan1` as AP type, as before.)
+- Mobile data: no SIM in the unit, `svc data disable`, no `ni{MOBILE`
+  connected, `rmnet_data*` only link-local.
+
+### Wi-Fi Direct (#255) fix and rerun, 2026-12-21 (images p255b, p255c; test unit)
+
+Logs: `~/doha/mainline/logs/p255b/` (p255b run and the p255c checks; the p255c
+boot log is in `p255c/`). Kernel for both: `doha-mainline-kernel-out-302l`.
+**Result: P2P service starts and discovery runs; no peer tested.**
+
+- p255b (MAC fix only): `doha-wifi-hal.sh` gave `wlan1` and `p2p0` their own
+  locally administered addresses (`iw ... interface add ... addr`). `ip link`
+  MACs were then unique (`fa:..`, `fe:..`), and "Name not unique" was gone.
+  But `addIface("p2p0")` still failed (code 1).
+- **Real cause**: wpa_supplicant makes the P2P-device wdev `p2p-dev-wlan0` for
+  wlan0 and that becomes `global->p2p_init_wpa_s`. A separate `p2p0` netdev
+  is then registered as a plain STA interface (`isP2pIface()` is false), so
+  `addP2pInterface` cannot find a P2P object and returns an error; the
+  framework's retry then hits "ctrl_iface exists". Two P2P management
+  interfaces conflict.
+- **Fix (p255c)**: no `p2p0` netdev. `wifi.direct.interface=p2p-dev-wlan0`
+  (device.mk, as goldfish and cuttlefish do) points the HAL and framework at
+  the wdev. `wlan1` keeps its own derived MAC. One vdev less (wlan0, wlan1,
+  P2P device).
+- p255c on the phone: `dumpsys wifip2p` after opening the Wi-Fi Direct
+  screen (`am start -n com.android.settings/.SubSettings -e
+  :settings:show_fragment com.android.settings.wifi.p2p.WifiP2pSettings`;
+  the `WIFI_P2P_SETTINGS` action has no activity): P2pDisabledState ->
+  InactiveState -> P2pEnabledState, DISCOVER_PEERS handled,
+  `mDiscoveryStarted true`. Only wpa_supplicant error: "multicast RX
+  registrations are not supported" (harmless). dmesg: only the usual
+  `chan info: invalid frequency 0`, no other ath10k errors. No avc.
+- Hotspot regression passes: `cmd wifi start-softap` -> wlan1 AP, channel 5,
+  TetheredState; `stop-softap` ok. (After the hotspot the P2P state was
+  `P2pDisabledState` again: the framework turns P2P off while the AP runs or
+  the settings screen was left; not looked into.)
+- Not done: a peer (host `wlp11s0` or a second phone), group formation,
+  P2P with wlan0 connected. Phone back on LineageOS (`doha_return.sh`), no
+  SIM, mobile data off.
+
+### Wi-Fi Direct (#255) peer test, 2026-12-22 (image p255c, run p255d; test unit)
+
+Logs: `~/doha/mainline/logs/p255d/` (host wpa_supplicant debug log, phone
+logcat, dmesg, `dumpsys wifip2p`, `iw dev`). **Result: PASS for discovery in
+both directions and for group formation; data path not tested.**
+
+- Peer: the host's `wlp11s0` (RTL8852BE) under `wpa_supplicant 2.12.2` with
+  P2P (Alpine, image `doha-wifi-p2p:1` = `doha-wifi-ap:1` plus the
+  `wpa_supplicant` package, `--net=host`, `NET_ADMIN`, no sudo), device name
+  `hostp2p`. Command line: `wpa_supplicant -Dnl80211 -i wlp11s0 -c p2p.conf`
+  (`p2p.conf`: `ctrl_interface`, `device_name`, `config_methods=virtual_push_button
+  push_button`, `country=NL`).
+- Discovery: with the phone's Wi-Fi Direct screen open (intent, no taps) and
+  host `p2p_find`, the host's `p2p_peers` listed the phone (`<mac>`,
+  `Android_iPiF`, level -70) within 10 s, and the phone's wpa_supplicant logged
+  `P2P-DEVICE-FOUND <host mac> ... name='hostp2p'`; the phone's settings
+  list showed `hostp2p` "Available".
+- Group: host `p2p_connect <mac> pbc`. The phone went to
+  `UserAuthorizingNegotiationRequestState` and showed the "hostp2p wants to
+  connect to your device" dialog; one tap on Connect (button located on a
+  40% screencap). Then host: `P2P-GO-NEG-SUCCESS role=GO freq=5200`,
+  `P2P-GROUP-FORMATION-SUCCESS`, `P2P-GROUP-STARTED ... GO`, and the phone:
+  `GroupCreatedState`, `iw dev` `p2p-wlan0-0` type P2P-client, interface up
+  with a link-local address. No avc denials; dmesg has only the usual
+  `invalid frequency 0` ath10k lines.
+- Not tested: traffic in the group (the host GO runs no DHCP server, and the
+  phone's `ping6 -I p2p-wlan0-0` to the GO's link-local address said "Network
+  is unreachable": Android's policy routing, not looked into), P2P while
+  `wlan0` is connected, the phone as GO, a 2.4 GHz group.
+- Cleanup: group removed, container stopped, `wlp11s0` back to managed;
+  `doha_return.sh p255d-done`; phone on LineageOS, data disabled, no routable
+  `rmnet` address (no SIM).
+
+### Wi-Fi Direct data path: host peer script and phone steps (#255)
+
+`mainline/android/wifi-ap/run-p2p.sh` (same pattern as `run-ap.sh`; image
+`doha-wifi-p2p:2` built from `Dockerfile.p2p` = `doha-wifi-ap:1` plus
+`wpa_supplicant` and `iperf3`) runs wpa_supplicant with P2P on `IFACE`
+(default `wlp11s0`) in a `--net=host`, `NET_ADMIN` container, no sudo. A
+`wpa_cli -a` action script reacts to group events: as GO the host gets
+`192.168.49.1/24` (what Android's GO uses) on the group interface
+`p2p-wlp11s0-0` and a dnsmasq (DHCP 192.168.49.10-50); with `MODE=client`
+the host runs `udhcpc` on the group interface when it is a client.
+
+- `run-p2p.sh start | group [MHz] | connect <mac> | cli <wpa_cli args> |
+  status | stop | selftest`. `selftest` needs no phone or Wi-Fi card: host
+  tools (docker, iw, ip), image or Dockerfiles, helper syntax, argument
+  parsing and the refusal checks (default-route iface, NetworkManager) on a
+  fake iface name; exit 0/1, touches no real interface. `group` = autonomous GO (`p2p_group_add freq=2412`).
+  `stop` removes the group and container and puts the card back to
+  managed, no address.
+- Host-only test (2026-12-22, no phone): start, `cli p2p_find` OK,
+  `group 2412` gave `p2p-wlp11s0-0` type P2P-GO with 192.168.49.1/24 and
+  dnsmasq bound to UDP 67 on that interface only; `stop` left `iw dev` and
+  `ip route` identical to before (default route via eno1 untouched; the
+  script only touches `IFACE`). Not tested: a client getting a lease, the
+  host-as-client `udhcpc` path (`MODE=client`), 5 GHz GO.
+
+Phone steps (data path; mobile data stays off, test unit, `adb root`):
+1. `run-p2p.sh start`, then `run-p2p.sh cli p2p_find`.
+2. Phone: Settings > Wi-Fi > Wi-Fi Direct (open the screen, `uiautomator`
+   is not needed: `screencap`, shrink it with `magick -resize 40%`, locate
+   the `hostp2p` entry and tap it; mind the scale factor back to phone pixels).
+   Host: `run-p2p.sh connect <phone p2p mac>` (pbc), tap Connect on the
+   phone's dialog (locate it on a screencap too). The host becomes GO
+   (negotiation) and gets 192.168.49.1; or, for a fixed GO from the start,
+   run `run-p2p.sh group 2412` first and then tap `hostp2p` on the phone
+   (it joins the running group via a join request, tap Connect/Accept as
+   shown).
+3. Lease: `adb shell ip addr show p2p-wlan0-0` should show 192.168.49.x;
+   `docker exec doha-p2p cat /tmp/dnsmasq.log` shows DHCPACK. If the phone
+   has no address, `dumpsys wifip2p` and `logcat -s WifiP2pService` (the
+   p255d note says a link-local ping failed with "Network is unreachable":
+   try `ping -I p2p-wlan0-0 192.168.49.1`).
+4. Ping both ways: `adb shell ping -c 3 -I p2p-wlan0-0 192.168.49.1`, and on
+   the host `docker exec doha-p2p ping -c 3 192.168.49.<phone>`.
+5. iperf3: `docker exec -d doha-p2p iperf3 -s`, phone needs an iperf3
+   binary (push one, or use `nc` for a rough rate); then host as client
+   against the phone in the other direction if available. Record Mbit/s and
+   ath10k errors in dmesg.
+6. `run-p2p.sh stop`; check `iw dev`, `ip route`; phone `p2p-wlan0-*` gone.
+Still untested after this: phone as GO (host `cli p2p_connect <mac> pbc
+join`-style / `MODE=client` host), P2P while `wlan0` is connected.
+
+## Private driver commands that fail (#232, #87; desk study 2026-12-22)
+
+Seen in `logs/p1223f-1/logcat-b1.txt`: the framework's calls
+`setSuspendModeEnabled`, `setBtCoexistenceScanModeEnabled`,
+`stopRxFilter`, `setCountryCode` and `getMacAddress` on the supplicant's
+AIDL STA interface fail with "service specific exception (code 1)".
+Cause: `external/wpa_supplicant_8/wpa_supplicant/aidl/sta_iface.cpp`
+turns each into a string (`SETSUSPENDMODE 0|1`, `RXFILTER-START|STOP|
+ADD|REMOVE`, `BTCOEXSCAN-START|STOP`, `COUNTRY xx`, `MACADDR`) and sends
+it with `wpa_drv_driver_cmd()`. Stock `driver_nl80211` has no
+`driver_cmd` op (it comes from `BOARD_WPA_SUPPLICANT_PRIVATE_LIB`, unset
+here), so every one returns -1.
+
+What Qualcomm's lib (`hardware/qcom-caf/wlan/qcwcn/wpa_supplicant_8_lib`,
+`driver_cmd_nl80211.c`) does: only `MACADDR` is host-side (reads the
+interface MAC with `SIOCGIFHWADDR`). Everything else, `COUNTRY`
+included, is passed as the raw string in an `ioctl(SIOCDEVPRIVATE + 1)`
+to qcacld's `wlan_hdd_driver_command`; after `COUNTRY` it raises
+`EVENT_CHANNEL_LIST_CHANGED`. ath10k has no `SIOCDEVPRIVATE` handler, so
+**that library would fail the same way on our driver**. A private lib
+buys nothing; the mapping has to be written new.
+
+| Command | Qualcomm lib | ath10k_snoc (p1223f) equivalent | If it stays failing | Safe to no-op? |
+|---|---|---|---|---|
+| `MACADDR` (getMacAddress) | `SIOCGIFHWADDR` on the interface | Same ioctl works (generic netdev) | Framework logs an error and falls back to reading sysfs/netlink; random-MAC code paths use `wlan0`'s address anyway | No: should return the real MAC (trivial to implement); never fake it |
+| `COUNTRY xx` (setCountryCode) | qcacld private ioctl (driver sets its regdomain, notifies supplicant) | Yes, upstream path exists: `driver_nl80211`'s `set_country` op (`wpa_driver_nl80211_set_country`, driver_nl80211.c ~2091) sends `NL80211_CMD_REQ_SET_REG`, same as `iw reg set xx`; cfg80211 then applies regulatory.db and ath10k's channel flags, and emits the reg-change event | Regdomain stays at ath10k's hint (US, DFS-FCC; `iw reg get`). 5 GHz/DFS channels and power limits follow US rules wherever the phone is; the framework only has a country code with SIM or location, so mostly unchanged for the test unit, wrong abroad (legality, not function) | **No.** Must be real: a fake OK would let the framework believe the country is set. Map to `wpa_drv_set_country()` |
+| `SETSUSPENDMODE 0/1` | qcacld: sets the driver's suspend-mode power policy (DTIM skipping, wake-up filtering) at screen off/on | No single knob. Closest: WoWLAN (cfg80211 wowlan config), plus 802.11 power save (`NL80211_CMD_SET_POWER_SAVE`, on by default in mac80211). ath10k registers `.suspend/.resume/.set_wakeup` and WoWLAN (`wow.c`: disconnect, magic packet, patterns up to `max_num_patterns`, net-detect if `WMI_SERVICE_NLO`) only if the firmware file advertises `ATH10K_FW_FEATURE_WOWLAN_SUPPORT`; WoWLAN is armed in practice (AOSP's `wowlan_triggers=magic_pkt`, `SLEEP.md:103-120`); the exact trigger list from `iw phy phy0 wowlan show` is not recorded yet (#256 `wow-dbg-256`) | Power in suspend depends on WoWLAN being armed and on the AP's DTIM; `SETSUSPENDMODE` itself has no upstream analogue, so nothing is lost by failing, but the supplicant already arms WoWLAN (see below) | Yes for the string itself, once WoWLAN is handled elsewhere |
+| `RXFILTER-START/STOP/ADD/REMOVE` | qcacld: multicast/broadcast RX filter (drops mDNS, SSDP, IPv6 RA noise while screen is off) | Closest: WoWLAN packet patterns (`NL80211_WOWLAN_TRIG_PKT_PATTERN`, `wowlan_support.n_patterns`), but patterns are wake triggers, not drop filters, and ath10k WoW in suspend only wakes on what is armed; with no pattern armed multicast does not wake the host. Awake with screen off, no upstream filter (APF/`NL80211_CMD_SET_COALESCE` unsupported by ath10k) | While screen is off but the SoC awake, multicast frames reach the host; in real suspend they don't wake it if WoWLAN is armed with only disconnect/magic | Yes (log at debug) for `STOP`/`START`/`ADD`/`REMOVE`: they are optimisations. Returning OK hides a missing power saving, so write it in this table instead |
+| `BTCOEXSCAN-START/STOP` | qcacld: lets the driver tell firmware to prioritise Wi-Fi scans over BT (A2DP) | None. WCN3990 coexistence (WLAN/BT arbitration) is done in firmware; ath10k has no host knob, mainline has no vendor equivalent | Scans during A2DP streaming may be a little slower or stutter audio; not testable without BT audio + scan | Yes: nothing the host can do |
+
+### Consequences and options
+
+- #232 deep sleep / doze (#256): corrected 2026-12-24 (backlog 980).
+  AOSP's `wpa_supplicant_template.conf` sets `wowlan_triggers=magic_pkt`,
+  so the supplicant arms WoWLAN itself and the mainline image needs no
+  extra init step for the basic case. Run p1222c-sleep (2026-12-19) kept
+  Wi-Fi associated through 25 suspends, adb reachable at every alarm
+  (wake IRQ 104), no firmware assert: `SLEEP.md:103-120`. `doha-adbwifi`
+  only swaps that trigger for `disconnect` plus 3 patterns. Still open:
+  the output of `iw phy phy0 wowlan show` (which triggers the WCN3990
+  firmware offers) is not recorded in any doc (backlog 489 is the phone
+  item), so `net-detect` support is unknown.
+- Country code matters only for legality and 5 GHz/DFS channel sets; it
+  does not affect power.
+- (A) Do nothing: harmless for function, log noise. Loses the country
+  code, and leaves suspend behaviour to whatever WoWLAN does by default.
+- (B) A private `driver_cmd` library for doha: rejected as a shape. It
+  would be a new module in `BOARD_WPA_SUPPLICANT_PRIVATE_LIB` that
+  implements only `MACADDR` (ioctl), `COUNTRY` (nl80211 `REQ_SET_REG`)
+  and returns -1 for the rest, since most commands have no mainline
+  meaning. Returning 0 for unsupported commands would mask real
+  failures (a framework that thinks RX filters are on); only the
+  BT-coex scan commands may be a deliberate no-op.
+- (C) **Recommended**: no private library. (1) Patch `sta_iface.cpp`
+  (a small `external/wpa_supplicant_8` patch in the build) so
+  `setCountryCode` calls `wpa_drv_set_country()` (nl80211, already
+  compiled in) and `getMacAddress` reads the interface address with the
+  generic ioctl; keep `p2p_set_country`. (2) Leave `SETSUSPENDMODE`,
+  `RXFILTER-*` and `BTCOEXSCAN-*` failing (log noise only), and treat
+  suspend power as a WoWLAN task under #256 after `iw phy phy0 wowlan
+  show` is read on the phone. (3) Cross-check `iw reg get` after the
+  patch with `cmd wifi force-country-code enabled NL` (should change
+  from US to NL and drop the DFS-FCC flag).
+Not tested on hardware; WoWLAN support of WCN3990's firmware is
+unconfirmed.
+
+Status (2026-12-22): recommendation (1) is written as
+`mainline/android/patches/external/wpa_supplicant_8/0001-*.patch`
+(applied by `build.sh`'s `apply_patches`). Only when the driver has no
+`driver_cmd`: `setCountryCode` calls `wpa_drv_set_country()` and returns
+success only if it succeeded; `getMacAddress` returns `wpa_s->own_addr`.
+Not compiled and not tested on the phone: the next image build must
+compile it, then step (3) above checks it.
+
+### Hotspot flags (#255, desk, 2026-12-26)
+
+The regular build's Wi-Fi overlay (`device/qcom/common`) against what is
+known about WCN3990 with ath10k. Only what is shown to be true is set.
+
+| Flag | Regular | Mainline | Why |
+|---|---|---|---|
+| `config_wifi5ghzSupport` | true | **true** since 2026-12-26 | The phone connects at 5280 MHz VHT80. Android uses the flag for the hotspot's band choice; the default stays 2.4 GHz |
+| `config_wifi_softap_ieee80211ac_supported` | true | false | Without automatic channel selection hostapd gets a random 5 GHz channel plus a fixed `ht_capab=[HT40+]` (`hostapd/aidl/hostapd.cpp`), which its own check refuses on channels 40 and 48 (`allowed_ht40_channel_pair()`), so the hotspot would sometimes not start. On false it is 20 MHz 802.11n |
+| `config_wifi_softap_acs_supported`, `config_wifiSoftapAcsIncludeDfs` | true | false | hostapd has it, but it needs ath10k's channel survey, not tried on WCN3990. Android picks a channel itself |
+| `config_wifi_softap_sae_supported`, OWE | true | false | WPA3 needs protected management frames. `firmware-5.bin` doesn't have ath10k's "mfp" feature bit, and an access point with it hasn't been tried. On true, a new hotspot is WPA2/WPA3 by default, so a failure would hit everybody |
+| `config_wifiSoftap6ghzSupported` | true | false | No 6 GHz radio; the regular value is wrong, but needs `config_wifi6ghzSupport` too, so has no effect |
+| `config_wifiHardwareSoftapMaxClientCount` | 32 | 16 (default) | Not compared with the firmware's limit |
+
+First phone test: `softap-check.sh run`, which now also does its 5 GHz step.
+
+### SoftAP check beyond open 2.4 GHz (#255, backlog 738)
+
+`mainline/android/softap-check.sh run <runname>` (host script, test unit only,
+`adb root`): refuses unless no mobile data is up; logs
+`cmd wifi get-softap-supported-features` (5 GHz AP, WPA3-SAE); starts a WPA2
+softap on `-b 2` and `-b 5` (5 GHz is SKIP when not reported) with a
+passphrase generated per run and a test SSID, checks `iw dev` `type AP`, the
+tethering address, `dumpsys wifi` softap state ENABLED, then `stop-softap` and
+Wi-Fi back as at the start (Wi-Fi state is read first, also when it was off). SSID and passphrase are masked in the log; a trap always
+runs `stop-softap` and the Wi-Fi restore, and says "NOT restored" on stderr when
+either fails. An unreadable Wi-Fi state or feature list is INCONCLUSIVE (rc 3),
+a failed stop-softap or mobile data up after the run is a FAIL;
+`SOFTAP_WAIT`/`DOHA_POLL` must be whole numbers. Selftest: the softap cases in `wifi-selftest.sh`. Not run
+on the phone yet; the `dumpsys wifi` softap line and the features output
+format are assumed, check them on the first run. Manual part: a second device
+joins the AP and `ip neigh` on the phone lists it.

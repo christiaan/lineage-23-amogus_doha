@@ -354,8 +354,11 @@ RateRequest mapRate(int64_t periodNs, int64_t latencyNs, const std::vector<float
 // ---- timestamps ----
 
 int64_t ticksToNs(uint64_t ticks, uint64_t hz) {
-    // ticks * 1e9 / hz without overflow: 2^64 ticks at 19.2 MHz is 30000 years
-    return (int64_t)((ticks / hz) * 1000000000ULL + (ticks % hz) * 1000000000ULL / hz);
+    // ticks * 1e9 / hz in 128 bits, saturating: a bogus DSP timestamp must
+    // not wrap to a negative time (or divide by zero).
+    if (!hz) return 0;
+    unsigned __int128 ns = (unsigned __int128)ticks * 1000000000ULL / hz;
+    return ns > (unsigned __int128)INT64_MAX ? INT64_MAX : (int64_t)ns;
 }
 
 void TimeSync::update(uint64_t nowTicks, int64_t nowBootNs) {

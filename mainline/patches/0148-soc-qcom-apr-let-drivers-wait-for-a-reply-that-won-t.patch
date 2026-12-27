@@ -18,18 +18,18 @@ matter, and wake them up. New commands are refused from then on.
 
 The flag is never cleared: the services are new devices after a restart.
 Queued replies are delivered first, so none arrives after its waiter has
-given up. When the channel itself is gone, services that a protection domain
-notifier still adds during the removal start with the flag set.
+given up. When the channel itself is gone, services that a protection
+domain notifier still adds during the removal start with the flag set.
 
 The services are found through the IDR, under its lock. A service without a
-bound driver was never taken out of it, because only the driver's removal did
-that, so the IDR kept a pointer to freed memory. Take every service out
+bound driver was never taken out of it, because only the driver's removal
+did that, so the IDR kept a pointer to freed memory. Take every service out
 before it is freed.
 
-Waiters of one service share a queue now and can be woken while the callback
-is still storing their reply. The helper therefore orders its reads after the
-condition, and apr_set_result() stores the opcode, which the drivers wait
-for, last.
+Waiters of one service share a queue now and can be woken while the
+callback is still storing their reply. The helper therefore orders its
+reads after the condition, and apr_set_result() stores the opcode, which
+the drivers wait for, last.
 
 No functional change until the drivers use the helper, except that sending
 to a service that is being removed now fails with -ENODEV.
@@ -217,7 +217,7 @@ index 2e4231092..58c2d365d 100644
  };
  
  typedef struct pkt_router_svc gpr_port_t;
-@@ -186,6 +191,45 @@ void apr_driver_unregister(struct apr_driver *drv);
+@@ -186,6 +191,46 @@ void apr_driver_unregister(struct apr_driver *drv);
  			apr_driver_unregister)
  #define module_gpr_driver(__gpr_driver) module_apr_driver(__gpr_driver)
  
@@ -257,6 +257,7 @@ index 2e4231092..58c2d365d 100644
 +				  uint32_t opcode, uint32_t status)
 +{
 +	result->status = status;
++	/* Pairs with the smp_rmb() in pkt_router_wait_event_timeout() */
 +	smp_store_release(&result->opcode, opcode);
 +}
 +

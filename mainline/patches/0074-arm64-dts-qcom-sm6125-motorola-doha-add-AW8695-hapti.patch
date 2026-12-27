@@ -4,6 +4,9 @@ Date: Mon, 14 Dec 2026 15:38:19 +0000
 Subject: [PATCH 2/2] arm64: dts: qcom: sm6125-motorola-doha: add AW8695
  haptics
 
+Add the AW8695 haptic IC node to the Moto G8 Plus devicetree, so the
+driver added in the previous patch binds and the vibrator works.
+
 ---
  .../boot/dts/qcom/sm6125-motorola-doha.dts    | 32 +++++++++++++++++++
  1 file changed, 32 insertions(+)

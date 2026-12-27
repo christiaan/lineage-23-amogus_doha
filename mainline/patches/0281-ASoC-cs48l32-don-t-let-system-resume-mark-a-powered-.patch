@@ -1,0 +1,63 @@
+From 395cd9a93dcd676506e9af485aac4b8725a6951a Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sun, 27 Dec 2026 07:23:08 +0000
+Subject: [PATCH] ASoC: cs48l32: don't let system resume mark a powered-off
+ codec active
+
+On doha the kernel warned at every wake from system sleep:
+
+  unbalanced disables for codec_1p2
+  _regulator_disable
+  cs48l32_runtime_suspend
+  pm_runtime_work
+
+The driver has runtime PM callbacks and none for system sleep. For such a
+device (power.no_pm_callbacks) the PM core turns on "smart suspend" by
+itself, and device_resume_noirq() then calls pm_runtime_set_active()
+without runtime_resume(). So after each system resume the codec, which had
+been runtime suspended long before, counted as active with VDD_D off and
+the register map cache-only. 100 ms later the autosuspend disabled VDD_D a
+second time. A sound that starts within those 100 ms would find the codec
+off, because pm_runtime_resume_and_get() sees nothing to do.
+
+Give the driver a prepare() that does nothing. The PM core then leaves the
+runtime PM status alone: a suspended codec stays suspended, and one that
+is in use keeps running through system sleep as before. Forcing a runtime
+suspend at system sleep, as cs42xx8 does, would cut off the second case.
+
+Not run on hardware yet (doha #224); the warning was there 84 times in 83
+suspends of the night of 2026-12-26.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/soc/codecs/cs48l32.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/sound/soc/codecs/cs48l32.c b/sound/soc/codecs/cs48l32.c
+index ce7c592e3..fb30636c1 100644
+--- a/sound/soc/codecs/cs48l32.c
++++ b/sound/soc/codecs/cs48l32.c
+@@ -3909,7 +3909,20 @@ static int cs48l32_runtime_suspend(struct device *dev)
+ 	return 0;
+ }
+ 
++/*
++ * Nothing to do for system sleep, but the callback has to be there: the PM
++ * core treats a device without any system sleep callback as "smart suspend"
++ * and marks it active on system resume without calling runtime_resume(). The
++ * codec would then be used with VDD_D off and the registers cache-only, and
++ * the next runtime_suspend() would disable VDD_D a second time.
++ */
++static int cs48l32_prepare(struct device *dev)
++{
++	return 0;
++}
++
+ static const struct dev_pm_ops cs48l32_pm_ops = {
++	.prepare = pm_sleep_ptr(cs48l32_prepare),
+ 	RUNTIME_PM_OPS(cs48l32_runtime_suspend, cs48l32_runtime_resume, NULL)
+ };
+ 
+-- 
+2.53.0
+

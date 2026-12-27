@@ -10,5 +10,8 @@ type gpt_block_device, dev_type;
 # The modem's EFS (modemst1/2, fsc, fsg): IMEI and calibration. Nothing may
 # write it, see the neverallow in doha_modem.te.
 type modem_efs_block_device, dev_type;
+# hw: Motorola's factory tags (fingerprint sensor vendor, #130); read only,
+# see the neverallow in doha_helpers.te.
+type hw_block_device, dev_type;
 # persist: sensor registry and modem files of this phone; read only.
 type persist_block_device, dev_type;

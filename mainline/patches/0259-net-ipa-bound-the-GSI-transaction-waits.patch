@@ -1,0 +1,171 @@
+From c4217e8949c25843b0dd3bb8e9d23401e9decd1c Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 25 Dec 2026 20:19:37 +0000
+Subject: [PATCH] net: ipa: bound the GSI transaction waits
+
+Two reboots of doha's p1236 image hung for good in IPA's .shutdown
+(ipa_remove). The modem had stopped or crashed, and the SSR notifier
+into IPA (ipa_modem_crashed) never returned: its immediate commands
+wait for their transaction with wait_for_completion(), and if the
+command channel stalls nothing ends that wait. The notifier then holds
+the SSR SRCU read lock, remoteproc's stop or recovery never finishes,
+rmtfs sits in an uninterruptible sysfs write, and ipa_remove at reboot
+blocks behind the same channel (or in qcom_unregister_ssr_notifier).
+The kernel stays up, but the phone needs a 15 s power-key hold.
+
+Bound gsi_trans_commit_wait() and gsi_channel_trans_quiesce() to
+GSI_TRANS_TIMEOUT (1 s). gsi_trans_commit_wait() now returns 0 or
+-ETIMEDOUT and logs the channel, the opcodes of the stuck commands and
+its caller, so a repeat names the command that stalled.
+
+A timed-out transaction is not freed or reused. The waiter took its own
+reference before committing, and only that reference is dropped: the
+transaction stays committed with its TREs, and so its command payloads
+in the circular cmd_pool, reserved. If the hardware completes it late,
+or a channel reset cancels it, the normal completion path signals a
+completion nobody waits on and drops the last reference. Nothing is
+touched after free, and the hardware never executes a recycled TRE.
+
+Upstream removed an unused gsi_trans_commit_wait_timeout() in 2022
+("net: ipa: kill gsi_trans_commit_wait_timeout()") and didn't take a
+1 s timeout for the pipeline clear in 2021 (Lypak's RFC), because the
+hardware state after a timeout is not well defined and there is no
+recovery. That holds, but on doha the only waits that have stalled are
+on the modem stop/crash and teardown paths, which are followed by a
+modem reload or a full SoC reset anyway; an error message and a
+continued stop beat a reboot that never ends.
+
+Link: https://lore.kernel.org/all/20220520185533.877920-5-elder@linaro.org/
+Link: https://lkml.iu.edu/hypermail/linux/kernel/2110.2/02216.html
+Refs #252, #87
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/ipa/gsi.c       | 14 ++++++++++++--
+ drivers/net/ipa/gsi_trans.c | 35 ++++++++++++++++++++++++++++++++---
+ drivers/net/ipa/gsi_trans.h | 12 +++++++++++-
+ 3 files changed, 55 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/net/ipa/gsi.c b/drivers/net/ipa/gsi.c
+index 624649484..07587f7d6 100644
+--- a/drivers/net/ipa/gsi.c
++++ b/drivers/net/ipa/gsi.c
+@@ -811,10 +811,20 @@ static void gsi_channel_trans_quiesce(struct gsi_channel *channel)
+ {
+ 	struct gsi_trans *trans;
+ 
+-	/* Get the last transaction, and wait for it to complete */
++	/* Get the last transaction, and wait (bounded) for it to complete.
++	 * If it doesn't, carry on with the stop: the GSI stop and reset
++	 * commands have their own timeouts, and the reset cancels what is
++	 * still pending.  Dropping our reference is safe either way, as
++	 * the completion path holds its own until the transaction is done.
++	 */
+ 	trans = gsi_channel_trans_last(channel);
+ 	if (trans) {
+-		wait_for_completion(&trans->completion);
++		unsigned long timeout = msecs_to_jiffies(GSI_TRANS_TIMEOUT);
++
++		if (!wait_for_completion_timeout(&trans->completion, timeout))
++			dev_err(channel->gsi->dev,
++				"channel %u: last transaction not done after %u ms, stopping anyway\n",
++				gsi_channel_id(channel), GSI_TRANS_TIMEOUT);
+ 		gsi_trans_free(trans);
+ 	}
+ }
+diff --git a/drivers/net/ipa/gsi_trans.c b/drivers/net/ipa/gsi_trans.c
+index ecd9a3b87..0024082f7 100644
+--- a/drivers/net/ipa/gsi_trans.c
++++ b/drivers/net/ipa/gsi_trans.c
+@@ -6,7 +6,10 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/bits.h>
++#include <linux/device.h>
+ #include <linux/dma-direction.h>
++#include <linux/jiffies.h>
++#include <linux/minmax.h>
+ #include <linux/refcount.h>
+ #include <linux/scatterlist.h>
+ #include <linux/types.h>
+@@ -609,20 +612,46 @@ void gsi_trans_commit(struct gsi_trans *trans, bool ring_db)
+ 		gsi_trans_free(trans);
+ }
+ 
+-/* Commit a GSI transaction and wait for it to complete */
+-void gsi_trans_commit_wait(struct gsi_trans *trans)
++/* Commit a GSI transaction and wait (bounded) for it to complete */
++int gsi_trans_commit_wait(struct gsi_trans *trans)
+ {
++	unsigned long timeout = msecs_to_jiffies(GSI_TRANS_TIMEOUT);
++	int ret = 0;
++
+ 	if (!trans->used_count)
+ 		goto out_trans_free;
+ 
++	/* Our reference keeps the transaction valid until we are done
++	 * with it here; the completion path holds the original one.
++	 */
+ 	refcount_inc(&trans->refcount);
+ 
+ 	__gsi_trans_commit(trans, true);
+ 
+-	wait_for_completion(&trans->completion);
++	if (!wait_for_completion_timeout(&trans->completion, timeout)) {
++		u32 count = min_t(u32, trans->used_count,
++				  IPA_COMMAND_TRANS_TRE_MAX);
++		bool command = trans->gsi->channel[trans->channel_id].command;
++
++		/* The transaction stays committed and keeps its TREs (and
++		 * so its command payloads) reserved, because the hardware
++		 * may still process it.  Only our reference is dropped
++		 * below: a late completion (or the cancel done by a
++		 * channel reset) frees it through the reference held by
++		 * the completion path, so nothing here is used after free.
++		 */
++		dev_err(trans->gsi->dev,
++			"channel %u: transaction of %u TREs (opcodes %*ph) timed out after %u ms, from %ps\n",
++			trans->channel_id, trans->used_count,
++			command ? count : 0, trans->cmd_opcode,
++			GSI_TRANS_TIMEOUT, __builtin_return_address(0));
++		ret = -ETIMEDOUT;
++	}
+ 
+ out_trans_free:
+ 	gsi_trans_free(trans);
++
++	return ret;
+ }
+ 
+ /* Process the completion of a transaction; called while polling */
+diff --git a/drivers/net/ipa/gsi_trans.h b/drivers/net/ipa/gsi_trans.h
+index c1b3386cb..dbe26291b 100644
+--- a/drivers/net/ipa/gsi_trans.h
++++ b/drivers/net/ipa/gsi_trans.h
+@@ -198,12 +198,22 @@ int gsi_trans_skb_add(struct gsi_trans *trans, struct sk_buff *skb);
+  */
+ void gsi_trans_commit(struct gsi_trans *trans, bool ring_db);
+ 
++/* Longest wait for a transaction (or a channel's last one) to complete */
++#define GSI_TRANS_TIMEOUT	1000	/* milliseconds */
++
+ /**
+  * gsi_trans_commit_wait() - Commit a GSI transaction and wait for it
+  *			     to complete
+  * @trans:	Transaction to commit
++ *
++ * Waits at most GSI_TRANS_TIMEOUT milliseconds.  A transaction that
++ * times out stays committed (its TREs remain reserved) and is freed
++ * when it completes or its channel is reset; the caller must not
++ * touch it again either way.
++ *
++ * Return:	0 if the transaction completed, or -ETIMEDOUT
+  */
+-void gsi_trans_commit_wait(struct gsi_trans *trans);
++int gsi_trans_commit_wait(struct gsi_trans *trans);
+ 
+ /**
+  * gsi_trans_read_byte() - Issue a single byte read TRE on a channel
+-- 
+2.53.0
+

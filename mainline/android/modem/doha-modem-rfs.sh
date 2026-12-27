@@ -21,8 +21,10 @@
 #
 # Only when the destination has no .complete marker (first boot after a
 # wipe): later boots keep the files the modem changed in /data.
-mnt=/mnt/vendor/persist-ro
-dst=/data/vendor/tmp/tqftpserv
+# DOHA_PERSIST_RO, DOHA_RFS_DST: host selftest overrides only
+# (tests/doha-init-helpers-selftest.sh); unset they are the device paths.
+mnt=${DOHA_PERSIST_RO:-/mnt/vendor/persist-ro}
+dst=${DOHA_RFS_DST:-/data/vendor/tmp/tqftpserv}
 tag=doha-modem-rfs
 
 umask 077

@@ -11,7 +11,7 @@ venus clock plan (133/240/300/380/410 MHz at low_svs..nom_plus). The
 register window is 1 MiB as on QCS615: the downstream 2 MiB would
 overlap the videocc at 0x5b00000.
 
-Link: Forgejo christiaan/doha_android#223
+Forgejo: christiaan/doha_android#223
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  arch/arm64/boot/dts/qcom/sm6125.dtsi | 82 ++++++++++++++++++++++++++++

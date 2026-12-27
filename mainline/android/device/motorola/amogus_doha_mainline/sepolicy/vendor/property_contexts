@@ -5,15 +5,20 @@ vendor.usb.config    u:object_r:vendor_usb_config_prop:s0 exact string
 ro.vendor.boot_security_patch    u:object_r:vendor_boot_security_patch_level_prop:s0 exact string
 
 vendor.doha.audio.    u:object_r:vendor_doha_audio_prop:s0
+vendor.doha.audio.spkprot    u:object_r:vendor_doha_spkprot_prop:s0 exact string
+vendor.doha.audio.spkprot_gen    u:object_r:vendor_doha_spkprot_prop:s0 exact string
+vendor.doha.audio.spkprot_final    u:object_r:vendor_doha_spkprot_prop:s0 exact string
 vendor.doha.efs_ro    u:object_r:vendor_doha_modem_prop:s0 exact string
 vendor.doha.ro.    u:object_r:vendor_doha_ro_prop:s0
 vendor.doha.usb.bound    u:object_r:vendor_doha_usb_prop:s0 exact string
+vendor.doha.usb_wd.    u:object_r:vendor_doha_usb_wd_prop:s0
+vendor.doha.nfc    u:object_r:vendor_doha_nfc_prop:s0 exact string
+vendor.doha.fps_id    u:object_r:vendor_doha_fps_prop:s0 exact string
+vendor.doha.slotb_mark    u:object_r:vendor_doha_slotb_prop:s0 exact string
+ro.vendor.hw.fps_id    u:object_r:vendor_doha_fps_ro_prop:s0 exact string
 vendor.doha.sensors.registry    u:object_r:vendor_doha_sensors_prop:s0 exact string
+vendor.doha.sensors.prep        u:object_r:vendor_doha_sensors_prop:s0 exact string
 persist.vendor.radio.open.    u:object_r:vendor_radio_open_prop:s0
-persist.vendor.radio.open.data_sim    u:object_r:vendor_radio_open_sim_prop:s0 exact string
-vendor.radio.open.setup_finished    u:object_r:vendor_radio_open_prop:s0 exact string
-vendor.radio.open.approval_needed    u:object_r:vendor_radio_open_approval_prop:s0 exact string
-vendor.radio.open.approve_sim    u:object_r:vendor_radio_open_approval_prop:s0 exact string
 vendor.wlan.    u:object_r:vendor_wlan_version_prop:s0
 vendor.minigbm.    u:object_r:vendor_graphics_prop:s0
 vendor.mesa.    u:object_r:vendor_graphics_prop:s0
@@ -25,5 +30,6 @@ persist.vendor.doha.camera.gpu_isp    u:object_r:vendor_doha_camera_switch_prop:
 persist.vendor.doha.camera.gpu_isp_fast    u:object_r:vendor_doha_camera_switch_prop:s0 exact string
 persist.vendor.doha.camera.rear    u:object_r:vendor_doha_camera_switch_prop:s0 exact string
 persist.vendor.doha.camera.ccm    u:object_r:vendor_doha_camera_switch_prop:s0 exact string
+persist.vendor.doha.deepsleep    u:object_r:vendor_doha_deepsleep_prop:s0 exact string
 vendor.doha.camera.hal_restarted    u:object_r:vendor_doha_camera_prop:s0 exact string
 vendor.doha.camera.state    u:object_r:vendor_doha_camera_prop:s0 exact string

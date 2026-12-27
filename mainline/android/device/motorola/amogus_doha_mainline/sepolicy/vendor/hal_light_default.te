@@ -1,0 +1,19 @@
+# LineageOS's lights HAL (android.hardware.light-service.lineage, #236)
+# writes the notification LED's sysfs nodes (genfs_contexts labels them
+# sysfs_leds). /sys/class/leds/<name> is a symlink. The flash LED is under
+# another genfs prefix with the same label and is not touched: the HAL only
+# opens the names it knows (white:status here).
+allow hal_light_default sysfs_leds:dir r_dir_perms;
+allow hal_light_default sysfs_leds:lnk_file r_file_perms;
+allow hal_light_default sysfs_leds:file rw_file_perms;
+
+# The HAL probes /sys/class/backlight/{backlight,panel0-backlight,...} to find
+# a panel backlight to drive (hardware/lineage/interfaces/light Devices.cpp,
+# SCAN_FOR_BACKLIGHT_DEVICES). On doha the composer owns the backlight
+# (genfs_contexts: sysfs_backlight), the names don't match, and the HAL leaves
+# it alone. The probe logged, 72 times in p1222d (#231):
+#   avc: denied { search } for comm="android.hardwar" name="backlight" dev="sysfs"
+#   scontext=u:r:hal_light_default:s0 tcontext=u:object_r:sysfs_backlight:s0 tclass=dir
+# Don't allow it: a HAL that could search the dir could next open a matching
+# node and fight the composer. A dontaudit keeps the probe failing, silently.
+dontaudit hal_light_default sysfs_backlight:dir search;

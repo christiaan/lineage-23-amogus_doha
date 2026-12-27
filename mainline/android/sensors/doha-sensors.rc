@@ -2,7 +2,7 @@
 # ADSP's sensors PD, as the test init's sensors_up() starts it
 # (docs/mainline/SENSORS.md, "Android"). Untested on hardware.
 #
-# Order: doha-sensors-prep (post-fs-data: builds the tree in
+# Order: doha-sensors-prep (post-fs-data, oneshot, bounded to 30 s: builds the tree in
 # /data/vendor/sensors/tree, the registry copied from the phone's own
 # persist, mounted read only) -> vendor.hexagonrpcd, whose wrapper waits
 # for the ADSP remoteproc to be running. The ADSP itself is started by
@@ -18,6 +18,12 @@ service vendor.hexagonrpcd /vendor/bin/doha-sensors-run
     group system
     disabled
 
+service vendor.doha-sensors-prep /vendor/bin/doha-sensors-prep
+    user system
+    group system
+    oneshot
+    disabled
+
 on post-fs
     exec - root root -- /vendor/bin/doha-partition-ro persist
 
@@ -29,10 +35,24 @@ on post-fs-data
 on post-fs-data && property:vendor.doha.ro.persist=1
     mount ext4 /dev/block/by-name/persist /mnt/vendor/persist-sns ro nosuid nodev noexec noload,context=u:object_r:doha_persist_file:s0
 
+# Not `exec`: that blocks init with no bound, and a stalled read from persist
+# or /data would hang boot (#232). A oneshot service started with `start`
+# does not block init; doha-sensors-prep bounds itself with `timeout -s KILL`
+# and always ends by setting vendor.doha.sensors.prep=done (also after a
+# kill), so the next trigger always fires. The sensors HAL needs nothing
+# from the prep: it waits for the SSC, which needs hexagonrpcd, which is
+# started below even when prep failed or timed out (sensors degrade).
 on post-fs-data
-    # exec blocks init until it is done (a second or so). Failure only
-    # logs: the tree then has no registry and the service still starts.
-    exec - system system -- /vendor/bin/doha-sensors-prep
+    start vendor.doha-sensors-prep
+
+# Failure only logs: vendor.doha.sensors.registry=failed (see below), and
+# hexagonrpcd still starts, on the previous or a registry-less tree.
+on property:vendor.doha.sensors.prep=done
     umount /mnt/vendor/persist-sns
     rmdir /mnt/vendor/persist-sns
     start vendor.hexagonrpcd
+
+# doha-sensors-prep failed, or its registry copy did not complete: distinct
+# from "none" (a phone whose persist has no registry).
+on property:vendor.doha.sensors.registry=failed
+    write /dev/kmsg "doha-sensors: prep failed, registry unavailable (see logcat doha-sensors-prep)"

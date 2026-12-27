@@ -24,7 +24,8 @@ falls back to the VBAT estimate as before; the 0 % rule is unchanged.
 Two review risks from patch 0194: voltage_ocv is a stored value, so it is
 no longer hidden while the samples look frozen, and the frozen check runs
 every 10 s (18 polls = 3 min) and also compares QG's FIFO count, so a quiet
-battery (current 0, same voltage) can't be taken for a stopped QG so easily.
+battery (current 0, same voltage) can't be taken for a stopped QG so
+easily.
 
 Still read only: no QG, hold, IRQ or SDAM write, nothing stored across
 boots.

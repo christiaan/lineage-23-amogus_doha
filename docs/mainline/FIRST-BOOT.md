@@ -4,8 +4,8 @@ Ticket #87. Goal of boot 1: a mainline kernel and
 `sm6125-motorola-doha.dts`, started with `fastboot boot` (RAM only),
 shows its kernel log on the screen through the bootloader's framebuffer
 and leaves the log in ramoops, where the stock 4.14 kernel can read it
-on the next boot. Everything here is **built and compile-tested, not
-booted** (2026-12-01; the phone was not connected). Boot 2 (DSI panel,
+on the next boot. Written 2026-12-01 as a compile-tested plan (not booted then). The kernel has
+since booted on the test phone; current state is in `SM6125-STATUS.md`. Boot 2 (DSI panel,
 GPU, cpufreq, thermal, remoteprocs) builds on this: `BOOT2.md`. Boot 5
 (`BOOT5.md`) puts the firmware in the initramfs and has the init write a
 report into the kernel log, so it can be read from ramoops on LineageOS
@@ -29,8 +29,8 @@ not verified for doha.
 | `mainline/gen-dtbo-sink.py` | generates the dtbo sink dtsi (see "The dtbo problem") |
 | `~/doha/mainline/boot-mainline.img` | the built image, not in git |
 
-Mainline base: torvalds/linux master `693c2e04e3f1` (2026-12-01,
-v7.4-rc5), shallow clone in `~/android/doha-mainline-kernel`, branch
+Mainline base: torvalds/linux master `87b69755cfd3` (2026-12-20,
+v7.4), shallow clone in `~/android/doha-mainline-kernel`, branch
 `doha`. Build output: `~/android/doha-mainline-kernel-out`.
 
 ## The dtbo problem (and why there is a "sink" dtsi)
@@ -162,7 +162,7 @@ the fragment and `build.sh` from doha_android commit `9e9a25c`.
 cd ~/android
 git clone --depth 1 https://github.com/torvalds/linux.git doha-mainline-kernel
 cd doha-mainline-kernel
-git checkout -b doha   # series is against 693c2e04e3f1; later masters may need a rebase
+git checkout -b doha   # series is against 87b69755cfd3 (v7.4); later masters may need a rebase
 git am ~/doha_android/mainline/patches/*.patch
 ~/doha_android/mainline/build.sh all
 ```
@@ -178,6 +178,24 @@ sink dtsi is already in patch 0002; to regenerate it after a dtbo
 change, dump the dtbo (`mkdtboimg dump dtbo.img -b ov`), decompile the
 doha entries (`dtc -I dtb -O dts`, `model = "doha"`) and run
 `mainline/gen-dtbo-sink.py ov.*.dts > .../sm6125-motorola-doha-dtbo-sink.dtsi`.
+
+**Stale-config guard (#363).** An out dir keeps the choices of its first
+`config`: `olddefconfig` never re-applies fragments, so a branch that adds
+fragment symbols and builds in an old `KOUT` silently lacks them (out-302r
+had `NFC=m` though the fragments ask `=y`; out-235/236 lacked the haptics
+and Rust binder). Since #363 `build.sh config` (1) fails when a `=y`/`=m`
+(or `is not set`) fragment line is not in `.config` with the same value,
+listing the mismatches; a symbol the kernel doesn't have is only a
+warning; and (2) writes `$KOUT/.doha-config-stamp` (kernel version from
+`Makefile`, git HEAD of `KSRC`, sha256 of all fragments including
+`EXTRA_FRAGMENTS="a b"`, the `ANDROID` flag). `kernel`, `camera`,
+`panels`, `headers` refuse to run when the stamp is missing or differs
+(different branch or commit, edited fragment, other ANDROID value),
+telling you to rerun `config`; `FORCE=1` skips the check and turns config's
+mismatches into warnings. `all` runs `config` first, so it always passes.
+Out dirs configured before #363 have no stamp: rerun `config` once (same
+`ANDROID`). `build.sh selftest` tests the guard on a temp dir with fake
+fragments, no kernel build.
 
 ## Boot image
 
@@ -251,7 +269,7 @@ fastboot boot ~/doha/mainline/boot-mainline.img
 What to look for, in order:
 
 1. **Screen** after the orange-state warning: Tux-free kernel log in a
-   large font starting with `Linux version 7.4.0-rc5-doha`, then
+   large font starting with `Linux version 7.4.0-doha`, then
    probes, then `==== doha mainline boot 1: init reached ====` and the
    device lists, then `init: alive, rebooting to 4.14 in 180 s`.
 2. **Host USB** while it runs: `lsusb` shows `1d6b:0104` and

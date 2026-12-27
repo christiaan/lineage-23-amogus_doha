@@ -34,6 +34,31 @@ service doha_return /system/bin/sh /vendor/bin/doha_return.sh
 on property:debug.doha.return=1
     start doha_return
 
+# doha_usb_wd found the UDC unbind hung (vendor.doha.usb.unbind=hung, #254):
+# it cannot restore USB, so return early instead of waiting for the timer. An
+# init trigger rather than a setprop from the wd's own domain: debug.* is a
+# core property type a vendor domain may not set, and this file is test-only.
+on property:vendor.doha.usb_wd.state=hung-return
+    start doha_return
+
+# RTC-wake s2idle cycles (#232, SLEEP.md "p1223g-1"): "setprop
+# debug.doha.cycles N,WAKE" (e.g. 20,4). An init service, not an adb child:
+# it must survive adbd stopping, and keeps its own cgroup. Alarms are always
+# min(WAKE, timer deadline), see doha_cycles.sh. USB stays on unless the
+# property debug.doha.cycles_usb is off or udc (set it before
+# debug.doha.cycles; needs debug.doha.owner_present=1; udc = soft_connect off
+# per cycle, for a run with the cable in). The script reads it itself, so the
+# service line needs no environment.
+service doha_cycles /system/bin/sh /vendor/bin/doha_cycles.sh ${debug.doha.cycles}
+    user root
+    oneshot
+    disabled
+    class main
+    seclabel u:r:su:s0
+
+on property:debug.doha.cycles=*
+    start doha_cycles
+
 on early-init && property:ro.boot.doha.timeout=*
     start doha_timeout
 
@@ -93,3 +118,42 @@ on property:sys.usb.configfs=1
 
 on property:sys.boot_completed=1
     start doha_usb_dmesg
+
+# Slot B lease (#252, backlog 956): count starts on a really active slot B;
+# above 7 start, or on low battery, switch to A (only with the owner's marker
+# /metadata/doha/slot_switch_enabled) and return. See doha_slot_count.sh.
+service doha_slot_count /system/bin/sh /vendor/bin/doha_slot_count.sh
+    user root
+    oneshot
+    disabled
+    seclabel u:r:su:s0
+
+# late-fs, not early-init: /dev/block/mmcblk0 exists only after ueventd's
+# coldboot (init.cpp queues wait_for_coldboot_done after early-init) and the
+# boot HAL bootctl needs starts on late-fs (init.rc:691 class_start early_hal).
+on late-fs && property:ro.boot.slot_suffix=_b
+    start doha_slot_count
+
+# The lease gave up and made A active: return (BCB, reboot,recovery) only once
+# the boot has completed, not from late-fs where doha_slot_count runs.
+service doha_return_lease /system/bin/sh /vendor/bin/doha_return.sh doha-slot-lease
+    user root
+    oneshot
+    disabled
+    seclabel u:r:su:s0
+
+on property:debug.doha.slot_giveup=1 && property:sys.boot_completed=1
+    start doha_return_lease
+
+# Previous boot's log to /data/local/tmp/bootlogs and a notification saying
+# whether the phone restarted by itself (#87, #998). uid shell, because
+# NotificationManager drops posts from uid root; group log reads pstore.
+service doha_bootlog /system/bin/sh /vendor/bin/doha_bootlog.sh
+    user shell
+    group shell log
+    oneshot
+    disabled
+    seclabel u:r:su:s0
+
+on property:sys.boot_completed=1
+    start doha_bootlog

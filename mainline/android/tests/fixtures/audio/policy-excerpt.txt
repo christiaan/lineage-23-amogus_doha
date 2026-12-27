@@ -1,0 +1,31 @@
+ Primary Output I/O handle: 13
+  1. Port ID: 2; "Speaker"; {AUDIO_DEVICE_OUT_SPEAKER, @:CARD_0_DEV_1}
+  1. Port ID: 5; "Built-In Mic"; {AUDIO_DEVICE_IN_BUILTIN_MIC, @:bottom}
+         sampling rates: 48000
+         sampling rates: 8000, 11025, 16000, 32000, 44100, 48000, 192000
+ Hardware modules (3):
+  1. Handle: 10; "primary"
+      1. "primary output"; 0x0002 (AUDIO_OUTPUT_FLAG_PRIMARY)
+             sampling rates: 48000
+        1. Port ID: 2; "Speaker"; {AUDIO_DEVICE_OUT_SPEAKER, @:CARD_0_DEV_1}
+      1. "primary input"; 0x0000 (AUDIO_INPUT_FLAG_NONE)
+             sampling rates: 48000
+        1. Port ID: 5; "Built-In Mic"; {AUDIO_DEVICE_IN_BUILTIN_MIC, @:bottom}
+    1. Port ID: 2; "Speaker"; {AUDIO_DEVICE_OUT_SPEAKER, @:CARD_0_DEV_1}
+    2. Port ID: 5; "Built-In Mic"; {AUDIO_DEVICE_IN_BUILTIN_MIC, @:bottom}
+           sampling rates: 48000
+      1. Mix; Sink: "Speaker"
+         Sources: "primary output"
+      2. Mix; Sink: "primary input"
+         Sources: "Built-In Mic"
+             sampling rates: 8000, 11025, 16000, 32000, 44100, 48000, 192000
+             sampling rates: 8000, 11025, 16000, 32000, 44100, 48000, 192000
+           sampling rates: 8000, 11025, 16000, 32000, 44100, 48000, 192000
+           sampling rates: 8000, 11025, 16000, 32000, 44100, 48000, 192000
+        3. "BT A2DP Speaker"; {AUDIO_DEVICE_OUT_BLUETOOTH_A2DP_SPEAKER, @:}
+           sampling rates: 44100, 48000, 88200, 96000
+           sampling rates: 44100, 48000, 88200, 96000
+    3. "BT A2DP Speaker"; {AUDIO_DEVICE_OUT_BLUETOOTH_A2DP_SPEAKER, @:}
+           sampling rates: 44100, 48000, 88200, 96000
+      3. Mix; Sink: "BT A2DP Speaker"
+

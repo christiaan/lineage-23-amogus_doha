@@ -8,7 +8,8 @@ To use a topology ID, the DSP must first have the topology registered.
 Add support for registering topologies from an
 ACDB (Audio Calibration DataBase).
 
-No-submit: topologies are useless upstream, unless support is added to q6afe; missing dt-bindings
+No-submit: topologies are useless upstream, unless support is added to
+  q6afe; missing dt-bindings
 Signed-off-by: Richard Acayan <mailingradian@gmail.com>
 ---
  sound/soc/qcom/qdsp6/q6core.c | 148 +++++++++++++++++++++++++++++++++-

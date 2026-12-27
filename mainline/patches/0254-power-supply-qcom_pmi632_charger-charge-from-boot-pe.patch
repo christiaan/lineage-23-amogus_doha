@@ -1,0 +1,333 @@
+From 2d4df5a8f86f887b5c4877766597d88e57d6269f Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 24 Dec 2026 15:53:25 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: charge from boot, pet the
+ watchdog across suspend
+
+The owner wants charging on by default (#87 checklist line 1, #302).
+Until now charging under this driver started only when user space wrote
+"on" to charge_control, so a phone left on mainline drained even with
+the cable in.
+
+The boot image's command line is full (503 of 511 bytes on p1232), so
+allow_control=1 can't go there. A new option,
+CHARGER_QCOM_PMI632_CONTROL_DEFAULT (default n), makes allow_control
+default to 1; doha's Android kernel enables it, the test-init kernel
+doesn't.
+
+With allow_control set, the driver now switches charging on at probe,
+with the same checks and limits as a write of "on" (4.2 V float, 500 mA).
+A refusal is logged and leaves "hands-off". The new read-only parameter
+charge_on_boot (default yes) turns this off at boot; "off" in
+charge_control still stops charging at run time, and without
+allow_control (or with allow_control=0) the driver stays report only,
+as before.
+
+Charging that stays on also has to survive suspend. The monitor that
+pets the charger watchdog doesn't run in suspend, so the bite would end
+charging about a minute into every cable-in suspend, and after a bite the
+PMIC may stay in DISABLE until a reboot (#153 run 1). Downstream pets
+from the wake-capable bark interrupt; this driver has no interrupts, so
+while control is "on" and VBUS may be present a CLOCK_BOOTTIME alarm
+wakes the system every 30 s and runs the monitor at once, under a wakeup
+source that the monitor releases. Every system resume also runs the
+monitor at once, so a plug-in that woke the phone arms the alarm before
+the timer started at plugin can bark. On battery no alarm is armed.
+
+Not run on hardware yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/Kconfig               |  13 +++
+ drivers/power/supply/qcom_pmi632_charger.c | 125 +++++++++++++++++++--
+ 2 files changed, 129 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index 611d0d437..1733b59f0 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1196,6 +1196,19 @@ config CHARGER_QCOM_PMI632
+ 	  it then charges with conservative limits and software temperature
+ 	  zones. Without it the driver only reports.
+ 
++config CHARGER_QCOM_PMI632_CONTROL_DEFAULT
++	bool "PMI632: allow charge control and charge from boot by default"
++	depends on CHARGER_QCOM_PMI632
++	help
++	  Makes qcom_pmi632_charger.allow_control default to 1, so the
++	  driver switches charging on at probe (unless
++	  qcom_pmi632_charger.charge_on_boot=0) and charge_control takes
++	  writes. For kernels that run a full system (doha's Android
++	  image, whose boot command line has no room left for the
++	  parameter). qcom_pmi632_charger.allow_control=0 still makes the
++	  driver report only, and "off" in charge_control stops charging
++	  at run time. If unsure, say N.
++
+ config FUEL_GAUGE_MM8013
+ 	tristate "Mitsumi MM8013 fuel gauge driver"
+ 	depends on I2C
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index 0786ecca2..0d89578ae 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -11,8 +11,10 @@
+  *  - Probe and every property read only read registers. Until user space
+  *    asks for it, the driver writes nothing and the charger keeps whatever
+  *    the bootloader programmed ("hands-off").
+- *  - Charging under this driver's control is switched on only by writing
+- *    "on" to the charge_control attribute. It then programs conservative
++ *  - Charging under this driver's control is switched on at probe when
++ *    allow_control is set (unless charge_on_boot=0), or by writing "on" to
++ *    the charge_control attribute; "off" there stops it. It then programs
++ *    conservative
+  *    limits (float voltage 4.2 V, fast charge 500 mA, USB input 500 mA in
+  *    USB 2.0 mode) and enables the charger, after checking that the battery
+  *    is present and its thermistor reads a plausible temperature.
+@@ -34,6 +36,7 @@
+  * OCV from the PMIC's QGauge (QG) ADC, read only (see QG_BASE).
+  */
+ 
++#include <linux/alarmtimer.h>
+ #include <linux/bitfield.h>
+ #include <linux/bits.h>
+ #include <linux/device.h>
+@@ -44,6 +47,8 @@
+ #include <linux/mod_devicetable.h>
+ #include <linux/mutex.h>
+ #include <linux/platform_device.h>
++#include <linux/pm.h>
++#include <linux/pm_wakeup.h>
+ #include <linux/power_supply.h>
+ #include <linux/property.h>
+ #include <linux/ratelimit.h>
+@@ -263,6 +268,22 @@ enum {
+  * never paused. Safety is unchanged: charging is off in the registers
+  * while paused, and a hung driver stops petting.
+  */
++/*
++ * In suspend the monitor doesn't run, so nothing would pet the watchdog
++ * and the bite would end charging about a minute into every suspend with
++ * the cable in (and after a bite the PMIC may stay in DISABLE until a
++ * reboot, #153 run 1). Downstream pets from the wake-capable bark
++ * interrupt; this driver has no interrupts, so while control is "on" and
++ * VBUS may be present a CLOCK_BOOTTIME alarm wakes the system every
++ * WDOG_WAKE_PERIOD_S (well below the 64 s bark, 0242) and runs the monitor
++ * at once, which checks and pets as when awake. A wakeup source holds the
++ * system up until that monitor run is done. Every system resume also runs
++ * the monitor at once, so a plug-in that woke the phone arms the alarm
++ * before the timer started at plugin can bark. On battery no alarm is
++ * armed: the timer only runs with input (wd_cfg bit 1, "on plugin").
++ */
++#define WDOG_WAKE_PERIOD_S	30
++
+ #define MISC_WDOG_PET		0x643
+ #define  MISC_WDOG_PET_BIT	BIT(0)
+ #define MISC_INT_RT_STS		0x610
+@@ -474,14 +495,26 @@ enum pmi632_control {
+ 
+ /*
+  * Report only unless set (qcom_pmi632_charger.allow_control=1 on the kernel
+- * command line). Read-only in sysfs, so it can't be changed at run time. It
++ * command line, or CONFIG_CHARGER_QCOM_PMI632_CONTROL_DEFAULT=y, which
++ * =0 overrides). Read-only in sysfs, so it can't be changed at run time. It
+  * is checked where user space asks, for a clear error, and again in the only
+  * two functions that write a charger register: pmi632_update() and
+  * pmi632_wdog_pet().
+  */
+-static bool allow_control;
++static bool allow_control = IS_ENABLED(CONFIG_CHARGER_QCOM_PMI632_CONTROL_DEFAULT);
+ module_param(allow_control, bool, 0444);
+-MODULE_PARM_DESC(allow_control, "Accept charge control from user space (default: no, report only)");
++MODULE_PARM_DESC(allow_control, "Accept charge control from user space (default: CONFIG_CHARGER_QCOM_PMI632_CONTROL_DEFAULT, else report only)");
++
++/*
++ * With allow_control: switch charging on at probe, as if "on" had been
++ * written (same checks; a refusal is logged and leaves "hands-off").
++ * qcom_pmi632_charger.charge_on_boot=0 keeps the old behaviour, where
++ * only a write of "on" starts it. Read-only at run time; "off" in
++ * charge_control stops charging in a running system.
++ */
++static bool charge_on_boot = true;
++module_param(charge_on_boot, bool, 0444);
++MODULE_PARM_DESC(charge_on_boot, "With allow_control, switch charging on at probe (default: yes)");
+ 
+ struct pmi632_chg {
+ 	struct device *dev;
+@@ -495,6 +528,8 @@ struct pmi632_chg {
+ 	struct power_supply *chg_psy;
+ 	struct power_supply *bat_psy;
+ 	struct delayed_work monitor;
++	struct alarm wdog_alarm;	/* wakes suspend to pet, see WDOG_WAKE_PERIOD_S */
++	struct wakeup_source *ws;	/* held from that wake until the monitor ran */
+ 	struct delayed_work notify;	/* uevents when the level or status moved */
+ 	struct delayed_work cc_work;	/* coulomb counter, QG only */
+ 	int last_cap, last_status, last_online;
+@@ -902,6 +937,33 @@ static bool pmi632_check(struct pmi632_chg *chg)
+ 	return was_paused;
+ }
+ 
++/*
++ * Alarm callback (hard interrupt context): keep the system up and run the
++ * monitor now. It ends the wakeup source and arms the next alarm if
++ * control is still "on".
++ */
++static void pmi632_wdog_alarm(struct alarm *alarm, ktime_t now)
++{
++	struct pmi632_chg *chg = container_of(alarm, struct pmi632_chg,
++					      wdog_alarm);
++
++	__pm_stay_awake(chg->ws);
++	mod_delayed_work(system_wq, &chg->monitor, 0);
++}
++
++/*
++ * Called with chg->lock held, control == CTRL_ON, after a check: wake up
++ * in WDOG_WAKE_PERIOD_S to pet again if VBUS may be there, else no alarm.
++ * The callback doesn't take the lock, so alarm_cancel() can wait for it.
++ */
++static void pmi632_wdog_wake_arm(struct pmi632_chg *chg)
++{
++	alarm_cancel(&chg->wdog_alarm);
++	if (pmi632_vbus_maybe_present(chg))
++		alarm_start_timer(&chg->wdog_alarm,
++				  ktime_set(WDOG_WAKE_PERIOD_S, 0), true);
++}
++
+ static void pmi632_monitor(struct work_struct *work)
+ {
+ 	struct pmi632_chg *chg = container_of(work, struct pmi632_chg,
+@@ -911,14 +973,17 @@ static void pmi632_monitor(struct work_struct *work)
+ 	mutex_lock(&chg->lock);
+ 	if (chg->control == CTRL_ON) {
+ 		changed = pmi632_check(chg);
+-		if (chg->control == CTRL_ON)
++		if (chg->control == CTRL_ON) {
+ 			schedule_delayed_work(&chg->monitor, MONITOR_PERIOD);
++			pmi632_wdog_wake_arm(chg);
++		}
+ 	}
+ 	mutex_unlock(&chg->lock);
+ 	if (changed) {
+ 		power_supply_changed(chg->chg_psy);
+ 		power_supply_changed(chg->bat_psy);
+ 	}
++	__pm_relax(chg->ws);
+ }
+ 
+ /* Called with chg->lock held */
+@@ -978,6 +1043,7 @@ static int pmi632_control_on(struct pmi632_chg *chg)
+ 		 min3(chg->fcc_ua, z->fcc_ua, FCC_MAX_UA), ICL_UA,
+ 		 chg->paused ? ", " : "", chg->paused ? chg->reason : "");
+ 	schedule_delayed_work(&chg->monitor, MONITOR_PERIOD);
++	pmi632_wdog_wake_arm(chg);
+ 	return 0;
+ }
+ 
+@@ -1030,7 +1096,10 @@ static ssize_t charge_control_store(struct device *dev,
+ 				 "fault: the disable write failed (%d)", ret);
+ 		else
+ 			chg->reason[0] = 0;
+-		cancel_delayed_work(&chg->monitor);
++		/* A cancelled queued run (alarm or resume) won't relax its hold */
++		if (cancel_delayed_work(&chg->monitor))
++			__pm_relax(chg->ws);
++		alarm_cancel(&chg->wdog_alarm);
+ 		mutex_unlock(&chg->lock);
+ 		if (ret)
+ 			dev_err(chg->dev, "charging off (user): the disable write failed (%d)\n",
+@@ -2256,9 +2325,13 @@ static void pmi632_stop(void *data)
+ 	if (chg->control != CTRL_HANDS_OFF)
+ 		chg->control = CTRL_OFF;
+ 	mutex_unlock(&chg->lock);
++	/* The alarm first: its callback queues the monitor */
++	alarm_cancel(&chg->wdog_alarm);
+ 	cancel_delayed_work_sync(&chg->monitor);
+ 	cancel_delayed_work_sync(&chg->notify);
+ 	cancel_delayed_work_sync(&chg->cc_work);
++	wakeup_source_unregister(chg->ws);
++	chg->ws = NULL;
+ }
+ 
+ static int pmi632_chg_probe(struct platform_device *pdev)
+@@ -2282,6 +2355,7 @@ static int pmi632_chg_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 	INIT_DELAYED_WORK(&chg->monitor, pmi632_monitor);
++	alarm_init(&chg->wdog_alarm, ALARM_BOOTTIME, pmi632_wdog_alarm);
+ 	INIT_DEFERRABLE_WORK(&chg->notify, pmi632_notify);
+ 	INIT_DEFERRABLE_WORK(&chg->cc_work, pmi632_cc_poll);
+ 	platform_set_drvdata(pdev, chg);
+@@ -2319,11 +2393,12 @@ static int pmi632_chg_probe(struct platform_device *pdev)
+ 		ret = pmi632_read(chg, CHGR_STATUS_1, &st1);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "registers unreadable\n");
+-	dev_info(dev, "type %#x/%#x, bootloader state: enable %u, float %u uV, fast charge %u uA, state %u; hands-off%s\n",
++	dev_info(dev, "type %#x/%#x, bootloader state: enable %u, float %u uV, fast charge %u uA, state %u; hands-off%s%s\n",
+ 		 type, subtype, (unsigned int)(en & CHGR_CHARGING_ENABLE_BIT),
+ 		 FV_MIN_UV + fv * FV_STEP_UV, fcc * FCC_STEP_UA,
+ 		 (unsigned int)(st1 & CHGR_STATE_MASK),
+-		 allow_control ? "" : ", report only");
++		 allow_control ? "" : ", report only",
++		 allow_control && charge_on_boot ? ", switching on (charge_on_boot)" : "");
+ 	pmi632_pon_log(chg);
+ 
+ 	cfg.drv_data = chg;
+@@ -2343,9 +2418,22 @@ static int pmi632_chg_probe(struct platform_device *pdev)
+ 	if (IS_ERR(chg->bat_psy))
+ 		return dev_err_probe(dev, PTR_ERR(chg->bat_psy),
+ 				     "failed to register the battery\n");
++	/* NULL on failure: the wake still pets, but may suspend before it */
++	chg->ws = wakeup_source_register(dev, "pmi632_charge");
++	if (!chg->ws)
++		dev_warn(dev, "no wakeup source: suspend may race the watchdog pet\n");
+ 	ret = devm_add_action_or_reset(dev, pmi632_stop, chg);
+ 	if (ret)
+ 		return ret;
++	if (allow_control && charge_on_boot) {
++		mutex_lock(&chg->lock);
++		ret = pmi632_control_on(chg);
++		mutex_unlock(&chg->lock);
++		if (ret)
++			dev_warn(dev, "charge_on_boot: not switched on (%d); write \"on\" to charge_control to retry\n",
++				 ret);
++		power_supply_changed(chg->chg_psy);
++	}
+ 	if (chg->qg_na_per_lsb) {
+ 		pmi632_cc_update(chg);
+ 		queue_delayed_work(system_wq, &chg->cc_work, CC_PERIOD);
+@@ -2362,6 +2450,24 @@ static void pmi632_chg_shutdown(struct platform_device *pdev)
+ 	pmi632_stop(platform_get_drvdata(pdev));
+ }
+ 
++/*
++ * After any wake (a plug-in, the watchdog alarm, anything else) run the
++ * monitor now instead of 5 s of awake time later: it pets and arms the
++ * alarm for the next suspend (see WDOG_WAKE_PERIOD_S).
++ */
++static int pmi632_chg_resume(struct device *dev)
++{
++	struct pmi632_chg *chg = dev_get_drvdata(dev);
++
++	if (READ_ONCE(chg->control) == CTRL_ON) {
++		__pm_stay_awake(chg->ws);
++		mod_delayed_work(system_wq, &chg->monitor, 0);
++	}
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(pmi632_chg_pm_ops, NULL, pmi632_chg_resume);
++
+ static const struct of_device_id pmi632_chg_of_match[] = {
+ 	{ .compatible = "qcom,pmi632-charger" },
+ 	{ }
+@@ -2374,6 +2480,7 @@ static struct platform_driver pmi632_chg_driver = {
+ 	.driver = {
+ 		.name = "qcom-pmi632-charger",
+ 		.of_match_table = pmi632_chg_of_match,
++		.pm = pm_sleep_ptr(&pmi632_chg_pm_ops),
+ 	},
+ };
+ module_platform_driver(pmi632_chg_driver);
+-- 
+2.53.0
+

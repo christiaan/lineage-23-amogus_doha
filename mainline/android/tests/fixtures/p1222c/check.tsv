@@ -1,0 +1,16 @@
+boot_completed	PASS	sys.boot_completed=1, uptime 72s
+dmesg_clean	PASS	no oops/BUG/panic/GPU hang; 0 WARNING lines
+display	PASS	1 DSI connector connected, 1 framework display(s)
+touch	PASS	"FocalTech FT8719 Touchscreen"
+gles	PASS	GLES: freedreno, FD610, OpenGL ES 3.2 Mesa 26.1.0-devel
+wifi	SKIP	no configured network (the check configures none)
+bluetooth_toggle	PASS	off and on reached STATE_OFF/STATE_ON
+modem_fw	PASS	modem remoteproc running, rmtfs and tqftpserv up
+modem_sim	SKIP	no SIM (gsm.sim.state='ABSENT'); radio not checked
+no_mobile_data	PASS	no mobile network connected, no address on rmnet_data*
+audio_card	PASS	1 sound card(s), audioserver up
+sensors	PASS	15 sensors listed, all five basic types present
+cameras	PASS	1 camera device(s), expected 1 (persist.vendor.doha.camera.rear='unset')
+selinux_mode	PASS	Permissive
+avc_denials	PASS	denials: dmesg 8, logcat 8 (Permissive)
+system_server	PASS	pid 892 unchanged over 31 s, 0 restart/crash lines in logcat since the check started

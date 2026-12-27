@@ -1,0 +1,65 @@
+From 7735329738012f24b35e7c38e2198b176dd5dfcb Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 21 Dec 2026 15:31:48 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125-motorola-doha: add the notification
+ LED
+
+The notification LED is the PMI632 TRILED. Describe each of the three LPG
+channels as its own LED (red/green/blue:status) instead of one multi-color
+LED: LineageOS's lights HAL looks for exactly those names, and with the
+multi-color class a changed multi_intensity only applies on the next
+brightness write, which made the first phone test (always white)
+ambiguous. Motorola's 4.14 DT deletes green and blue and calls the red
+sink "charging", so which colours exist is to be measured, one channel at
+a time.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 34 +++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index afd1e5eac..adb9bd19d 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -1365,3 +1365,37 @@ &wifi {
+ 	qcom,calibration-variant = "Motorola_doha";
+ 	status = "okay";
+ };
++
++/*
++ * The notification LED: the PMI632 TRILED on LPG channels 1-3 (TRILED bits
++ * 7/6/5, the same mapping as the Fairphone 3's sdm632-fairphone-fp3.dts).
++ * Motorola's 4.14 DT deletes the green and blue sinks in trinket-doha-base.dts
++ * and names the red one "charging", so what colours the LED can show is not
++ * known: the owner saw it white and in other colours under Motorola's ROM,
++ * but a first test with a multi-color node showed white whatever the
++ * intensities. Three plain LEDs, one per channel, so each sink can be tested
++ * alone, and LineageOS's lights HAL finds red:status, green:status and
++ * blue:status (hardware/lineage/interfaces/light) without a multicolor
++ * class device.
++ */
++&pmi632_lpg {
++	status = "okay";
++
++	led@1 {
++		reg = <1>;
++		color = <LED_COLOR_ID_RED>;
++		function = LED_FUNCTION_STATUS;
++	};
++
++	led@2 {
++		reg = <2>;
++		color = <LED_COLOR_ID_GREEN>;
++		function = LED_FUNCTION_STATUS;
++	};
++
++	led@3 {
++		reg = <3>;
++		color = <LED_COLOR_ID_BLUE>;
++		function = LED_FUNCTION_STATUS;
++	};
++};
+-- 
+2.53.0
+

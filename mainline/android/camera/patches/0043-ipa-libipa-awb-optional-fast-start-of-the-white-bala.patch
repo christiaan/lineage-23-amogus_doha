@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 19:00:00 +0000
+Subject: [PATCH 43/44] ipa: libipa: awb: optional fast start of the white
+ balance
+
+AwbAlgorithm smooths every change of the gains with a factor of 0.2 and
+starts from the gains of a default colour temperature, or 1.0 without a
+gains curve. The software ISP measures one frame in four, so it takes
+about 40 frames before the white balance is right. Until then the picture
+has a colour cast that changes in steps, and a colour correction matrix
+doubles that cast (doha_android#347: "flashed all sorts of colours" at
+the start of the preview).
+
+Before the IPAs were ported to AwbAlgorithm this didn't happen: softisp
+applied the measured gains directly, and Mali-C55 did so for its first 4
+frames. AgcMeanLuminance still has such a startup phase.
+
+Add the startupFrames parameter to the Awb tuning data: for that many
+frames with statistics, the gains are used as measured. The default is 0,
+so nothing changes for a tuning file without it.
+
+The first frames can be dark, as the AGC has yet to react. With a mean of
+one or two levels, rounding makes the measured gains far too high, and
+using those at once gives a cast in the other colour on the next, bright
+frames. So only do it for statistics that are reliable, which softisp
+defines as a mean of at least 4 levels above black in each channel. Other
+statistics move the gains slowly as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/ipa/libipa/awb.cpp             | 34 +++++++++++++++++++++++++++++-
+ src/ipa/libipa/awb.h               |  3 +++
+ src/ipa/softisp/algorithms/awb.cpp | 13 ++++++++++++
+ 3 files changed, 49 insertions(+), 1 deletion(-)
+
+diff --git a/src/ipa/libipa/awb.cpp b/src/ipa/libipa/awb.cpp
+index c4153bc..efb0a03 100644
+--- a/src/ipa/libipa/awb.cpp
++++ b/src/ipa/libipa/awb.cpp
+@@ -54,6 +54,9 @@ namespace awb {
+  *
+  * \var ActiveState::autoEnabled
+  * \brief True when automatic AWB is selected
++ *
++ * \var ActiveState::startupCount
++ * \brief The number of reliable statistics that still count as startup
+  */
+ 
+ /**
+@@ -102,6 +105,18 @@ namespace awb {
+  * \return True if the AWB statistics are valid, false otherwise
+  */
+ 
++/**
++ * \fn AwbStats::reliable()
++ * \brief Retrieve if the AWB statistics can be used without smoothing
++ *
++ * Statistics of a dark frame may be valid, but give gains that are far off
++ * because of rounding and noise. During startup such statistics only move the
++ * gains slowly, see AwbAlgorithmBase::init(). The default is that all valid
++ * statistics are reliable.
++ *
++ * \return True if the AWB statistics are reliable, false otherwise
++ */
++
+ /**
+  * \fn AwbStats::rgbMeans()
+  * \brief Get RGB means of the statistics
+@@ -203,6 +218,12 @@ namespace awb {
+  * IPA modules are expected to call this function as part of their
+  * implementation of Algorithm::init().
+  *
++ * The optional startupFrames parameter is the number of frames with reliable
++ * statistics after configure() for which the calculated gains are used as they
++ * are, before the algorithm slows down to smooth changes. Without it the gains
++ * move slowly from their initial values to the right ones, which shows as a
++ * colour cast when the camera starts. The default is 0.
++ *
+  * \return 0 on success, a negative error code otherwise
+  */
+ int AwbAlgorithmBase::init(const ValueNode &tuningData)
+@@ -225,6 +246,8 @@ int AwbAlgorithmBase::init(const ValueNode &tuningData)
+ 
+ 	LOG(Awb, Debug) << "Using AWB algorithm: " << mode;
+ 
++	startupFrames_ = tuningData["startupFrames"].get<uint32_t>(0);
++
+ 	int ret = impl_->init(tuningData);
+ 	if (ret)
+ 		return ret;
+@@ -254,6 +277,7 @@ int AwbAlgorithmBase::configure(awb::ActiveState &state)
+ 	state.autoEnabled = true;
+ 	state.manual.colourTemperature = kDefaultColourTemperature;
+ 	state.automatic.colourTemperature = kDefaultColourTemperature;
++	state.startupCount = startupFrames_;
+ 
+ 	return 0;
+ }
+@@ -385,8 +409,16 @@ void AwbAlgorithmBase::process(awb::ActiveState &state,
+ 	 */
+ 	awbResult.gains = awbResult.gains.clamp(gainMin_, gainMax_);
+ 
+-	/* Smooth color gains adjustments. */
++	/*
++	 * Smooth color gains adjustments, but not at startup: there the gains
++	 * have to come from an initial value that may be far off.
++	 */
+ 	double speed = 0.2;
++	if (state.startupCount && stats.reliable()) {
++		state.startupCount--;
++		speed = 1.0;
++	}
++
+ 	double ct = awbResult.colourTemperature;
+ 	ct = ct * speed + state.automatic.colourTemperature * (1 - speed);
+ 
+diff --git a/src/ipa/libipa/awb.h b/src/ipa/libipa/awb.h
+index 9952556..29916c7 100644
+--- a/src/ipa/libipa/awb.h
++++ b/src/ipa/libipa/awb.h
+@@ -33,6 +33,7 @@ struct ActiveState {
+ 	Context automatic;
+ 
+ 	bool autoEnabled;
++	unsigned int startupCount;
+ };
+ 
+ struct FrameContext : public Context {
+@@ -44,6 +45,7 @@ struct FrameContext : public Context {
+ struct AwbStats {
+ 	virtual double computeColourError(const RGB<double> &gains) const = 0;
+ 	virtual bool valid() const = 0;
++	virtual bool reliable() const { return valid(); }
+ 	virtual RGB<double> rgbMeans() const = 0;
+ 
+ protected:
+@@ -107,6 +109,7 @@ private:
+ 	const ModeConfig *currentMode_ = nullptr;
+ 	std::unique_ptr<AwbImplementation> impl_;
+ 	bool bayes_ = false;
++	unsigned int startupFrames_ = 0;
+ };
+ 
+ template<typename Q>
+diff --git a/src/ipa/softisp/algorithms/awb.cpp b/src/ipa/softisp/algorithms/awb.cpp
+index fb9bcb0..67b7614 100644
+--- a/src/ipa/softisp/algorithms/awb.cpp
++++ b/src/ipa/softisp/algorithms/awb.cpp
+@@ -64,6 +64,19 @@ public:
+ 		       rgbMeans_.b() > minValue;
+ 	}
+ 
++	bool reliable() const override
++	{
++		/*
++		 * The statistics of packed formats use the 8 most significant
++		 * bits, so the mean of a 10-bit channel is about 0.4 too low.
++		 * Below this value that is an error of more than 10%.
++		 */
++		constexpr double minReliable = 4.0;
++
++		return rgbMeans_.r() > minReliable && rgbMeans_.g() > minReliable &&
++		       rgbMeans_.b() > minReliable;
++	}
++
+ private:
+ 	RGB<double> rgbMeans_;
+ 	double rg_;
+-- 
+2.53.0
+

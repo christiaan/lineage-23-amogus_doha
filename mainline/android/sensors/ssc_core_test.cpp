@@ -6,6 +6,7 @@
  * Not built by Soong (build.sh copies it along; Android.bp ignores it).
  */
 #include "ssc_core.h"
+#include "ssc-common.h"  // the raw header functions: qmi_receive, build_msg_full, ssc_parse_uint
 
 #include <math.h>
 #include <stdio.h>
@@ -210,6 +211,9 @@ static void testRates() {
 
 static void testTime() {
     CHECK(ticksToNs(19200000, 19200000) == 1000000000);
+    CHECK(ticksToNs(UINT64_MAX, 19200000) > 0);  // saturates, no wrap
+    CHECK(ticksToNs(UINT64_MAX, 1) == INT64_MAX);
+    CHECK(ticksToNs(5, 0) == 0);
     CHECK(ticksToNs(384000, 19200000) == 20000000);  // one 50 Hz period
     CHECK(ticksToNs(1278090769ULL, 19200000) == 66567227552LL);  // 66.567 s
     uint64_t big = 0xfffffffffffULL;  // no overflow on large counts
@@ -281,6 +285,144 @@ static void testReceive() {
     close(sv[1]);
 }
 
+// ---- ssc-common.h cases (#232 c19737: run ad hoc, never added) ----
+
+struct IndLog { std::vector<std::vector<uint8_t>> got; };
+static void indCb(void* ctx, const uint8_t* pb, size_t len) {
+    static_cast<IndLog*>(ctx)->got.emplace_back(pb, pb + len);
+}
+
+// one datagram through qmi_receive()
+static int rxOnce(const std::vector<uint8_t>& d, struct qmi_rx* rx, IndLog* log) {
+    int sv[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_DGRAM, 0, sv));
+    CHECK(write(sv[0], d.data(), d.size()) == (ssize_t)d.size());
+    int r = qmi_receive(sv[1], rx, log, indCb);
+    close(sv[0]);
+    close(sv[1]);
+    return r;
+}
+
+static std::vector<uint8_t> indDgram(uint8_t t, std::vector<uint8_t> v, int tlenOverride = -1) {
+    std::vector<uint8_t> d = {4, 0, 0, 0x21, 0, 0, 0, t, (uint8_t)(v.size() & 0xff), (uint8_t)(v.size() >> 8)};
+    d.insert(d.end(), v.begin(), v.end());
+    unsigned tl = tlenOverride >= 0 ? (unsigned)tlenOverride : (unsigned)(d.size() - 7);
+    d[5] = tl & 0xff;
+    d[6] = tl >> 8;
+    return d;
+}
+
+static void testQmiEdges() {
+    struct qmi_rx rx;
+    IndLog log;
+    // TLV 0x02, prefix == l - 2: it is the length prefix, payload is what follows
+    CHECK(rxOnce(indDgram(0x02, {3, 0, 0xaa, 0xbb, 0xcc}), &rx, &log) == 1);
+    CHECK(log.got.size() == 1 && log.got[0] == (std::vector<uint8_t>{0xaa, 0xbb, 0xcc}));
+    // ambiguity: an unprefixed payload {02 00 x y} (l=4) reads as prefix 2 == l-2:
+    // the first two bytes are taken as the prefix. Documented behaviour.
+    log.got.clear();
+    CHECK(rxOnce(indDgram(0x02, {2, 0, 0x11, 0x22}), &rx, &log) == 1);
+    CHECK(log.got.size() == 1 && log.got[0] == (std::vector<uint8_t>{0x11, 0x22}));
+    // prefix != l - 2: no prefix, whole value delivered
+    log.got.clear();
+    CHECK(rxOnce(indDgram(0x02, {9, 0, 0x11, 0x22}), &rx, &log) == 1);
+    CHECK(log.got.size() == 1 && log.got[0] == (std::vector<uint8_t>{9, 0, 0x11, 0x22}));
+    // l == 2, prefix 0 == l - 2: an empty payload with a prefix
+    log.got.clear();
+    CHECK(rxOnce(indDgram(0x02, {0, 0}), &rx, &log) == 1);
+    CHECK(log.got.size() == 1 && log.got[0].empty());
+    // l == 2, prefix != 0: a 2-byte unprefixed payload
+    log.got.clear();
+    CHECK(rxOnce(indDgram(0x02, {5, 0}), &rx, &log) == 1);
+    CHECK(log.got.size() == 1 && log.got[0] == (std::vector<uint8_t>{5, 0}));
+    // l == 1: too short for a prefix, ignored
+    log.got.clear();
+    CHECK(rxOnce(indDgram(0x02, {7}), &rx, &log) == 1 && log.got.empty());
+
+    // tlen larger than the datagram: clamped to n - 7, TLVs inside still parsed
+    log.got.clear();
+    std::vector<uint8_t> cid = {1, 2, 3, 4, 5, 6, 7, 8};
+    CHECK(rxOnce(indDgram(0x01, cid, 500), &rx, &log) == 1);
+    CHECK(rx.tlvs_len == 3 + 8 && rx.have_client_id && rx.client_id == 0x0807060504030201ULL);
+    // TLV whose l runs past tlen (and the datagram): not read, no callback
+    log.got.clear();
+    std::vector<uint8_t> big = {0x02, 50, 0, 0, 0, 1, 2};
+    std::vector<uint8_t> bd = {4, 0, 0, 0x21, 0, 7, 0};
+    bd.insert(bd.end(), big.begin(), big.end());
+    CHECK(rxOnce(bd, &rx, &log) == 1 && log.got.empty() && !rx.have_client_id);
+    // l fits the datagram but not the (smaller) tlen: also dropped
+    log.got.clear();
+    CHECK(rxOnce(indDgram(0x01, cid, 6), &rx, &log) == 1 && !rx.have_client_id && rx.tlvs_len == 6);
+    // datagram of exactly 7 bytes: a message with no TLVs
+    CHECK(rxOnce({4, 0, 0, 0x21, 0, 0, 0}, &rx, &log) == 1);
+    CHECK(rx.type == 4 && rx.msg_id == 0x21 && rx.tlvs_len == 0 && !rx.have_client_id &&
+          rx.result == -1 && rx.sns_result == -1);
+    // 7 bytes claiming tlen 9: clamped to 0
+    CHECK(rxOnce({4, 0, 0, 0x21, 0, 9, 0}, &rx, &log) == 1 && rx.tlvs_len == 0);
+    // 6 bytes: not a message
+    CHECK(rxOnce({4, 0, 0, 0x21, 0, 0}, &rx, &log) == 0);
+    // TLV header cut off after 2 bytes (off + 3 > 7 + tlen): loop does not run
+    CHECK(rxOnce({4, 0, 0, 0x21, 0, 2, 0, 0x01, 8}, &rx, &log) == 1 && !rx.have_client_id);
+}
+
+static void testBuildMsgFull() {
+    uint8_t msg[700];
+    Suid t{1, 2};
+    struct suid ts = {t.lo, t.hi};
+    std::vector<uint8_t> pl(400, 0x5a);
+    // body is 300 bytes: tag + 2-byte varint length + plen must fit, so 297 is the largest
+    CHECK(build_msg_full(msg, ts, 1, pl.data(), 297, 1, 0, 1) > 0);
+    CHECK(build_msg_full(msg, ts, 1, pl.data(), 298, 1, 0, 1) == 0);
+    CHECK(build_msg_full(msg, ts, 1, pl.data(), 300, 1, 0, 1) == 0);
+    CHECK(build_msg_full(msg, ts, 1, pl.data(), 301, 1, 0, 1) == 0);
+    // has_payload 0: plen is ignored
+    CHECK(build_msg_full(msg, ts, 1, pl.data(), 400, 0, 0, 1) > 0);
+    // the longest accepted request: 7 header + TLV 1 (3 + 2 + request) + TLV 0x10 (4)
+    size_t n = build_msg_full(msg, ts, 1, pl.data(), 297, 1, 0, 1);
+    CHECK(n > 0 && n <= 350 && (size_t)(msg[5] | msg[6] << 8) == n - 7);
+    // batch_us 0xffffffff: 5-byte varint inside a 6-byte batching message
+    n = build_msg_full(msg, ts, 1, nullptr, 0, 0, 0xffffffffu, 1);
+    CHECK(n > 0 && (size_t)(msg[5] | msg[6] << 8) == n - 7);
+    std::string h = hex(std::vector<uint8_t>(msg, msg + n));
+    CHECK(h.find("0a0608ffffffff0f") != std::string::npos);
+    // batch_us 0xffffffff with the largest payload that still fits (297 - 8 = 289)
+    CHECK(build_msg_full(msg, ts, 1, pl.data(), 289, 1, 0xffffffffu, 1) > 0);
+    CHECK(build_msg_full(msg, ts, 1, pl.data(), 290, 1, 0xffffffffu, 1) == 0);
+    // wakeup 0 sets delivery 1 (cfg: 08 01 10 01), wakeup 1 delivery 0
+    n = build_msg_full(msg, ts, 1, nullptr, 0, 0, 0, 0);
+    CHECK(hex(std::vector<uint8_t>(msg, msg + n)).find("1a0408011001") != std::string::npos);
+}
+
+static int pu(const char* s, unsigned long max, unsigned long* out) { return ssc_parse_uint(s, max, out); }
+
+static void testParseUint() {
+    unsigned long v = 77;
+    CHECK(pu("0", 0, &v) == 0 && v == 0);
+    CHECK(pu("1", 0, &v) == -1);
+    CHECK(pu("5", 5, &v) == 0 && v == 5);
+    CHECK(pu("6", 5, &v) == -1);
+    CHECK(pu("9", 5, &v) == -1);  // the max < 9 wrap fixed on #232
+    CHECK(pu("10", 5, &v) == -1);
+    CHECK(pu("600000", 600000, &v) == 0 && v == 600000);
+    CHECK(pu("600001", 600000, &v) == -1);
+    CHECK(pu("0", 600000, &v) == 0 && v == 0);
+    CHECK(pu("4294967295", 0xffffffffUL, &v) == 0 && v == 0xffffffffUL);
+    CHECK(pu("4294967296", 0xffffffffUL, &v) == -1);
+    CHECK(pu("18446744073709551615", ~0UL, &v) == 0 && v == ~0UL);
+    CHECK(pu("18446744073709551616", ~0UL, &v) == -1);  // overflow by one
+    CHECK(pu("99999999999999999999999", ~0UL, &v) == -1);
+    v = 77;
+    CHECK(pu("", 600000, &v) == -1 && v == 77);
+    CHECK(pu("-1", 600000, &v) == -1 && v == 77);
+    CHECK(pu("+1", 600000, &v) == -1);
+    CHECK(pu("010", 600000, &v) == 0 && v == 10);  // decimal, not octal 8
+    CHECK(pu("0x10", 600000, &v) == -1);
+    CHECK(pu(" 1", 600000, &v) == -1);
+    CHECK(pu("1 ", 600000, &v) == -1);
+    v = 77;
+    CHECK(pu("12a", 600000, &v) == -1 && v == 77);  // *out untouched on failure
+}
+
 int main() {
     testRequests();  // first: the S1 example needs txn 1
     testIndication();
@@ -289,6 +431,9 @@ int main() {
     testTime();
     testAxes();
     testReceive();
+    testQmiEdges();
+    testBuildMsgFull();
+    testParseUint();
     printf("ssc_core_test: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

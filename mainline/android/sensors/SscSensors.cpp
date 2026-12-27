@@ -133,19 +133,50 @@ SscSensors::SscSensors() : mTime(counterHz()) {
     add("mag_cal", false, mag);
 }
 
+// Assumes the binder pool has stopped (process exit), as the thread joins
+// below always did: no binder call may run concurrently with this.
 SscSensors::~SscSensors() {
     mStop = true;
     kick();
     if (mThread.joinable()) mThread.join();
     mWakeLockRun = false;
     if (mWakeLockThread.joinable()) mWakeLockThread.join();
+    {
+        // the wake-lock thread is gone: don't leave a PARTIAL_WAKE_LOCK held
+        std::lock_guard<std::mutex> l(mWakeLockLock);
+        if (mHasWakeLock && release_wake_lock(kWakeLockName) == 0) mHasWakeLock = false;
+    }
+    // Both threads are joined, so nothing uses the fds any more: close
+    // each once. Closing also removes it from the epoll set. The stream
+    // fds belong to mStreams (nothing else closes them; streamOff and the
+    // reader thread set fd to -1 when they do).
+    for (auto& s : mStreams) {
+        if (s.fd >= 0) close(s.fd);
+        s.fd = -1;
+    }
+    if (mNsFd >= 0) close(mNsFd);
+    mNsFd = -1;
+    if (mKickFd >= 0) close(mKickFd);
+    mKickFd = -1;
+    if (mEpollFd >= 0) close(mEpollFd);
+    mEpollFd = -1;
     std::lock_guard<std::mutex> l(mWriteLock);
     if (mEventQueueFlag) EventFlag::deleteEventFlag(&mEventQueueFlag);
 }
 
 bool SscSensors::start(int waitMs) {
     mEpollFd = epoll_create1(EPOLL_CLOEXEC);
+    if (mEpollFd < 0) {
+        ALOGE("epoll_create1: %s", strerror(errno));
+        return false;
+    }
     mKickFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (mKickFd < 0) {
+        ALOGE("eventfd: %s", strerror(errno));
+        close(mEpollFd);
+        mEpollFd = -1;
+        return false;  // no reader thread: it would spin on epoll_wait EBADF
+    }
     epoll_event ev = {};
     ev.events = EPOLLIN;
     ev.data.u32 = kTagKick;
@@ -758,8 +789,11 @@ void SscSensors::buildSensorListLocked() {
             i.maxDelayUs = 0;
         } else {
             // the framework caps apps without HIGH_SAMPLING_RATE at 200 Hz itself
-            i.minDelayUs = maxHz > 0 ? (int32_t)(1e6f / maxHz) : 2500;
-            i.maxDelayUs = minHz > 0 ? std::min<int32_t>(1000000, (int32_t)(1e6f / minHz)) : 1000000;
+            // clamp in float first: a tiny DSP rate makes 1e6/x exceed int32
+            // (undefined behaviour in the cast)
+            auto periodUs = [](float hz) { return (int32_t)std::clamp(1e6f / hz, 0.f, 1e6f); };
+            i.minDelayUs = maxHz > 0 ? periodUs(maxHz) : 2500;
+            i.maxDelayUs = minHz > 0 ? std::min<int32_t>(1000000, periodUs(minHz)) : 1000000;
         }
         // Batching: the SSC buffers for no-wakeup clients while the AP
         // sleeps; advertise the hardware FIFO (attr 8) if it has one.
@@ -856,9 +890,13 @@ ScopedAStatus SscSensors::initialize(
         }
     }
     kick();
+    // Lock order: mInitLock is outermost and held to the end; inside it
+    // mLock and mWriteLock are only taken one at a time, never nested, and
+    // the wake-lock thread never takes mInitLock, so the join can't deadlock.
+    std::lock_guard<std::mutex> initGuard(mInitLock);
     if (mWakeLockRun) {
         mWakeLockRun = false;
-        mWakeLockThread.join();
+        if (mWakeLockThread.joinable()) mWakeLockThread.join();
     }
     {
         std::lock_guard<std::mutex> l(mWriteLock);
@@ -866,8 +904,9 @@ ScopedAStatus SscSensors::initialize(
         mEventQueue = std::make_unique<AidlMessageQueue<Event, SynchronizedReadWrite>>(
                 eventQueueDescriptor, true /* resetPointers */);
         if (mEventQueueFlag) EventFlag::deleteEventFlag(&mEventQueueFlag);
-        if (EventFlag::createEventFlag(mEventQueue->getEventFlagWord(), &mEventQueueFlag) !=
-            ::android::OK)
+        if (!mEventQueue->isValid() ||
+            EventFlag::createEventFlag(mEventQueue->getEventFlagWord(), &mEventQueueFlag) !=
+                    ::android::OK)
             result = ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
         mWakeLockQueue = std::make_unique<AidlMessageQueue<int32_t, SynchronizedReadWrite>>(
                 wakeLockDescriptor, true /* resetPointers */);
@@ -875,6 +914,8 @@ ScopedAStatus SscSensors::initialize(
             !mEventQueueFlag)
             result = ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
     }
+    // no reader thread on a bad queue: readBlocking would return at once
+    if (!result.isOk()) return result;
     mWakeLockRun = true;
     mWakeLockThread = std::thread([this] { readWakeLockFmq(); });
     return result;

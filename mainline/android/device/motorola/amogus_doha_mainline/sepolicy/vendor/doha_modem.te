@@ -102,8 +102,13 @@ allow tqftpserv mnt_vendor_file:dir search;
 allow tqftpserv doha_fsg_file:dir r_dir_perms;
 allow tqftpserv doha_fsg_file:{ file lnk_file } r_file_perms;
 allow tqftpserv vendor_data_file:dir search;
-allow tqftpserv tqftpserv_data_file:dir create_dir_perms;
-allow tqftpserv tqftpserv_data_file:file create_file_perms;
+# The modem's /readwrite files (translate_readwrite in tqftpserv): open the
+# directory (the rc has made it; mkdir on an existing name returns EEXIST before
+# any check), then openat(O_CREAT) and read/write. tqftpserv never unlinks,
+# renames or removes (no such call in its source), so it doesn't get them: it
+# parses packets from the modem.
+allow tqftpserv tqftpserv_data_file:dir { r_dir_perms add_name write };
+allow tqftpserv tqftpserv_data_file:file { create setattr rw_file_perms };
 
 # Only the modem's launcher may change a remote processor's state; the ADSP's
 # type is written by the audio and sensor domains only (su aside; init, ueventd

@@ -479,6 +479,8 @@ static int do_version(int ms)
 
 	if (fd < 0 || sendto(fd, req, sizeof(req), 0, (void *)&sq, sizeof(sq)) < 0) {
 		printf("ssc-stream: version request: %s\n", strerror(errno));
+		if (fd >= 0)
+			close(fd);
 		return 1;
 	}
 	pfd.fd = fd;
@@ -488,6 +490,9 @@ static int do_version(int ms)
 		close(fd);
 		return 1;
 	}
+	/* the TLVs end at the length in the header, not at the end of the datagram */
+	if ((size_t)(qmi_buf[5] | qmi_buf[6] << 8) < (size_t)n - 7)
+		n = 7 + (qmi_buf[5] | qmi_buf[6] << 8);
 	printf("ssc-stream: version response (qmi type %u msg 0x%x) tlvs: ", qmi_buf[0],
 	       qmi_buf[3] | qmi_buf[4] << 8);
 	hex(qmi_buf + 7, n - 7);
@@ -537,6 +542,8 @@ int main(int argc, char **argv)
 {
 	int ms = 3000, limit_s = 10, opt, version = 0, rc = 0;
 	double rate = 50;
+	unsigned long ul;
+	char *endp;
 	unsigned int batch_us = 0;
 	struct sigaction sa = { .sa_handler = on_sig };
 	struct suid lookup = { SUID_LOOKUP, SUID_LOOKUP };
@@ -546,11 +553,32 @@ int main(int argc, char **argv)
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	while ((opt = getopt(argc, argv, "t:r:n:d:b:aV")) != -1) {
 		switch (opt) {
-		case 't': ms = atoi(optarg); break;
-		case 'r': rate = atof(optarg); break;
-		case 'n': opt_count = atoi(optarg); break;
-		case 'd': limit_s = atoi(optarg); break;
-		case 'b': batch_us = strtoul(optarg, NULL, 0); break;
+		/* digits only and bounded: a negative -t made poll() wait for ever in -V */
+		case 't':
+			if (ssc_parse_uint(optarg, 600000, &ul))
+				goto usage;
+			ms = ul;
+			break;
+		case 'r':
+			rate = strtod(optarg, &endp);
+			if (endp == optarg || *endp || !isfinite(rate) || rate > 1e6)
+				goto usage;
+			break;
+		case 'n':
+			if (ssc_parse_uint(optarg, 1000000000, &ul))
+				goto usage;
+			opt_count = ul;
+			break;
+		case 'd':
+			if (ssc_parse_uint(optarg, 10000000, &ul))
+				goto usage;
+			limit_s = ul;
+			break;
+		case 'b':
+			if (ssc_parse_uint(optarg, 0xffffffffUL, &ul))
+				goto usage;
+			batch_us = ul;
+			break;
 		case 'a': opt_all = 1; break;
 		case 'V': version = 1; break;
 		default: goto usage;
@@ -589,6 +617,10 @@ int main(int argc, char **argv)
 		pb_varint(&b, 0);
 		pb_tag(&b, 3, 0);
 		pb_varint(&b, 0);	/* all instances, take the first */
+		if (b.n > b.cap) {	/* a long TYPE: build_msg would read past pl[] */
+			printf("ssc-stream: %s: type name too long\n", s->type);
+			continue;
+		}
 		if (request(&c, lookup, MSG_SUID_REQ, pl, b.n, &c.got_suid, ms) || !c.got_suid) {
 			printf("ssc-stream: %s: no SUID\n", s->type);
 			continue;

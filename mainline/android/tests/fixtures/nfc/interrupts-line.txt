@@ -1,0 +1,1 @@
+ 164:        154          0          0          0          0          0          0          0  msmgpio          85 Level     nq-nci

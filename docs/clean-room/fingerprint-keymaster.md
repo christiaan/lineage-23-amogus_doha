@@ -6,6 +6,11 @@ Sources are public only. Labels: *(spec)* = public documentation or code,
 *(observed)* = from our own earlier layer-2 work, *(inferred)* = our
 reasoning, not confirmed.
 
+**Update 2026-12-26:** option C below (software KeyMint, weak unlock)
+fails at enrolment, going by reports from a Pixel 5a: the TA makes no
+template without a token signed in TrustZone. See "Authentication tokens"
+in [fingerprint-mainline.md](fingerprint-mainline.md).
+
 ## Question
 
 At start-up the FPC TrustZone app `fpctzapp` gets its auth-token (HMAC)
@@ -151,7 +156,10 @@ C is the fallback, with the caveat that it is untested.
    `keymaster64` command 0x10b sent by the keymaster HAL, and the RPMB
    listener during gatekeeper command 0x1002. 0x205 itself runs at the
    fingerprint HAL's start-up, which that `qseecomd` trace did not cover,
-   so it is still open.
+   so it is still open. Update 2026-12-26: the
+   fd 14 listener is `qseecomd`'s time service, and each correct PIN
+   writes RPMB twice; see "Four answers" in
+   [fingerprint-mainline.md](fingerprint-mainline.md).
 3. What does `fpctzapp` do with no key set: refuse match, or sign
    unverifiable tokens? Test by skipping 0x205 on stock (test unit only).
 4. Is a keymaster-HIDL to KeyMint-AIDL wrapper still shipped on Android

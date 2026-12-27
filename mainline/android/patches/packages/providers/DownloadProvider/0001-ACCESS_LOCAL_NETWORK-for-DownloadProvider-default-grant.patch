@@ -1,0 +1,59 @@
+diff --git a/Android.bp b/Android.bp
+index 5a96bb63..c144f4e0 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -38,6 +38,8 @@ android_app {
+ 
+     privileged: true,
+ 
++    required: ["default-permissions-com.android.providers.downloads.xml"],
++
+     static_libs: [
+         "guava",
+         "com.android.providers.downloads.flags-aconfig-java",
+@@ -57,6 +59,14 @@ android_app {
+     },
+ }
+ 
++// ACCESS_LOCAL_NETWORK is a runtime ("dangerous") permission: grant it by
++// default, or netd's BPF program drops DownloadManager's LAN connections.
++prebuilt_etc {
++    name: "default-permissions-com.android.providers.downloads.xml",
++    sub_dir: "default-permissions",
++    src: "default-permissions-com.android.providers.downloads.xml",
++}
++
+ filegroup {
+     name: "download_provider-files",
+ 
+diff --git a/AndroidManifest.xml b/AndroidManifest.xml
+index 6480ac68..48996e4c 100644
+--- a/AndroidManifest.xml
++++ b/AndroidManifest.xml
+@@ -61,6 +61,8 @@
+     <uses-permission android:name="android.permission.WRITE_MEDIA_STORAGE" />
+     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+     <uses-permission android:name="android.permission.CONNECTIVITY_USE_RESTRICTED_NETWORKS"/>
++    <!-- Android 17 drops LAN traffic of apps targeting SDK 37 without this (doha_android#988) -->
++    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK"/>
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+     <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />
+ 
+diff --git a/default-permissions-com.android.providers.downloads.xml b/default-permissions-com.android.providers.downloads.xml
+new file mode 100644
+index 00000000..40318b60
+--- /dev/null
++++ b/default-permissions-com.android.providers.downloads.xml
+@@ -0,0 +1,12 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++    Grant DownloadProvider the local network permission by default.
++    Android 17 blocks LAN traffic of apps that target SDK 37 and lack
++    ACCESS_LOCAL_NETWORK (a runtime permission), so downloads from a
++    server on the local network time out. doha_android#988.
++-->
++<exceptions>
++    <exception package="com.android.providers.downloads">
++        <permission name="android.permission.ACCESS_LOCAL_NETWORK" fixed="false"/>
++    </exception>
++</exceptions>

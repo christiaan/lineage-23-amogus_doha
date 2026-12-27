@@ -1,0 +1,18 @@
+02-18 21:49:07.486     0     0 I init    : init first stage started!
+02-18 21:49:09.861     0     0 I init    : init second stage started!
+02-18 21:49:10.635     0     0 I init    : starting service 'ueventd'...
+02-18 21:49:10.675     0     0 I init    : ... started service 'ueventd' has pid 218
+02-18 21:49:29.544     0     0 I init    : starting service 'zygote'...
+02-18 21:49:29.578     0     0 I init    : ... started service 'zygote' has pid 677
+02-18 21:49:30.743   677   677 I boot_progress_start: 26927
+02-18 21:49:31.791   677   677 I boot_progress_preload_start: 27975
+02-18 21:49:33.875   677   677 I boot_progress_preload_end: 30060
+02-18 21:49:34.713   954   954 I boot_progress_system_run: 30898
+02-18 21:49:35.595   954   954 I boot_progress_pms_start: 31780
+02-18 21:49:36.891   954   954 I boot_progress_pms_system_scan_start: 33076
+02-18 21:49:38.504   954   954 I boot_progress_pms_data_scan_start: 34689
+02-18 21:49:38.512   954   954 I boot_progress_pms_scan_end: 34697
+02-18 21:49:38.900   954   954 I boot_progress_pms_ready: 35085
+12-22 17:34:43.902   954   954 I boot_progress_ams_ready: 42955
+12-22 17:34:45.910   954  1027 I boot_progress_enable_screen: 44963
+12-22 17:34:52.727     0     0 I init    : processing action (sys.boot_completed=1) from (/system/etc/init/hw/init.rc:1281)

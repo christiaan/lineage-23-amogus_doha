@@ -1,0 +1,5 @@
+item                   p74a     p1222c  
+boot_completed         PASS     (detail) a: sys.boot_completed=1, uptime 122s | b: sys.boot_completed=1, uptime 72s
+avc_denials            PASS     (detail) a: denials: dmesg 17, logcat 26 (Permissive) | b: denials: dmesg 8, logcat 8 (Permissive)
+system_server          PASS     (detail) a: pid 894 unchanged over 30 s, 0 restart/crash lines in logcat since the check started | b: pid 892 unchanged over 31 s, 0 restart/crash lines in logcat since the check started
+no item changed its result

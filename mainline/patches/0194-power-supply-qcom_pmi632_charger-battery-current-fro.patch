@@ -11,16 +11,15 @@ samples VBAT and IBAT; reading its results is the first step towards a
 level from OCV plus charge counting, and the current tells whether the
 battery supplies the load with the cable in.
 
-Read QG only: check TYPE/SUBTYPE and QG_OK at probe, log the sampling
-setup and the raw values once (the scale is taken from downstream
-and still needs a known load), and add current_now (LAST_ADC_I),
-current_avg (S2 average I), voltage_ocv (S7 power-on OCV) and
-charge_counter (level x design capacity, as downstream; QG has no
-coulomb counter) to pmi632-battery. The QG ADC's raw current is positive
-while discharging (measured on doha 2026-12-20: +530..580 mA while VBAT fell
-under load with "Not charging"), but the power supply ABI wants negative
-for discharge, so current_now and current_avg negate it. charge_counter is
-not integrated from the current.
+Read QG only: check TYPE/SUBTYPE and QG_OK at probe, log the sampling setup
+and the raw values once (the scale is taken from downstream and still needs
+a known load), and add current_now (LAST_ADC_I), current_avg (S2 average
+I), voltage_ocv (S7 power-on OCV) and charge_counter (level x design
+capacity, as downstream; QG has no coulomb counter) to pmi632-battery. The
+QG ADC's raw current is positive while discharging (measured on doha
+2026-12-20: +530..580 mA while VBAT fell under load with "Not charging"),
+but the power supply ABI wants negative for discharge, so current_now and
+current_avg negate it. charge_counter is not integrated from the current.
 
 Without a sampling QG the battery
 supply keeps its old property list; if the samples freeze later, the QG

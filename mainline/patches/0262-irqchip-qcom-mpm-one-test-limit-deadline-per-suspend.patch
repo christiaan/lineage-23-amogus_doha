@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 07:07:49 +0000
+Subject: [PATCH] irqchip/qcom-mpm: one test-limit deadline per suspend
+
+The wake_limit_s test limit (patch 0180) was written as now + limit at
+every MPM power-off. In s2idle the domain goes off again after every
+interrupt that doesn't end the suspend: glink-smem (modem, ADSP) and
+glink-rpm are IRQF_NO_SUSPEND, so each modem message during suspend
+wakes the last CPU, runs the handler, and s2idle re-enters with a fresh
+60 s. The PMIC watchdog (0178) is armed once per suspend, for 120 s.
+
+With a SIM in and IMS registered (p1237, night 2026-12-25/26) the
+modem talks during suspend, and the phone reset twice through the PMIC
+watchdog. Android's wake log of the second boot shows suspends of about
+71, 71 and 88 s, longer than the 60 s limit, so the deadline did move;
+two such interrupts in one suspend, the second after 60 s, put the wake
+past 120 s. The night before (p1234, no SIM) had none.
+
+So each suspend now gets one fixed deadline, set in the MPM device's
+.suspend_noirq callback and cleared in .resume_noirq. suspend_enter()
+runs the noirq phase after every device's suspend and suspend_late
+callback and right before s2idle_loop(), and dpm_resume_noirq() undoes
+it on every way out, including a failed suspend. Setting it at the
+first power-off instead (a PM notifier clearing it) started it too
+early: cpuidle isn't paused for s2idle, so the cluster powers off all
+through device suspend. And runtime cpuidle outside suspend kept a
+stale deadline, so once it had passed every power-off asked for a
+wakeup 1 s later.
+
+While the deadline is armed, power-off writes it (or 1 s ahead once
+it has passed, so the RPM still wakes us and the handler, which allows
+a second, ends the suspend). Outside suspend it's now + limit per
+power-off as before. With wake_limit_s=0 the timer is "never" as
+before. wake_at and deadline are shared with the MPM interrupt handler
+and the idle path, so they're read and written with READ_ONCE and
+WRITE_ONCE.
+
+Not tested on hardware (doha #232): drivers/irqchip/irq-qcom-mpm.o
+builds without warnings (W=1 KCFLAGS=-Werror, p1237k config).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/irqchip/irq-qcom-mpm.c | 75 +++++++++++++++++++++++++++++-----
+ 1 file changed, 64 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/irqchip/irq-qcom-mpm.c b/drivers/irqchip/irq-qcom-mpm.c
+index 694655f51..df79eb161 100644
+--- a/drivers/irqchip/irq-qcom-mpm.c
++++ b/drivers/irqchip/irq-qcom-mpm.c
+@@ -92,7 +92,8 @@ struct qcom_mpm_priv {
+ 	unsigned int reg_stride;
+ 	struct irq_domain *domain;
+ 	struct generic_pm_domain genpd;
+-	u64 wake_at;		/* counter value of the test limit, 0: none */
++	u64 wake_at;		/* counter value the timer was set to, 0: none */
++	u64 deadline;		/* the limit of this suspend, 0: not in suspend */
+ 	unsigned int notified;	/* times the RPM was told we go to sleep */
+ };
+ 
+@@ -288,13 +289,25 @@ static const struct irq_domain_ops qcom_mpm_ops = {
+ static void mpm_write_timer(struct qcom_mpm_priv *priv)
+ {
+ 	unsigned int limit = READ_ONCE(wake_limit_s);
++	u64 deadline = READ_ONCE(priv->deadline);
++	u64 rate = arch_timer_get_rate();
++	u64 now = arch_timer_read_counter();
+ 	u64 wake = U64_MAX;
+ 
+-	priv->wake_at = 0;
+-	if (limit) {
+-		wake = arch_timer_read_counter() + (u64)limit * arch_timer_get_rate();
+-		priv->wake_at = wake;
+-	}
++	/*
++	 * In suspend the deadline is fixed (qcom_mpm_suspend_noirq()): s2idle
++	 * comes back here after every interrupt that doesn't end the suspend
++	 * (glink is IRQF_NO_SUSPEND), and a fresh now + limit each time pushed
++	 * the wakeup out past the PMIC watchdog's 120 s (doha #232, 12-26).
++	 * Once the deadline has passed, wake in a second: the handler then
++	 * sees it. Outside suspend (cpuidle) it's now + limit as before, so an
++	 * idle system isn't woken every second.
++	 */
++	if (limit)
++		wake = deadline ? max(deadline, now + rate) :
++				  now + (u64)limit * rate;
++
++	WRITE_ONCE(priv->wake_at, limit ? wake : 0);
+ 
+ 	writel_relaxed(lower_32_bits(wake), priv->base + MPM_TIMER_LO);
+ 	writel_relaxed(upper_32_bits(wake), priv->base + MPM_TIMER_HI);
+@@ -309,14 +322,17 @@ static irqreturn_t qcom_mpm_handler(int irq, void *dev_id)
+ 	struct qcom_mpm_priv *priv = dev_id;
+ 	unsigned long enable, pending;
+ 	irqreturn_t ret = IRQ_NONE;
++	u64 wake_at = READ_ONCE(priv->wake_at);
+ 	unsigned long flags;
+ 	int i, j;
+ 
+ 	/* The RPM may wake us a little early: allow a second */
+-	if (priv->wake_at &&
+-	    arch_timer_read_counter() + arch_timer_get_rate() >= priv->wake_at) {
+-		priv->wake_at = 0;
+-		pr_info("mpm: woken by the %u s limit\n", wake_limit_s);
++	if (wake_at &&
++	    arch_timer_read_counter() + arch_timer_get_rate() >= wake_at) {
++		WRITE_ONCE(priv->wake_at, 0);
++		WRITE_ONCE(priv->deadline, 0);
++		pr_info("mpm: woken by the %u s limit\n",
++			READ_ONCE(wake_limit_s));
+ 		pm_system_wakeup();
+ 		ret = IRQ_HANDLED;
+ 	}
+@@ -518,6 +534,8 @@ static int qcom_mpm_probe(struct platform_device *pdev, struct device_node *pare
+ 
+ 	irq_domain_update_bus_token(priv->domain, DOMAIN_BUS_WAKEUP);
+ 
++	platform_set_drvdata(pdev, priv);
++
+ 	ret = devm_request_irq(dev, irq, qcom_mpm_handler, IRQF_NO_SUSPEND,
+ 			       "qcom_mpm", priv);
+ 	if (ret)
+@@ -534,8 +552,43 @@ static int qcom_mpm_probe(struct platform_device *pdev, struct device_node *pare
+ 	return ret;
+ }
+ 
++/*
++ * Arm the suspend's deadline in the noirq phase: suspend_enter() runs it after
++ * every device's suspend and suspend_late callback and right before
++ * s2idle_loop(), and it's undone by dpm_resume_noirq() on every way out (s2idle
++ * wakeup, a later noirq callback failing, platform_suspend_prepare_noirq()
++ * failing). cpuidle isn't paused for s2idle, so the cluster powers off (and
++ * mpm_pd_power_off() runs) all through device suspend: a deadline set at the
++ * first power-off started too early. Only .suspend_noirq: not for hibernation.
++ */
++static int qcom_mpm_suspend_noirq(struct device *dev)
++{
++	struct qcom_mpm_priv *priv = dev_get_drvdata(dev);
++	unsigned int limit = READ_ONCE(wake_limit_s);
++
++	if (limit)
++		WRITE_ONCE(priv->deadline, arch_timer_read_counter() +
++				(u64)limit * arch_timer_get_rate());
++
++	return 0;
++}
++
++static int qcom_mpm_resume_noirq(struct device *dev)
++{
++	struct qcom_mpm_priv *priv = dev_get_drvdata(dev);
++
++	WRITE_ONCE(priv->deadline, 0);
++
++	return 0;
++}
++
++static const struct dev_pm_ops qcom_mpm_pm_ops = {
++	.suspend_noirq = qcom_mpm_suspend_noirq,
++	.resume_noirq = qcom_mpm_resume_noirq,
++};
++
+ IRQCHIP_PLATFORM_DRIVER_BEGIN(qcom_mpm)
+ IRQCHIP_MATCH("qcom,mpm", qcom_mpm_probe)
+-IRQCHIP_PLATFORM_DRIVER_END(qcom_mpm)
++IRQCHIP_PLATFORM_DRIVER_END(qcom_mpm, .pm = pm_sleep_ptr(&qcom_mpm_pm_ops))
+ MODULE_DESCRIPTION("Qualcomm Technologies, Inc. MSM Power Manager");
+ MODULE_LICENSE("GPL v2");

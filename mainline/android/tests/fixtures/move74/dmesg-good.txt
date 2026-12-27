@@ -1,0 +1,10 @@
+[    1.912345] ath10k_snoc c800000.wifi: supply vdd-3.3-ch1 not found, using dummy regulator
+[    5.100000] Bluetooth: hci0: setting up wcn399x
+[    5.250000] Bluetooth: hci0: QCA setup on UART is completed
+[   13.500000] platform ab00000.remoteproc: glink-edge:fastrpc:compute-cb@3: Adding to iommu group 12
+[   13.510000] platform ab00000.remoteproc: glink-edge:fastrpc:compute-cb@4: Adding to iommu group 13
+[   34.020000] ath10k_snoc c800000.wifi: qmi chip_id 0x120 chip_family 0x4007 board_id 0xff soc_id 0x40670000
+[   34.028000] ath10k_snoc c800000.wifi: qmi fw_version 0x302e01d3 fw_build_timestamp 2021-07-28 22:56 fw_build_id QC_IMAGE_VERSION_STRING=WLAN.HL.3.0.2-00467-QCAHLSWMTPLZ-1.393340.2.410062.2
+[   36.739000] ath10k_snoc c800000.wifi: wcn3990 hw1.0 target 0x00000008 chip_id 0x00000000 sub 0000:0000
+[   36.752000] ath10k_snoc c800000.wifi: kconfig debug 0 debugfs 0 tracing 0 dfs 0 testmode 0
+[   36.762000] ath10k_snoc c800000.wifi: firmware ver  api 5 features wowlan,mgmt-tx-by-reference,non-bmi crc32 b3d4b790

@@ -4,7 +4,7 @@ Date: Sun, 6 Dec 2026 14:05:36 +0000
 Subject: [PATCH] power: supply: qcom_pmi632_charger: pet the charger watchdog
 
 The bootloader leaves the PMI632 charger watchdog on with "bite
-disables charging" (downstream qpnp-smb5: 64 s bark, 8 s bite). Nothing
+disables charging" (wd_bb=8c: bark field 3 = 128 s). Nothing
 petted it, so charging stopped about 80 s after it was switched on, in
 two attended runs on doha (#153).
 
@@ -97,8 +97,8 @@ index 80bb2eba2..8fd9a9b1a 100644
  
 +/*
 + * The charger watchdog in the MISC block. The bootloader/LineageOS leave
-+ * it on with "bite disables charging" (downstream qpnp-smb5: 64 s bark,
-+ * 8 s bite), so charging stopped about 80 s after we switched it on
++ * it on with "bite disables charging" (wd_bb=8c: bark field 3 = 128 s,
++ * bite field 0), so charging stopped about 80 s after we switched it on
 + * (#153, 2026-12-06). It is kept as a safety net: pmi632_check() pets it
 + * only after all its checks passed and pmi632_apply() enabled charging
 + * (read back), so every MONITOR_PERIOD while charging is on. While

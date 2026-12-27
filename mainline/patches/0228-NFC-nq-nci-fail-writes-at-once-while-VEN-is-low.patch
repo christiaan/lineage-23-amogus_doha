@@ -1,0 +1,44 @@
+From 896ce11aa591a9f2d0944ae82c4c8711e37c540b Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 18:06:38 +0000
+Subject: [PATCH] NFC: nq-nci: fail writes at once while VEN is low
+
+The Android NXP HAL probes the controller with writes before it has
+raised VEN through NQ_NCI_SET_PWR. The chip is off then and cannot ACK,
+so i2c_master_send() returns -ENXIO and the driver slept 110-120 ms for
+a retry that can never succeed, several times: about 3 s at the first
+open of /dev/nq-nci.
+
+The retry exists for a controller waking from standby, which only
+happens with VEN high. With VEN low return -ENXIO straight away, as the
+failed I2C transfer would, and log it at debug level only. The path
+with VEN high is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/nfc/nq-nci.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/nfc/nq-nci.c b/drivers/nfc/nq-nci.c
+index 3a333aaab..b8b0833d7 100644
+--- a/drivers/nfc/nq-nci.c
++++ b/drivers/nfc/nq-nci.c
+@@ -358,6 +358,15 @@ static ssize_t nq_nci_write(struct file *file, const char __user *buf,
+ 		return -EMSGSIZE;
+ 
+ 	mutex_lock(&nq->write_lock);
++	/*
++	 * The chip is off while VEN is low and cannot ACK: the retry below
++	 * only helps while it wakes from standby, so don't wait for nothing.
++	 */
++	if (!gpiod_get_value_cansleep(nq->gpiod_en)) {
++		dev_dbg(&nq->client->dev, "write while VEN is low\n");
++		ret = -ENXIO;
++		goto out;
++	}
+ 	if (copy_from_user(nq->tx_buf, buf, count)) {
+ 		ret = -EFAULT;
+ 		goto out;
+-- 
+2.53.0
+

@@ -68,7 +68,7 @@ new file mode 100644
 index 000000000..1da0ff141
 --- /dev/null
 +++ b/drivers/firmware/qcom/doha_ta_test.c
-@@ -0,0 +1,337 @@
+@@ -0,0 +1,344 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * One-shot hardware test for the Motorola Moto G8 Plus (doha, SM6125):
@@ -255,6 +255,7 @@ index 000000000..1da0ff141
 +	memset(va + SHARED_OFF, 0, 3 * SZ_4K);
 +	put_words(va + CMD_OFF, cmd, ARRAY_SIZE(cmd));
 +	put_words(va + SHARED_OFF, req, ARRAY_SIZE(req));
++	/* Make the zeroed response and the request visible to QSEE before the SCM call */
 +	wmb();
 +}
 +
@@ -330,15 +331,18 @@ index 000000000..1da0ff141
 +	ret = load_split(&pdev->dev, LIB_NAME, va + LIB_OFF, APP_OFF - LIB_OFF, &mdt_len, &img_len);
 +	if (ret)
 +		goto unmap;
++	/* Push the library image out of the WC mapping before QSEE reads it; no CPU-side partner */
 +	wmb();
 +	pr_info("lib load %s...\n", LIB_NAME);
 +	ret = qcom_scm_qseecom_lib_load(mdt_len, img_len, pa + LIB_OFF);
 +	pr_info("lib load ret %d\n", ret);
 +	/* if QSEE reports it loaded already or refuses, go on: the app load says more */
 +
-+	ret = load_split(&pdev->dev, TA_NAME, va + APP_OFF, SHARED_OFF - APP_OFF, &mdt_len, &img_len);
++	ret = load_split(&pdev->dev, TA_NAME, va + APP_OFF, SHARED_OFF - APP_OFF, &mdt_len,
++			 &img_len);
 +	if (ret)
 +		goto unmap;
++	/* Same for the app image: the SCM call below makes QSEE read it */
 +	wmb();
 +	pr_info("app load %s...\n", TA_NAME);
 +	ret = qcom_scm_qseecom_app_load(mdt_len, img_len, pa + APP_OFF, &app_id);
@@ -354,12 +358,14 @@ index 000000000..1da0ff141
 +		const u32 table[] = { BIT(31) | 4, CMD_LEN, 0, 0, 0, 0, 0, 0 };
 +
 +		put_words(va + TABLE_OFF, table, ARRAY_SIZE(table));
++		/* Same for the whitelist table, which QSEE reads during the send call */
 +		wmb();
 +	}
 +	pr_info("send build info (whitelist)...\n");
 +	ret = qcom_scm_qseecom_app_send_whitelist(app_id, pa + SHARED_OFF, MSG_LEN,
 +						  pa + SHARED_OFF + MSG_LEN, MSG_LEN,
 +						  pa + TABLE_OFF, TABLE_LEN);
++	/* Order the SCM call before the reads of the reply QSEE wrote into the shared buffer */
 +	rmb();
 +	pr_info("send (whitelist) ret %d\n", ret);
 +	if (!ret)
@@ -370,6 +376,7 @@ index 000000000..1da0ff141
 +	pr_info("send build info (plain)...\n");
 +	ret = qcom_scm_qseecom_app_send_phys(app_id, pa + SHARED_OFF, MSG_LEN,
 +					     pa + SHARED_OFF + MSG_LEN, MSG_LEN);
++	/* Same for the plain send */
 +	rmb();
 +	pr_info("send (plain) ret %d\n", ret);
 +	if (!ret)

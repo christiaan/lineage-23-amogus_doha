@@ -10,8 +10,9 @@ MARKER=$R/data/vendor/doha_camera/loading
 FAILS=$R/data/vendor/doha_camera/hal_failures
 HAL=init.svc.vendor.camera.provider-libcamera
 mkdir "$W/bin"
-# -c: a user can't make device nodes. Times are cut short.
-sed "s#/\(vendor/lib\|data/vendor\|sys/\|dev/\)#$R/\1#g; s/-c $(sed 's/[/&]/\\&/g' <<<"$R")/-e $(sed 's/[/&]/\\&/g' <<<"$R")/g; s/^WATCH=.*/WATCH=2/; s/wait_for 10/wait_for 1/; s/wait_for 5/wait_for 1/" "$SCRIPT" > "$W/script"
+# -c: a user can't make device nodes. Times are cut short. SYS and DEV are
+# the script's own prefix variables (DOHA_CAMERA_SYS/_DEV, doha-camera-selftest.sh).
+sed "s#/\(vendor/lib\|data/vendor\|sys/\|dev/\)#$R/\1#g; s/-c $(sed 's/[/&]/\\&/g' <<<"$R")/-e $(sed 's/[/&]/\\&/g' <<<"$R")/g; s#^SYS=.*#SYS=$R/sys#; s#^DEV=.*#DEV=$R/dev#; s/-c \$DEV/-e \$DEV/g; s/^WATCH=.*/WATCH=2/; s/wait_for 10/wait_for 1/; s/wait_for 5/wait_for 1/" "$SCRIPT" > "$W/script"
 
 cat > "$W/bin/getprop" <<'S'
 #!/bin/sh
@@ -78,6 +79,8 @@ phone; echo 0 > "$R/props/ro.boot.doha.camera"; run; expect "off on the command 
 phone; echo 0 > "$R/props/persist.vendor.doha.camera"; run; expect "off by the property" none no no
 phone; touch "$MARKER"; run; expect "last attempt hung" blocked yes no
 phone; touch "$R/full"; run; expect "/data is full" failed no no
+# echo to the marker fails (no directory), not only fsync
+phone; rmdir "$R/data/vendor/doha_camera"; run; expect "marker can't be written" failed no no
 phone; echo xx > "$R/sys/kernel/notes"; run; expect "other kernel, hardware untouched" failed no no
 phone; echo 1 > "$R/props/persist.vendor.doha.camera.rear"; run; expect "rear camera too" ready no yes
 grep -qx s5kgm1 "$R/loaded" || { echo "FAILED: s5kgm1 not loaded"; failed=1; }
@@ -98,4 +101,21 @@ reboot; run; expect "after 3 crashes in a row" blocked yes no
 [ ! -e "$FAILS" ] || { echo "FAILED: count left behind"; failed=1; }
 phone; PATH=$W/bin:$PATH setsid sh "$W/script" > "$W/log" 2>&1 & p=$!
 sleep 1.7; kill -TERM -- -$p; wait $p || true; expect "switched off while the HAL runs" ready no yes
+# A garbled counter counts as 0: the HAL failure is counted as the 1st, and the
+# file is rewritten with a good number. A good 2 still blocks at the 3rd.
+for g in 08 09 007 abc 99x 99999999999999999999 "" "1
+2"; do
+	phone; touch "$R/no-hal"; printf '%s\n' "$g" > "$FAILS"; run
+	expect "garbled counter '$g'" failed no yes
+	[ "$(cat "$FAILS" 2>/dev/null)" = 1 ] || { echo "FAILED: counter '$g' not counted as 1"; failed=1; }
+done
+phone; touch "$R/no-hal"; echo 2 > "$FAILS"; run; expect "counter 2, HAL fails" failed yes yes
+# TERM while waiting for the HAL, right after ready: the stack is complete, so
+# the marker goes. TERM before ready (half-loaded): the marker stays.
+term_at() { # SECONDS
+	PATH=$W/bin:$PATH setsid sh "$W/script" > "$W/log" 2>&1 & p=$!
+	sleep "$1"; kill -TERM -- -$p; wait $p || true
+}
+phone; touch "$R/no-hal"; term_at 1.5; expect "TERM while waiting for the HAL" ready no yes
+phone; term_at 0.5; expect "TERM before ready" none yes yes
 exit $failed

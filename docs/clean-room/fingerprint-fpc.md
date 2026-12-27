@@ -681,14 +681,14 @@ offsets first against `/proc/$P/maps` (`dmabuf` lines) and adjust.
    `android.hardware.keymaster@4.1-service-qti` and of
    `android.hardware.gatekeeper@1.0-service-qti`. Filter `fpcq_ioe` with
    `cmd != 0xc0306201` (the 4.14 filter can't do `(cmd & mask) == x`):
-   - `p:fpcq_start …:0x609c` with `path=+0(%x1):string name=+0(%x2):string sb=%x3:x32`;
-   - `p:fpcq_send …:0x6938` with `slen=%x2:x32 rlen=%x4:x32` and the first
+   - `p:fpcq_start …:<offset of QSEECom_start_app>` with `path=+0(%x1):string name=+0(%x2):string sb=%x3:x32`;
+   - `p:fpcq_send …:<offset of QSEECom_send_cmd>` with `slen=%x2:x32 rlen=%x4:x32` and the first
      two request words (`s0=+0(%x1):x32 s1=+4(%x1):x32`);
-   - `p:fpcq_smoda …:0x6e64` with `fd0=+0(%x5):s32 len=+0(%x1):x32`,
+   - `p:fpcq_smoda …:<offset of QSEECom_send_modified_cmd>` with `fd0=+0(%x5):s32 len=+0(%x1):x32`,
      24 words `aK=-(0x11b6000-K)(%x1):x32` (K = 0, 4, …, 92) and 16 words
      `bK=-(0x11b7000-K)(%x1):x32`;
-   - `p:fpcq_shut …:0x6230`;
-   - `r:fpcq_iora libc.so:0x89610` with `ret=$retval n=%x19:x32`,
+   - `p:fpcq_shut …:<offset of QSEECom_shutdown_app>`;
+   - `r:fpcq_iora libc.so:<offset of ioctl>` with `ret=$retval n=%x19:x32`,
      24 words `aK=-(0x11b6040-K)(%x20):x32` and the 64-byte response
      `rK=+K(%x20):x32` (K = 0 … 28); `r:fpcq_iorb` the same with
      0x11b7040 for the 4 KiB buffers. Keep each definition under about

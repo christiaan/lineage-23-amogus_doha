@@ -23,8 +23,11 @@ COMMANDS = {
 
 
 def main(path):
-    with open(path, 'rb') as f:
-        data = f.read()
+    try:
+        with open(path, 'rb') as f:
+            data = f.read()
+    except OSError as e:
+        sys.exit('btsnoop-count: %s' % e)
     if data[:8] != b'btsnoop\0':
         sys.exit('not a btsnoop file')
     version, datalink = struct.unpack('>II', data[8:16])
@@ -94,4 +97,6 @@ def main(path):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) != 2:
+        sys.exit('usage: btsnoop-count.py <btsnoop_hci.log>')
     main(sys.argv[1])

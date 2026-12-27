@@ -5,7 +5,13 @@ the "Panel choice" note in `BOOT2.md`.
 
 **Status: implemented (option C), boot 4, 2026-12-01.** Patch 0031,
 `drivers/soc/qcom/motorola-doha-variant.c`; built, tested on qemu with a
-test DT, not booted on a phone. What changed from the design below is in
+test DT. **Tianma path seen on hardware (2026-12-05):** the test unit's
+console-ramoops of runs `m1-170b` and `m1-170c` (ANDROID-USERSPACE.md
+bring-up table) both print `doha-variant: Tianma FT8719 panel and
+touchscreen, from /chosen/mmi,panel_name "tm_ft8719_fhd_vid"`
+(`~/doha/mainline/logs/m1-170b-run1-console-ramoops.txt`, `m1-170c-...`);
+`boot5/qemu-console.log` has it on qemu. The Himax path is still seen only
+on qemu: no Himax unit has run it. What changed from the design below is in
 "Implementation"; what to look for in the log is in `BOOT4.md`. The rest
 of this file is the research and design as written before the code.
 

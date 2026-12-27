@@ -11,11 +11,11 @@ enable ep0out (-110)") and the gadget never comes back.
 
 Use retention for the USB power domain
 
-The USB30_PRIM_GDSC is declared PWRSTS_OFF_ON, so genpd switches it off
-in system suspend (s2idle; dwc3 is no wakeup source). Controller
-state is lost across the collapse. dwc3 re-initialises its own core on
-resume, but its device endpoint commands then time out ("failed to enable ep0out (-110)") and the gadget
-never comes back.
+The USB30_PRIM_GDSC is declared PWRSTS_OFF_ON, so genpd switches it off in
+system suspend (s2idle; dwc3 is no wakeup source). Controller state is lost
+across the collapse. dwc3 re-initialises its own core on resume, but its
+device endpoint commands then time out ("failed to enable ep0out (-110)")
+and the gadget never comes back.
 
 Use retention for the GDSC instead, as sc7180, sm6375, sm8250, sm8650
 and sc8180x do ("Use retention for USB power domains"), so the

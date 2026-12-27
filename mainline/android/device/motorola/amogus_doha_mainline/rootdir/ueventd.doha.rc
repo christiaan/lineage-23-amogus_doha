@@ -9,6 +9,10 @@
 # node is root-only by default.
 /dev/rfkill               0660   bluetooth  bluetooth
 
+# NFC (#235): the NXP HAL (user nfc) opens the PN553's raw NCI node from
+# kernel patch 0214. There is no node on a doha without an NFC chip.
+/dev/nq-nci               0660   nfc        nfc
+
 # Sensors (#225, S3): hexagonrpcd runs as system and opens the ADSP's
 # FastRPC node (non-secure domain; the -secure one is its fallback).
 /dev/fastrpc-adsp         0660   system     system
@@ -16,8 +20,11 @@
 
 # Panel brightness (#285): drm_hwcomposer (user system) sets it through
 # the backlight class; the attribute is root-only by default, so every
-# write failed with EACCES and the slider did nothing.
-/sys/class/backlight/*    brightness  0664  system  system
+# write failed with EACCES and the slider did nothing. 0660, not world
+# readable (#231 item 907): the only writer is drm_hwcomposer;
+# hal_light_default only searches the directory and graphics.te grants
+# rw to hal_graphics_composer_default alone, so nothing needs a read.
+/sys/class/backlight/*    brightness  0660  system  system
 
 # Video decode (#238): the V4L2 Codec2 service runs as user media and opens
 # the Venus nodes; AOSP's ueventd.rc has no /dev/video rule, so they are
@@ -32,3 +39,12 @@
 # Rear flash LED (#253): the camera HAL (cameraserver) writes the torch
 # brightness of the PMI632 flash module.
 /sys/class/leds/white:flash  brightness  0660  cameraserver  cameraserver
+
+# Notification LED (#236): the lights HAL (user system) writes the one white
+# PMI632 LED (LPG channel 1, white:status). delay_on/delay_off only appear when the timer
+# trigger is set (a blinking light); ueventd fixes them up on the trigger's
+# change uevent, which is why they are listed too.
+/sys/class/leds/*:status  brightness   0660  system  system
+/sys/class/leds/*:status  trigger      0660  system  system
+/sys/class/leds/*:status  delay_on     0660  system  system
+/sys/class/leds/*:status  delay_off    0660  system  system

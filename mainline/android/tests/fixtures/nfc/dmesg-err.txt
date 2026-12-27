@@ -1,0 +1,2 @@
+[   12.900000] nq-nci 0-0028: nfcc_hw_check: i2c write failed, ret -121
+[   13.100000] irq 164: nobody cared (try booting with the "irqpoll" option)

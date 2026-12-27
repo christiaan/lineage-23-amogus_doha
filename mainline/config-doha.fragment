@@ -241,6 +241,10 @@ CONFIG_TYPEC_TCPM=y
 CONFIG_TYPEC_QCOM_PMIC=y
 CONFIG_REGULATOR_QCOM_USB_VBUS=y
 CONFIG_QCOM_SPMI_ADC5=y
+# #232: the PM6125 ADC_TM5 thermal monitor, so the board thermistors
+# (msm_therm, quiet, xo, pa) are thermal zones with trip interrupts
+# (patch 0238). Built in: the images load no modules.
+CONFIG_QCOM_SPMI_ADC_TM5=y
 CONFIG_CHARGER_QCOM_PMI632=m
 
 # #197: the SM6125 IPA (IP Accelerator, v4.2) and the rmnet driver on top
@@ -281,6 +285,13 @@ CONFIG_WATCHDOG_PRETIMEOUT_GOV=y
 CONFIG_WATCHDOG_PRETIMEOUT_GOV_PANIC=y
 CONFIG_WATCHDOG_PRETIMEOUT_DEFAULT_GOV_PANIC=y
 
+# PMIC (PM6125 PON) watchdog: the safety net for the deep sleep tests
+# (#232, patch 0178). It counts on the PMIC's own clock, so it can reset a
+# phone that never wakes from suspend. Registered as watchdog1 (DT alias),
+# never opened by watchdogd and off in suspend unless the kernel parameter
+# pm8916_wdt.keep_in_suspend=<s> asks for it.
+CONFIG_PM8916_WATCHDOG=y
+
 # Front camera (#239, docs/mainline/CAMERA.md). All modules, also the ones
 # defconfig has as modules, and the image ships none of them: a first run of
 # untested camera code can hang the SoC and must not be able to stop a boot.
@@ -291,9 +302,39 @@ CONFIG_I2C_QCOM_CCI=m
 CONFIG_VIDEO_QCOM_CAMSS=m
 # CONFIG_VIDEO_S5K2X5 and CONFIG_VIDEO_S5KGM1 are left out of this public copy:
 # the drivers (patches 0159, 0197) need s5k2x5-regs.h (patch 0158) and
-# s5kgm1-regs.h (patch 0196), which are not published.
+# s5kgm1-regs.h (patches 0196 and 0204), which are not published.
 CONFIG_QCOM_MOTOROLA_DOHA_CAMERA=m
 
 # Rear flash LED (#253): built in, so the torch works without a module load
 CONFIG_LEDS_CLASS_FLASH=y
 CONFIG_LEDS_QCOM_FLASH=y
+
+# NFC (#235): NXP PN553 on i2c1 through the upstream nxp-nci driver and
+# the kernel NCI core, built in (images ship no modules besides the
+# charger). Patch 0211 keeps its IRQ off while the controller is off.
+# Android images (config-android.fragment) use patch 0214's /dev/nq-nci instead.
+CONFIG_NFC=y
+CONFIG_NFC_NCI=y
+CONFIG_NFC_NXP_NCI=y
+CONFIG_NFC_NXP_NCI_I2C=y
+# Notification LED (#236): the PMI632 TRILED through the LPG driver, built
+# in so the lights HAL finds /sys/class/leds/rgb:status at boot. The driver
+# needs the PBS driver built in too (a module cannot satisfy a built-in).
+CONFIG_QCOM_PBS=y
+# LPG keeps its pattern state in a PMI632 SDAM (nvmem); built in so the LPG probe does not defer (#236)
+CONFIG_NVMEM_SPMI_SDAM=y
+CONFIG_LEDS_QCOM_LPG=y
+CONFIG_LEDS_TRIGGER_PATTERN=y
+
+# hwrng for Android prng_seeder (#87, ANDROID-USERSPACE.md section 29): it needs /dev/hw_random and no module is loaded
+CONFIG_HW_RANDOM_QCOM=y
+
+# SAR proximity sensor SX9331 (#226) and the FPC fingerprint sensor's IRQ and
+# reset lines (#130), draft patches 0251 and 0252. Until here they were set by
+# hand in an out dir and copied from there, so a new out dir lost them. A
+# kernel tree without the drafts only warns that the symbols are unknown.
+# SX933X checks the chip id and gives up if it differs. FPC1020_TEE can't tell
+# FPC from Egis: on a phone with the Egis sensor it only holds the sensor's
+# supplies, reset and IRQ, and nothing uses it (as in every image since p1233).
+CONFIG_SX933X=y
+CONFIG_FPC1020_TEE=y

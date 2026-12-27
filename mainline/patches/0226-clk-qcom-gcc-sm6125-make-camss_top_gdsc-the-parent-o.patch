@@ -1,0 +1,85 @@
+From 8c928e34dd974ba6fc3aa326dd4405988067f27e Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 17:21:40 +0000
+Subject: [PATCH] clk: qcom: gcc-sm6125: make camss_top_gdsc the parent of the
+ VFE0, VFE1 and CPP GDSCs
+
+The driver registers camss_vfe0_gdsc, camss_vfe1_gdsc, cam_cpp_gdsc and
+camss_top_gdsc as four independent power domains with no parent. If
+the VFE and CPP domains are nested inside the CAMSS top domain in
+hardware, as they are on msm8998 and sdm660, genpd sees nothing that
+orders them: on a system suspend it may power off camss_top_gdsc while
+a VFE domain is still on, or power them off on different CPUs at once.
+That is a candidate cause of the rare "camss_top_gdsc status stuck at
+'on'" warning from gdsc_toggle_logic() seen on a Moto G8 Plus with
+CAMSS loaded and the camera idle. The next attempt succeeds, but genpd's
+idea of the state and the hardware's would be out of step. Nothing
+downstream confirms or contradicts the nesting on sm6125 (the vendor
+trinket-gdsc.dtsi lists the four as separate regulators).
+
+The other camera clock drivers describe the nesting with .parent, so
+genpd turns the parent on before a child and off only after it:
+mmcc-msm8998.c and mmcc-sdm660.c set .parent = &camss_top_gdsc.pd on
+their VFE GDSCs. Do the same here for camss_vfe0_gdsc, camss_vfe1_gdsc
+and cam_cpp_gdsc. camss_top_gdsc has to be defined before them to be
+referenced, so move it up; the gdsc_desc table is unchanged.
+
+Not tested on hardware.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/clk/qcom/gcc-sm6125.c | 19 +++++++++++--------
+ 1 file changed, 11 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/clk/qcom/gcc-sm6125.c b/drivers/clk/qcom/gcc-sm6125.c
+index 514dc8db2..da9488e4f 100644
+--- a/drivers/clk/qcom/gcc-sm6125.c
++++ b/drivers/clk/qcom/gcc-sm6125.c
+@@ -3781,11 +3781,20 @@ static struct gdsc ufs_phy_gdsc = {
+ 	.pwrsts = PWRSTS_OFF_ON,
+ };
+ 
++static struct gdsc camss_top_gdsc = {
++	.gdscr = 0x5607c,
++	.pd = {
++		.name = "camss_top_gdsc",
++	},
++	.pwrsts = PWRSTS_OFF_ON,
++};
++
+ static struct gdsc camss_vfe0_gdsc = {
+ 	.gdscr = 0x54004,
+ 	.pd = {
+ 		.name = "camss_vfe0_gdsc",
+ 	},
++	.parent = &camss_top_gdsc.pd,
+ 	.pwrsts = PWRSTS_OFF_ON,
+ };
+ 
+@@ -3794,14 +3803,7 @@ static struct gdsc camss_vfe1_gdsc = {
+ 	.pd = {
+ 		.name = "camss_vfe1_gdsc",
+ 	},
+-	.pwrsts = PWRSTS_OFF_ON,
+-};
+-
+-static struct gdsc camss_top_gdsc = {
+-	.gdscr = 0x5607c,
+-	.pd = {
+-		.name = "camss_top_gdsc",
+-	},
++	.parent = &camss_top_gdsc.pd,
+ 	.pwrsts = PWRSTS_OFF_ON,
+ };
+ 
+@@ -3810,6 +3812,7 @@ static struct gdsc cam_cpp_gdsc = {
+ 	.pd = {
+ 		.name = "cam_cpp_gdsc",
+ 	},
++	.parent = &camss_top_gdsc.pd,
+ 	.pwrsts = PWRSTS_OFF_ON,
+ };
+ 
+-- 
+2.53.0
+

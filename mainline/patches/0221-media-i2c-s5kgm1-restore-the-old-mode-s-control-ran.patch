@@ -1,0 +1,39 @@
+From 797e309b8f208bc54f13f0efa681b69a5064b67b Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 06:38:28 +0000
+Subject: [PATCH] media: i2c: s5kgm1: restore the old mode's control ranges
+ when set_fmt fails
+
+The error path of set_fmt put the old mode back but left the hblank, vblank
+and exposure ranges that s5kgm1_update_controls() had already changed for
+the new mode, so mode and ranges disagreed (open point from the #347 review
+of 0206). Run the update for the old mode again, ignoring its error. A
+modify_range failure is unlikely in practice, so this is for consistency.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ drivers/media/i2c/s5kgm1.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/i2c/s5kgm1.c b/drivers/media/i2c/s5kgm1.c
+index 240fcf78e..3f95b9154 100644
+--- a/drivers/media/i2c/s5kgm1.c
++++ b/drivers/media/i2c/s5kgm1.c
+@@ -462,8 +462,13 @@ static int s5kgm1_set_fmt(struct v4l2_subdev *sd,
+ 
+ 			ret = s5kgm1_update_controls(s5kgm1, mode);
+ 			if (ret) {
+-				/* Don't leave the mode and the ranges apart */
++				/*
++				 * Don't leave the mode and the ranges apart:
++				 * put the old mode's ranges back too. This
++				 * can fail the same way, so ignore its error.
++				 */
+ 				s5kgm1->mode = old_mode;
++				s5kgm1_update_controls(s5kgm1, old_mode);
+ 				return ret;
+ 			}
+ 		}
+-- 
+2.53.0
+

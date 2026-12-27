@@ -1,0 +1,79 @@
+From 81cb9b7d48a1a4b5f41482f0960b81263373e5ee Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 19:32:25 +0000
+Subject: [PATCH] ASoC: dt-bindings: qcom,wcd937x-sdw: allow any host port in
+ tx-port-mapping
+
+The four qcom,tx-port-mapping cells are indexed by the WCD937x's own TX
+ports (ADC1, ADC2/3, DMIC0-3+MBHC, DMIC4-7), but each value is a port
+number on the SoC's SoundWire master. wcd937x_probe() reads them into
+sdw_slave.m_port_map[1..4], and qcom_swrm_stream_alloc_ports() uses the
+value directly as the master port:
+
+	m_port = slave->m_port_map[p_rt->num];
+	if (m_port)
+		pn = m_port;
+	...
+	if (pn >= maxport)
+		return -EBUSY;
+
+with maxport = ctrl->nports, the master's data-out plus data-in port
+count from SWRM_COMP_PARAMS (capped by SDW_MAX_PORTS). The port's
+transport parameters come from pconfig[m_port], one entry per master
+port. So the valid values depend on the master, not on the codec: the
+enum [1, 2, 3, 4] only fits SoCs whose TX master has four data-in ports
+after port 1, like the SM8250 example.
+
+The SM6125 TX SoundWire master has 1 data-out and 6 data-in ports, and
+the WCD9370's ADC1, ADC2/3, DMIC0-3+MBHC and DMIC4-7 ports sit on master
+ports 2, 3, 4 and 5 there, which makes the Motorola Moto G8 Plus DT
+(<2 3 4 5>) fail dtbs_check with "5 is not one of [1, 2, 3, 4]".
+
+Allow 1-14, the master port numbers qcom_swrm_stream_alloc_ports()
+accepts, the same way qcom,wcd938x-sdw.yaml and qcom,wcd939x-sdw.yaml
+leave the values free (wcd938x's own example is <2 3 4 5>), and
+document the SM6125 mapping.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/sound/qcom,wcd937x-sdw.yaml           | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/sound/qcom,wcd937x-sdw.yaml b/Documentation/devicetree/bindings/sound/qcom,wcd937x-sdw.yaml
+index c8543f9..24f3c97 100644
+--- a/Documentation/devicetree/bindings/sound/qcom,wcd937x-sdw.yaml
++++ b/Documentation/devicetree/bindings/sound/qcom,wcd937x-sdw.yaml
+@@ -26,18 +26,28 @@ properties:
+       Specifies static port mapping between device and host tx ports.
+       In the order of the device port index which are adc1_port, adc23_port,
+       dmic03_mbhc_port, dmic46_port.
+-      Supports maximum 4 tx soundwire ports.
++      Supports maximum 4 tx soundwire ports. Each value is a host (master)
++      port number, so its range depends on how many data ports the SoC's
++      TX SoundWire master has, e.g. on SM8250:
+ 
+       WCD9370 TX Port 1 (ADC1)               <=> SWR2 Port 2
+       WCD9370 TX Port 2 (ADC2, 3)            <=> SWR2 Port 2
+       WCD9370 TX Port 3 (DMIC0,1,2,3 & MBHC) <=> SWR2 Port 3
+       WCD9370 TX Port 4 (DMIC4,5,6,7)        <=> SWR2 Port 4
+ 
++      and on SM6125, whose TX master has 1 data-out and 6 data-in ports:
++
++      WCD9370 TX Port 1 (ADC1)               <=> SWR1 Port 2
++      WCD9370 TX Port 2 (ADC2, 3)            <=> SWR1 Port 3
++      WCD9370 TX Port 3 (DMIC0,1,2,3 & MBHC) <=> SWR1 Port 4
++      WCD9370 TX Port 4 (DMIC4,5,6,7)        <=> SWR1 Port 5
++
+     $ref: /schemas/types.yaml#/definitions/uint32-array
+     minItems: 4
+     maxItems: 4
+     items:
+-      enum: [1, 2, 3, 4]
++      minimum: 1
++      maximum: 14
+ 
+   qcom,rx-port-mapping:
+     description: |
+-- 
+2.53.0
+

@@ -110,7 +110,7 @@ index 3549d3f14..deadf960e 100644
  struct q6voice_session *q6cvp_session_create(enum q6voice_path_type path,
  					     u16 tx_port, u16 rx_port)
  {
-@@ -114,6 +187,111 @@ struct q6voice_session *q6cvp_session_create(enum q6voice_path_type path,
+@@ -114,6 +187,113 @@ struct q6voice_session *q6cvp_session_create(enum q6voice_path_type path,
  }
  EXPORT_SYMBOL_GPL(q6cvp_session_create);
  
@@ -145,7 +145,8 @@ index 3549d3f14..deadf960e 100644
 +{
 +	struct vss_icommon_cmd_set_param_v2_cmd cmd;
 +
-+	cmd.hdr.pkt_size = offsetof(struct vss_icommon_cmd_set_param_v2_cmd, param_data.channel_info)
++	cmd.hdr.pkt_size = offsetof(struct vss_icommon_cmd_set_param_v2_cmd,
++				    param_data.channel_info)
 +			 + sizeof(struct vss_param_vocproc_dev_channel_info);
 +	cmd.hdr.opcode = VSS_ICOMMON_CMD_SET_PARAM_V2;
 +
@@ -177,7 +178,8 @@ index 3549d3f14..deadf960e 100644
 +{
 +	struct vss_icommon_cmd_set_param_v2_cmd cmd;
 +
-+	cmd.hdr.pkt_size = offsetof(struct vss_icommon_cmd_set_param_v2_cmd, param_data.media_format_info)
++	cmd.hdr.pkt_size = offsetof(struct vss_icommon_cmd_set_param_v2_cmd,
++				    param_data.media_format_info)
 +			 + sizeof(struct vss_param_endpoint_media_format_info);
 +	cmd.hdr.opcode = VSS_ICOMMON_CMD_SET_PARAM_V2;
 +

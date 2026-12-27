@@ -1,0 +1,49 @@
+item                   p74a     p74a    
+boot_completed         PASS     -         <- changed
+    a: sys.boot_completed=1, uptime 122s
+    b: 
+dmesg_clean            PASS     -         <- changed
+    a: no oops/BUG/panic/GPU hang; 0 WARNING lines
+    b: 
+display                PASS     -         <- changed
+    a: 1 DSI connector connected, 1 framework display(s)
+    b: 
+touch                  PASS     -         <- changed
+    a: "FocalTech FT8719 Touchscreen"
+    b: 
+gles                   PASS     -         <- changed
+    a: GLES: freedreno, FD610, OpenGL ES 3.2 Mesa 26.1.0-devel
+    b: 
+wifi                   SKIP     -         <- changed
+    a: no configured network (the check configures none)
+    b: 
+bluetooth_toggle       PASS     -         <- changed
+    a: off and on reached STATE_OFF/STATE_ON
+    b: 
+modem_fw               PASS     -         <- changed
+    a: modem remoteproc running, rmtfs and tqftpserv up
+    b: 
+modem_sim              SKIP     -         <- changed
+    a: no SIM (gsm.sim.state='ABSENT'); radio not checked
+    b: 
+no_mobile_data         PASS     -         <- changed
+    a: no mobile network connected, no address on rmnet_data*
+    b: 
+audio_card             PASS     -         <- changed
+    a: 1 sound card(s), audioserver up
+    b: 
+sensors                PASS     -         <- changed
+    a: 15 sensors listed, all five basic types present
+    b: 
+cameras                PASS     -         <- changed
+    a: 1 camera device(s), expected 1 (persist.vendor.doha.camera.rear='unset')
+    b: 
+selinux_mode           PASS     -         <- changed
+    a: Permissive
+    b: 
+avc_denials            PASS     -         <- changed
+    a: denials: dmesg 17, logcat 26 (Permissive)
+    b: 
+system_server          PASS     -         <- changed
+    a: pid 894 unchanged over 30 s, 0 restart/crash lines in logcat since the check started
+    b: 

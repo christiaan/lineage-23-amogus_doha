@@ -14,15 +14,78 @@ service doha_rtc /vendor/bin/doha_rtc.sh loop
     user root
     disabled
 
+# NFC SKU (#235): not every doha was fitted with the PN553. Kernel patch
+# 0214 creates /dev/nq-nci only when the chip answers at probe; it is built
+# in, as are its I2C, GPIO and pinctrl drivers, so the probe is over before
+# init starts and ueventd's coldboot (done before "on init") made the node.
+# The script reports it in vendor.doha.nfc, and init sets the vendor SKU
+# from that: SystemConfig then reads the NFC feature files from
+# /vendor/etc/permissions/sku_nfc (device.mk). Only init and vendor_init may
+# set ro.boot.product.vendor.sku. Run at "on init", so the property action
+# is queued ahead of late-init's events and runs long before zygote.
+on init
+    exec - nobody nobody -- /vendor/bin/doha_nfc_sku.sh
+
+on property:vendor.doha.nfc=present
+    setprop ro.boot.product.vendor.sku nfc
+
+# Fingerprint sensor vendor (#130, docs/clean-room/fingerprint-mainline.md
+# "Variant ident"): doha_fps_id.sh reads fps_id from the hw partition (read
+# only) and reports fpc, egis or none in vendor.doha.fps_id; init sets the
+# name stock uses, ro.vendor.hw.fps_id, once. No default vendor: "none"
+# starts nothing. Only the property is set here. The module and HAL
+# triggers below are commented out because the image has neither yet: the
+# FPC IRQ/reset module is draft patch 0252 (untested), the HAL is not built.
+# Enable each when its piece lands, and rename the module path to match.
+# A service, not "exec": exec blocks init's main loop until the script
+# exits, so a hung read of the partition would stall the boot at post-fs.
+# The service is killed after 20 s (timeout_period) and then reports
+# nothing: the property stays unset, which is the same as "none".
+# Nothing needs the property early; the trigger below fires when it is set.
+service doha_fps_id /vendor/bin/doha_fps_id.sh
+    user root
+    oneshot
+    disabled
+    timeout_period 20
+
+on post-fs
+    start doha_fps_id
+
+on property:vendor.doha.fps_id=*
+    setprop ro.vendor.hw.fps_id ${vendor.doha.fps_id}
+
+#on property:ro.vendor.hw.fps_id=fpc
+#    insmod /vendor/lib/modules/fpc1020_tee.ko
+#    start vendor.fps_hal
+#on property:ro.vendor.hw.fps_id=egis
+#    # no Egis module or HAL yet
+#    start vendor.fps_hal
+
+# Battery level across reboots (#302): the coulomb counter's level is
+# saved on shutdown and given back to the driver at post-fs-data, which
+# takes it only if it is recent and fits the voltage (doha_battery.sh).
+# Own domain doha_battery: cc_saved, the RTC's sysfs files and its own
+# directory.
 on post-fs-data
     mkdir /data/vendor/doha 0700 root root
+    # NXP NFC HAL config state (#235)
+    mkdir /data/vendor/nfc 0770 nfc nfc
+    # /data/nfc (and /data/nfc/param) come from the stock init.rc (system
+    # init, "mkdir /data/nfc 0770 nfc nfc encryption=Require"). Don't repeat
+    # it here: vendor_init can't open the encrypted dir (avc read on
+    # system_data_file) and the failed encryption step makes init try to
+    # reboot into recovery (p1223i-1). Its label is in
+    # sepolicy/system_ext/private/file_contexts (#235).
     exec - root root -- /vendor/bin/doha_rtc.sh restore
     start doha_rtc
+    mkdir /data/vendor/doha_battery 0700 root root
+    exec - root root -- /vendor/bin/doha_battery.sh restore
 
 on shutdown
     # stop the loop first so it can't write at the same time
     stop doha_rtc
     exec - root root -- /vendor/bin/doha_rtc.sh save
+    exec - root root -- /vendor/bin/doha_battery.sh save
 
 # Hardware watchdog (docs/mainline/WATCHDOG.md): AOSP's watchdogd pings it
 # every 5 s; 30 s (5 + 25) without a ping resets the phone, so a complete
@@ -40,6 +103,13 @@ service watchdogd /system/bin/watchdogd 5 25
 
 on init
     start watchdogd
+
+# #252: CONFIG_DETECT_HUNG_TASK reports tasks blocked for 60 s (stacks into
+# pstore, no panic), but AOSP's init.rc turns it off with
+# "write /proc/sys/kernel/hung_task_timeout_secs 0" on init. Vendor rc files
+# are parsed after init.rc, so this runs after it and turns it back on.
+on init
+    write /proc/sys/kernel/hung_task_timeout_secs 60
 
 on init
     # USB gadget for adb through ConfigFS (AOSP init.usb.configfs.rc does
@@ -62,6 +132,12 @@ on init
     mkdir /config/usb_gadget/g1/functions/ffs.mtp
     mkdir /config/usb_gadget/g1/functions/ffs.ptp
     mkdir /config/usb_gadget/g1/functions/ncm.gs6
+    # Settings offers MIDI because device.mk declares software.midi; without
+    # the function AOSP's symlink fails and USB is left with no function.
+    mkdir /config/usb_gadget/g1/functions/midi.gs5
+    # ncm%d (first netdev: ncm0), not the default usb%d: usb\d is Tethering's USB regex and wins over
+    # config_tether_ncm_regexs (DohaTetheringOverlay, #254). gether_set_ifname() wants exactly one %d: plain "ncm0" gives EINVAL (p1222d).
+    write /config/usb_gadget/g1/functions/ncm.gs6/ifname ncm%d
     mkdir /config/usb_gadget/g1/configs/b.1 0770 shell shell
     mkdir /config/usb_gadget/g1/configs/b.1/strings/0x409 0770 shell shell
     write /config/usb_gadget/g1/configs/b.1/MaxPower 500
@@ -223,6 +299,23 @@ on property:vendor.doha.usb.bound=ncm
 on property:vendor.doha.usb.bound=ncm,adb
     setprop sys.usb.state ncm,adb
 
+# USB watchdog for mainline/android/usb-host-check.sh (#254, backlog 767b):
+# puts the USB functions back if the host's heartbeat stops (inputs and
+# output in vendor.doha.usb_wd.*, see the script). Root starts it over adb
+# with `setprop ctl.start doha_usb_wd`. An init service so that it has its
+# own cgroup: as a setsid child of the adb shell it sat in adbd's, which init
+# kills on `ctl.restart adbd`. Nothing starts it on its own. User root only
+# for /dev/kmsg (the kernel's 0644 root, no ueventd entry), like
+# doha_usb_bind; beyond that the doha_usb_wd domain allows only properties.
+# The empty `capabilities` drops every Linux capability: root's DAC owner
+# access to /dev/kmsg (0644 root) needs none.
+service doha_usb_wd /vendor/bin/doha_usb_wd.sh
+    user root
+    group root
+    capabilities
+    oneshot
+    disabled
+
 on fs
     mount_all --early
     swapon_all /vendor/etc/fstab.doha
@@ -236,3 +329,67 @@ on post-fs-data
     mkdir /data/vendor/wifi 0770 wifi wifi
     mkdir /data/vendor/wifi/wpa 0770 wifi wifi
     mkdir /data/vendor/wifi/wpa/sockets 0770 wifi wifi
+
+# Slot B marked successful at each boot (#252, SLOT-SWITCH-252.md 10.6; the
+# owner's decision of 2026-12-25 for the 3-day trial, #87 line 8). abl takes
+# one of a slot's 7 tries per normal start until the slot is marked
+# successful, so without a mark the 8th start of the installed mainline falls
+# back to LineageOS on slot A. Android's own path makes the mark: at boot
+# completion ActivityManagerService calls vold's commitChanges, which calls
+# the qti boot HAL's markBootSuccessful (hardware/qcom-caf/bootctrl,
+# libboot_control_qti.cpp). That HAL finds the partitions only under
+# /dev/block/bootdevice/by-name, which the 4.14 product linked in
+# init.target.rc and mainline lacks: without the link it writes nothing and
+# still reports success. So link it to the eMMC controller's directory that
+# holds by-name/ (androidboot.boot_devices in BoardConfig.mk), but only
+#  - on slot _b: the HAL marks the slot named by ro.boot.slot_suffix;
+#  - without the bring-up timer (androidboot.doha.timeout): a timer image is
+#    a lease test that relies on abl's count (sections 2 and 8);
+#  - from post-fs-data until the boot has completed. Not earlier: vold
+#    decides at /data's mount (mount_all --late) whether to checkpoint /data,
+#    and with the link an unmarked B would start f2fs checkpointing
+#    (checkpoint=fs), never tried on mainline; without the link at that
+#    moment it finds no slot and skips it. Not later: commitChanges returns
+#    before sys.boot_completed=1 is set (ActivityManagerService
+#    finishBooting), and after it nothing else should write slot bits
+#    (bootctl, update_engine, doha_slot.sh refuses while a link exists).
+# What the HAL then writes: bit 0x40 (successful) into byte 6 of the _b entry
+# of every A/B pair of its list that this eMMC has (26 on doha), in both GPT
+# copies, with the CRCs. Never slot A's entries. A marked B no longer falls
+# back to A by itself: fastboot (Power + Vol-down), then
+# `install-slotb.sh return --go`.
+# vendor.doha.slotb_mark: armed (gates passed), linked, done; a number is
+# the timer's seconds (timer image: no link, no mark); unset on slot _a.
+on early-init && property:ro.boot.slot_suffix=_b
+    setprop vendor.doha.slotb_mark ${ro.boot.doha.timeout:-armed}
+
+on post-fs-data && property:vendor.doha.slotb_mark=armed
+    symlink /dev/block/platform/soc@0/4744000.mmc /dev/block/bootdevice
+    setprop vendor.doha.slotb_mark linked
+
+on property:sys.boot_completed=1 && property:vendor.doha.slotb_mark=linked
+    rm /dev/block/bootdevice
+    setprop vendor.doha.slotb_mark done
+
+# Deep sleep by default (#232, #252). The three gates of kernel patches
+# 0178, 0180 and 0181 are module parameters that default to off; a phone that
+# is carried must reach the SoC's deepest idle state on its own, so init
+# turns them on once the boot has completed (not earlier: no sleeping while
+# the boot is still starting services). The values are the ones that gave
+# deep sleep on hardware (#232 comment 21629): system_sleep=2 lets the CPU
+# domains and the system domain go to the sleep state. The two safety nets are off (0): no
+# MPM wake timer (wake_limit_s), no PMIC watchdog in suspend
+# (keep_in_suspend); docs/mainline/SLEEP.md says how to turn them on again.
+# Off: "setprop persist.vendor.doha.deepsleep 0" (root, survives reboots; the
+# second trigger writes the defaults back at once). Test runs set single
+# gates at run time with deepsleep-check.sh set; that is not undone until
+# the next boot.
+on property:sys.boot_completed=1 && property:persist.vendor.doha.deepsleep=1
+    write /sys/module/pm8916_wdt/parameters/keep_in_suspend 0
+    write /sys/module/irq_qcom_mpm/parameters/wake_limit_s 0
+    write /sys/module/cpuidle_psci_domain/parameters/system_sleep 2
+
+on property:persist.vendor.doha.deepsleep=0
+    write /sys/module/cpuidle_psci_domain/parameters/system_sleep 0
+    write /sys/module/irq_qcom_mpm/parameters/wake_limit_s 0
+    write /sys/module/pm8916_wdt/parameters/keep_in_suspend 0

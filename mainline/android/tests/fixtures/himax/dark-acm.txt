@@ -1,0 +1,10 @@
+6,0,0,-;Booting Linux on physical CPU 0x0000000000 [0x51df805e]
+5,1,0,-;Linux version 6.18.0-doha (selftest fixture)
+6,230,60100,-;doha-variant: DS HX83112A panel and touchscreen, from /chosen/mmi,panel_name "dsi_hx83112a_ds_vid_display"
+6,373,682569,-;[drm] Initialized msm 1.13.0 for 5900000.gpu on minor 0
+4,380,800000,-;panel-motorola-doha-hx83112a 5e94000.dsi.0: Panel not on after init, power mode 0x08
+6,395,990000,-;input: Himax HX83112A Touchscreen as /devices/platform/soc@0/4ac0000.geniqup/4a88000.spi/spi_master/spi2/spi2.0/input/input2
+3,396,995000,-;himax-hx83112a spi2.0: failed to load ds_Himax_firmware.bin: -2
+14,400,1000000,-;doha5: init: report in 20 s, reboot in 180 s
+14,411,21175486,-;doha5: doha6: touch: reading /dev/input/event2, touch the screen
+14,700,180000000,-;doha5: init: rebooting

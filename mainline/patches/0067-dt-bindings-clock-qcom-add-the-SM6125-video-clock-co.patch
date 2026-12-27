@@ -9,7 +9,7 @@ qcom,videocc-trinket), which mainline lacks; Venus needs its clocks and
 GDSCs. Same register layout as QCS615's, so the binding follows that
 one, plus the CX power domain and its OPP as for the SM6125 dispcc.
 
-Link: Forgejo christiaan/doha_android#223
+Forgejo: christiaan/doha_android#223
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .../bindings/clock/qcom,sm6125-videocc.yaml   | 64 +++++++++++++++++++

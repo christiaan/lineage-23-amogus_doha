@@ -4,8 +4,8 @@ Date: Thu, 17 Dec 2026 19:17:35 +0000
 Subject: [PATCH] media: qcom: camss: vfe: send frame sync events
 
 libcamera applies exposure and gain at the start of a frame, and knows from
-that which values each frame was made with. It needs V4L2_EVENT_FRAME_SYNC for
-it. Without the event it writes new values at any moment in a frame and
+that which values each frame was made with. It needs V4L2_EVENT_FRAME_SYNC
+for it. Without the event it writes new values at any moment in a frame and
 matches them to the wrong one, which can make the automatic exposure swing.
 
 The start of frame interrupt is already enabled and handled in the first

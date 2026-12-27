@@ -1,0 +1,63 @@
+From 57534e90b8f788003ee78a7237dc1f65a7a7ecbf Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 19:34:27 +0000
+Subject: [PATCH] Input: aw8695 - use usleep_range() for the reset and
+ soft-reset waits
+
+checkpatch (doha_android #258, #234) flags the four msleep(1)/msleep(2)
+in aw8695_hw_init(): msleep() below 20 ms can sleep up to 20 ms. They
+are the chip reset pulse (1 ms), the wake wait after reset (2 ms), the
+retry wait after a failed chip id read (2 ms) and the wait after the
+soft reset write (1 ms).
+
+All four have a bound in Motorola's 4.14 driver
+(drivers/misc/awinic/aw8695/aw8695.c, branch lts): aw8695_hw_reset()
+holds RESET low for 1 ms and waits 2 ms after raising it,
+aw8695_haptic_softreset() waits 1 ms after the 0xAA write to the ID
+register, and AW_READ_CHIPID_RETRY_DELAY is 2 ms. Each site now uses
+usleep_range(min, min + 500) with min the old msleep value in us, so the
+guaranteed minimum is the vendor's and unchanged. The vendor code gives
+no datasheet maximum; the 500 us margin is only to let the hrtimer
+batch wakeups. The sleeps all sit in probe (hw_init), not in the play
+path that 0081, 0082 and 0223 tuned, so playback timing is untouched.
+
+One difference to note: msleep(1) and msleep(2) really slept one to two
+jiffies or more, so the real waits get shorter (to the vendor minimum).
+That is why this needs an image test: probe must still read the chip id
+at the first try and a short (<= 1 s) vibration must still play.
+
+Refs #234, Refs #258
+---
+ drivers/input/misc/aw8695.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/input/misc/aw8695.c b/drivers/input/misc/aw8695.c
+index ae9666b..1958393 100644
+--- a/drivers/input/misc/aw8695.c
++++ b/drivers/input/misc/aw8695.c
+@@ -396,13 +396,13 @@ static int aw8695_hw_init(struct aw8695 *h)
+ 
+ 	for (i = 0; i < 5; i++) {
+ 		gpiod_set_value_cansleep(h->reset_gpio, 1);
+-		msleep(1);
++		usleep_range(1000, 1500);
+ 		gpiod_set_value_cansleep(h->reset_gpio, 0);
+-		msleep(2);
++		usleep_range(2000, 2500);
+ 		if (!regmap_read(h->regmap, AW8695_ID, &id) &&
+ 		    (id == AW8695_CHIPID_AW8695 || id == AW8695_CHIPID_AW8697))
+ 			break;
+-		msleep(2);
++		usleep_range(2000, 2500);
+ 	}
+ 	if (i == 5)
+ 		return dev_err_probe(h->dev, -ENODEV, "unknown chip id 0x%x\n", id);
+@@ -410,7 +410,7 @@ static int aw8695_hw_init(struct aw8695 *h)
+ 	err = regmap_write(h->regmap, AW8695_ID, AW8695_ID_SOFTRESET);
+ 	if (err)
+ 		return err;
+-	msleep(1);
++	usleep_range(1000, 1500);
+ 
+ 	/* No interrupt line is used: mask everything */
+ 	err = regmap_write(h->regmap, AW8695_SYSINTM, AW8695_SYSINTM_ALL_OFF);

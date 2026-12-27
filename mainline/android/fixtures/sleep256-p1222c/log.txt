@@ -1,0 +1,16 @@
+18:13:23 start (wifi): alarm 19:58, screen mWakefulness=Asleep, adb stays on, battery level 92 status 3 ac false usb false
+18:36:56 usb state adb, udc not attached
+18:48:09 awake: suspends 7 boottime 2543 monotonic 400 irq 104
+19:00:03 awake: suspends 9 boottime 3258 monotonic 405 irq 104
+19:06:31 awake: suspends 11 boottime 3645 monotonic 411 irq 104
+19:12:14 awake: suspends 13 boottime 3988 monotonic 416 irq 104
+19:19:42 awake: suspends 15 boottime 4436 monotonic 421 irq 104
+19:25:43 awake: suspends 17 boottime 4797 monotonic 426 irq 104
+19:36:56 awake: suspends 20 boottime 5471 monotonic 437 irq 104
+19:37:52 awake: suspends 21 boottime 5527 monotonic 442 irq 104
+19:52:16 awake: suspends 23 boottime 6391 monotonic 447 irq 104
+19:55:58 awake: suspends 24 boottime 6612 monotonic 452 irq 104
+19:58:04 awake: suspends 25 boottime 6738 monotonic 458 irq 104
+19:58:04 alarm time reached, boottime 6738 monotonic 458
+19:58:19 battery at end: level 92 status 3 ac false usb false
+19:58:20 done, holding wake lock sleep256 until the host releases it

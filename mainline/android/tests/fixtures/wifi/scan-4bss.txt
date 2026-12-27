@@ -1,0 +1,5 @@
+    BSSID        Frequency      RSSI        Age(sec)     SSID                                  Flags
+  02:00:00:00:00:01       5280            -75(-75)       0.4    NEIGHBOUR-A                       [WPA2-PSK-CCMP][ESS]
+  02:00:00:00:00:02       2437            -76(-76)       0.4    NEIGHBOUR-B                       [WPA2-PSK-CCMP][ESS]
+  02:00:00:00:00:03       2462            -80(-80)       0.4    NEIGHBOUR-C                       [WPA2-PSK-CCMP][ESS]
+  02:00:00:00:00:04       2462            -84(-84)       0.4    NEIGHBOUR-D                       [WPA2-PSK-CCMP][ESS]

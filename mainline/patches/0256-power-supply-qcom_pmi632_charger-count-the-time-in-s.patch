@@ -1,0 +1,178 @@
+From e7cd9655bdc2d4a99cb63b2b43b4f91d678c64c7 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 25 Dec 2026 16:19:14 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: count the time in suspend
+
+The coulomb counter took its time step from ktime_get_ns(), the
+monotonic clock, which stops in suspend, so charge used while the phone
+slept was never counted. In the 2026-12-24 night only 1948 of 36058 s
+were integrated: charge_counter fell by 22 mAh while the cell lost about
+500 mAh, and the level stayed at 99-100 % all night (#302).
+
+Keep the awake part as it was (trapezoid of the S2 average, monotonic
+clock), and take the time in suspend from the boottime clock's lead over
+the monotonic one since the last poll. Count it at the first poll with a
+valid S2 sample after the resume, with that poll's S2 average current,
+not with the awake current from before the suspend: QG keeps filling its
+FIFO in system suspend as long as the current is above the S3 entry
+current, so the mean of the last FIFO (about 80 s) is then mostly sleep
+current. In a hold (QG in S3 below 15 mA, no current reading) the time
+in suspend counts 0 mA; the error is below 15 mA x t, and that is when
+QG takes S3 good OCVs that re-anchor the count. A poll whose S2 sample
+is not ready keeps the time in suspend for the next valid one. Gaps
+under 2 s are counted as awake time. The 30 min hold limit stays on the
+monotonic clock.
+
+A resume after at least 5 min asleep runs the poll at once, before awake
+load fills the FIFO. Shorter sleeps (the 60 s wake cycle seen at night)
+keep the 10 s awake poll period, so the kick adds no work to every wake.
+
+Reads QG and ADC5 only, as before: no register writes, no change to
+charging.
+
+Refs #302, #87
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 54 ++++++++++++++++++++--
+ 1 file changed, 49 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index 9c3f1d661..4339cd2d5 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -346,9 +346,19 @@ static const struct {
+ 
+ /*
+  * Software coulomb counter (#302 step 2). QG has no hardware counter, so
+- * the S2 average current is integrated every CC_PERIOD (trapezoid, time
+- * from the monotonic clock, which stops in suspend: charge used in suspend
+- * is not counted, only corrected by the rest and S3 OCV re-anchors below).
++ * the S2 average current is integrated every CC_PERIOD of awake time
++ * (trapezoid, monotonic clock). Time in suspend (the boottime clock's
++ * lead over the monotonic one since the last poll, if at least
++ * CC_SLEPT_MIN_MS) is counted at the first poll with a valid S2 sample
++ * after it, with that poll's S2 average: QG keeps filling the FIFO in
++ * system suspend while the current is above its S3 entry current, so the
++ * average of the last FIFO is then mostly sleep current, and not the
++ * awake current from before the suspend. In a hold (QG in S3, below
++ * 15 mA) the time in suspend counts 0 mA. A resume after at least
++ * CC_KICK_MS asleep runs the poll at once, before awake load fills the
++ * FIFO; shorter sleeps (the 60 s wake cycle) wait for the next poll.
++ * Until 2026-12-25 the time in suspend was not counted at all: overnight
++ * only 1948 of 36058 s were integrated (#302).
+  * The S2 average is the mean of the last full FIFO (8 entries, about 80 s
+  * on doha) and changes once per FIFO, so the count lags the load by up to
+  * one FIFO period; each average is still integrated for about the length
+@@ -382,6 +392,8 @@ static const struct {
+  */
+ #define CC_PERIOD_MS		10000
+ #define CC_PERIOD		msecs_to_jiffies(CC_PERIOD_MS)
++#define CC_SLEPT_MIN_MS		2000
++#define CC_KICK_MS		(5 * 60 * 1000)
+ #define CC_R_MOHM		150
+ #define CC_REST_UA		20000
+ #define CC_REST_POLLS		30
+@@ -563,6 +575,9 @@ struct pmi632_chg {
+ 	bool cc_started;	/* once: the S7 PON OCV is used only at the first start */
+ 	s64 cc_nah;		/* charge left, nAh */
+ 	s64 cc_last_ns;		/* ktime_get_ns() of the last poll */
++	s64 cc_last_bt_ns;	/* ktime_get_boottime_ns() of the last poll */
++	s64 cc_sleep_ms;	/* time in suspend not counted yet */
++	s64 cc_poll_bt_ns;	/* ktime_get_boottime_ns() of the last poll run, any outcome */
+ 	int cc_last_ua;		/* S2 average current at the last poll */
+ 	int cc_rest;		/* polls in a row at rest */
+ 	int cc_s3_raw;		/* S3 good OCV raw at the last poll, -1: not read yet */
+@@ -1713,6 +1728,7 @@ static void pmi632_cc_start(struct pmi632_chg *chg, int avg_uv, int ua,
+ 	chg->cc_rest = 0;
+ 	chg->cc_hold = false;
+ 	chg->cc_adj_nah = 0;
++	chg->cc_sleep_ms = 0;
+ 	chg->cc_anchor_ns = ktime_get_boottime_ns();
+ 	if (pmi632_qg_read16(chg, QG_S3_GOOD_OCV_V, false, &raw))
+ 		chg->cc_s3_raw = -1;
+@@ -1758,7 +1774,8 @@ static void pmi632_cc_stop(struct pmi632_chg *chg, const char *why)
+  */
+ static void pmi632_cc_update(struct pmi632_chg *chg)
+ {
+-	s64 now = ktime_get_ns(), dt_ms, target;
++	s64 now = ktime_get_ns(), bt = ktime_get_boottime_ns(), dt_ms, slept_ms;
++	s64 target;
+ 	int ua, last_ua, avg_uv = 0, raw, uv, ret, status;
+ 
+ 	if (!chg->qg_na_per_lsb)
+@@ -1817,7 +1834,20 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 
+ count:
+ 	dt_ms = div_s64(now - chg->cc_last_ns, NSEC_PER_MSEC);
++	/* see CC_PERIOD: boottime's lead is the time in suspend */
++	slept_ms = div_s64((bt - chg->cc_last_bt_ns) - (now - chg->cc_last_ns),
++			   NSEC_PER_MSEC);
++	if (slept_ms < CC_SLEPT_MIN_MS) {
++		dt_ms += max_t(s64, slept_ms, 0);
++		slept_ms = 0;
++	}
++	/*
++	 * Added to cc_sleep_ms only where the poll moves the stamps: a stop
++	 * doesn't, and a restart counts the gap from the old stamps again.
++	 * Not ready: the time in suspend waits for a valid S2 sample.
++	 */
+ 	if (ret == -EAGAIN) {
++		chg->cc_sleep_ms += slept_ms;
+ 		ua = chg->cc_last_ua;
+ 		chg->cc_nah += div_s64((s64)ua * min_t(s64, dt_ms, CC_PERIOD_MS),
+ 				       3600);
+@@ -1853,6 +1883,12 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 	}
+ 
+ 	chg->cc_nah += div_s64(((s64)ua + chg->cc_last_ua) * dt_ms, 2 * 3600);
++	/* time in suspend with this poll's S2 average (0 mA in a hold) */
++	chg->cc_sleep_ms += slept_ms;
++	if (chg->cc_sleep_ms) {
++		chg->cc_nah += div_s64((s64)ua * chg->cc_sleep_ms, 3600);
++		chg->cc_sleep_ms = 0;
++	}
+ 	/* a taken saved level, at most one point per poll */
+ 	if (chg->cc_adj_nah) {
+ 		s64 step = clamp_t(s64, chg->cc_adj_nah, -CC_SAVED_STEP_NAH,
+@@ -1912,6 +1948,7 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 	chg->cc_nah = clamp_t(s64, chg->cc_nah, 0, BAT_DESIGN_NAH);
+ stamp:
+ 	chg->cc_last_ns = now;
++	chg->cc_last_bt_ns = bt;
+ 	chg->cc_last_ua = ua;
+ out:
+ 	mutex_unlock(&chg->lock);
+@@ -1922,6 +1959,7 @@ static void pmi632_cc_poll(struct work_struct *work)
+ 	struct pmi632_chg *chg = container_of(work, struct pmi632_chg,
+ 					      cc_work.work);
+ 
++	WRITE_ONCE(chg->cc_poll_bt_ns, ktime_get_boottime_ns());
+ 	pmi632_qg_check(chg);
+ 	pmi632_cc_update(chg);
+ 	queue_delayed_work(system_wq, &chg->cc_work, CC_PERIOD);
+@@ -2460,7 +2498,9 @@ static void pmi632_chg_shutdown(struct platform_device *pdev)
+ /*
+  * After any wake (a plug-in, the watchdog alarm, anything else) run the
+  * monitor now instead of 5 s of awake time later: it pets and arms the
+- * alarm for the next suspend (see WDOG_WAKE_PERIOD_S).
++ * alarm for the next suspend (see WDOG_WAKE_PERIOD_S). After a long sleep
++ * also poll the coulomb counter now, see CC_KICK_MS (no wakeup source:
++ * if the system suspends first, the poll runs at the next resume).
+  */
+ static int pmi632_chg_resume(struct device *dev)
+ {
+@@ -2470,6 +2510,10 @@ static int pmi632_chg_resume(struct device *dev)
+ 		__pm_stay_awake(chg->ws);
+ 		mod_delayed_work(system_wq, &chg->monitor, 0);
+ 	}
++	if (chg->qg_na_per_lsb &&
++	    ktime_get_boottime_ns() - READ_ONCE(chg->cc_poll_bt_ns) >=
++	    (s64)CC_KICK_MS * NSEC_PER_MSEC)
++		mod_delayed_work(system_wq, &chg->cc_work, 0);
+ 	return 0;
+ }
+ 
+-- 
+2.53.0
+

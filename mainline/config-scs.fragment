@@ -1,0 +1,5 @@
+# Opt-in (EXTRA_FRAGMENTS=scs, #364): arm64 Shadow Call Stack. Needs clang
+# (CC_HAVE_SHADOW_CALL_STACK=y with clang 22); x18 is reserved kernel-wide
+# (-ffixed-x18, and -Zfixed-x18 for Rust). Depends on MMU and on
+# DYNAMIC_FTRACE_WITH_* or !FUNCTION_GRAPH_TRACER (FUNCTION_GRAPH is not set).
+CONFIG_SHADOW_CALL_STACK=y

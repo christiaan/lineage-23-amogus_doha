@@ -64,6 +64,11 @@ CONFIG_TMPFS_POSIX_ACL=y
 CONFIG_TMPFS_XATTR=y
 CONFIG_OVERLAY_FS=y
 CONFIG_FUSE_FS=y
+# microSD (#367): vold mounts FAT cards with iocharset=utf8 (the arm64
+# defconfig has only NLS 437/ISO8859-1, so the mount would fail), and
+# exFAT for the larger cards it formats that way.
+CONFIG_NLS_UTF8=y
+CONFIG_EXFAT_FS=y
 CONFIG_FS_ENCRYPTION=y
 CONFIG_FS_ENCRYPTION_ALGS=y
 CONFIG_FS_ENCRYPTION_INLINE_CRYPT=y
@@ -153,6 +158,8 @@ CONFIG_INIT_STACK_ALL_ZERO=y
 # drivers and cost build time; the 6.18 matrix for Android 17 requires none):
 # CONFIG_CFI=y
 # CONFIG_SHADOW_CALL_STACK=y
+# Opt-in test variants: EXTRA_FRAGMENTS="scs" / "scs cfi-permissive" on build.sh
+# (config-scs.fragment, config-cfi-permissive.fragment; docs/mainline/HARDENING.md, #364).
 
 # --- Options from the "not set" list of android-base.config
 CONFIG_DEVMEM=n
@@ -183,6 +190,28 @@ CONFIG_PM_WAKELOCKS=y
 # (Android common kernel only), so nothing else says what woke the phone
 # from s2idle (#256, docs/mainline/SLEEP.md). Off until written to.
 CONFIG_PM_DEBUG=y
+# #232 (p1223g-1 hung inside s2idle with no safety net): a device suspend or
+# resume callback that does not return in 60 s panics (a stack trace is
+# printed after 30 s), and panic=10 (cmdline-doha.txt) reboots; the log is in
+# pstore (console-ramoops, "DPM watchdog"). Covers a hung callback only, not
+# a hang in the s2idle loop itself or a stalled bus. Needs PM_DEBUG, PSTORE
+# (config-doha.fragment) and EXPERT.
+CONFIG_DPM_WATCHDOG=y
+CONFIG_DPM_WATCHDOG_ENABLED=y
+CONFIG_DPM_WATCHDOG_TIMEOUT=60
+CONFIG_DPM_WATCHDOG_WARNING_TIMEOUT=30
+# #252 (two reboots of p1236 hung for good in IPA's shutdown, behind a modem
+# stop that never returned, with nothing naming the wait): khungtaskd prints
+# the stack of every task blocked in D state for 60 s, and with the blocker
+# option the mutex/rwsem owner, into the console and so pstore. Report only,
+# no panic (BOOTPARAM_HUNG_TASK_PANIC is a count of hung tasks; 0 = never):
+# a task in D state for 60 s in normal use (slow storage, a firmware load)
+# must not reset the phone. AOSP's init.rc writes hung_task_timeout_secs 0
+# "on init"; init.doha.rc writes 60 back after it (vendor_init.te).
+CONFIG_DETECT_HUNG_TASK=y
+CONFIG_DEFAULT_HUNG_TASK_TIMEOUT=60
+CONFIG_BOOTPARAM_HUNG_TASK_PANIC=0
+CONFIG_DETECT_HUNG_TASK_BLOCKER=y
 CONFIG_PSI=y
 CONFIG_STATIC_USERMODEHELPER=y
 # GKI pairs it with an empty path: helpers are then turned off cleanly
@@ -317,7 +346,25 @@ CONFIG_NF_SOCKET_IPV6=y
 
 # The battery for the health HAL (#302). Built in, not =m as for the test
 # init: the image ships no modules, and a battery that appears after the HAL
-# started gets no periodic updates. It only reports; switching charging on
-# also needs qcom_pmi632_charger.allow_control=1 on the command line
-# (docs/mainline/PMI632-CHARGER.md).
+# started gets no periodic updates. Charging is on by default (owner,
+# 2026-12-24, #87 line 1; patch 0254): CONTROL_DEFAULT makes allow_control
+# default to 1, since the command line has no room for it, and the driver
+# switches charging on at probe (4.2 V, 500 mA). Off at run time: "off" in
+# charge_control; at boot qcom_pmi632_charger.allow_control=0 or
+# charge_on_boot=0 (docs/mainline/PMI632-CHARGER.md).
 CONFIG_CHARGER_QCOM_PMI632=y
+CONFIG_CHARGER_QCOM_PMI632_CONTROL_DEFAULT=y
+
+# NFC (#235): Android's NXP HAL needs the raw NCI device /dev/nq-nci
+# (patch 0214), not the kernel NCI core. Both drivers would bind the PN553
+# node, so swap nxp-nci (config-doha.fragment, plain Linux images) for it.
+CONFIG_NFC_NXP_NCI_I2C=n
+CONFIG_NFC_NXP_NCI=n
+CONFIG_NFC_NQ_NCI=y
+
+# --- BPF programs that need vmlinux BTF (ANDROID-USERSPACE.md section 31, #87):
+# timeInState (CO-RE) and dmabufIter (iter/dmabuf) fail to load without it.
+# NEEDS IMAGE TEST (untested on phone). BTF needs full DWARF, so REDUCED goes off.
+# fuseMedia needs the Android-only fuse-bpf and cannot be fixed by config.
+CONFIG_DEBUG_INFO_REDUCED=n
+CONFIG_DEBUG_INFO_BTF=y

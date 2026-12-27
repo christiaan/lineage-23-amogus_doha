@@ -9,6 +9,8 @@ init_daemon_domain(doha_sensors_prep)
 
 ### doha-sensors-run and hexagonrpcd, which it starts in its own domain
 allow doha_hexagonrpcd vendor_toolbox_exec:file rx_file_perms;
+# die() tells kmsg
+allow doha_hexagonrpcd kmsg_device:chr_file w_file_perms;
 allow doha_hexagonrpcd doha_hexagonrpcd_exec:file rx_file_perms;
 # the FastRPC node (ioctls, mmap of its buffers) and the tree it serves
 allow doha_hexagonrpcd fastrpc_device:chr_file rw_file_perms;
@@ -27,6 +29,15 @@ allow doha_hexagonrpcd sysfs_remoteproc_adsp:file rw_file_perms;
 
 ### doha-sensors-prep: builds the tree, with the registry from persist
 allow doha_sensors_prep vendor_toolbox_exec:file rx_file_perms;
+# `timeout -s KILL 30 /vendor/bin/sh script` re-runs the script (#232): toybox
+# execs sh and stays in this domain, so execute_no_trans on vendor_shell_exec
+# (p1225-r1: denied for comm="timeout" path="/vendor/bin/sh", exit 126). The
+# script's own commands (log, setprop, cp, ls, find, wc, mv, rm, mkdir) are
+# toybox/toolbox applets, covered above; vendor_shell is no coredomain, so
+# domain.te's neverallow on vendor_shell_exec does not apply.
+allow doha_sensors_prep vendor_shell_exec:file rx_file_perms;
+# fail() tells kmsg
+allow doha_sensors_prep kmsg_device:chr_file w_file_perms;
 allow doha_sensors_prep vendor_data_file:dir search;
 allow doha_sensors_prep doha_sensors_data_file:dir create_dir_perms;
 allow doha_sensors_prep doha_sensors_data_file:{ file lnk_file } create_file_perms;

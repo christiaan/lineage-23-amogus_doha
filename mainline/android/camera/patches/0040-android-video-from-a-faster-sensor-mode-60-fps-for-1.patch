@@ -1,0 +1,318 @@
+From b6cfaa4c12ef2d0edf1a2a52f553907bec36cacd Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 21 Dec 2026 21:03:47 +0000
+Subject: [PATCH] android: video from a faster sensor mode, 60 fps for 1080p
+
+The S5KGM1 rear camera of the Moto G8 Plus has a 1920x1080 mode at 60 fps
+next to its 4000x3000 one at 30 fps (doha_android#347, p347f), but the HAL
+never used it. It makes every processed stream of a set from one picture,
+the full size one unless a large video wants a 1:1 crop, and caps every
+stream at 30 fps. So 1080p video debayered 3992x3000 on the CPU and ran at
+20 fps, and apps were offered no 60 fps.
+
+At start, look for a sensor mode smaller than the full one whose frames are
+shorter (FrameDurationLimits after configuring a stream on it). The simple
+pipeline takes the smallest mode whose processed output holds the stream,
+and that output is the mode less the ISP's border, which libcamera doesn't
+report, so try sizes from the mode's own down by up to 16 pixels.
+
+If there is one, a stream set without a JPEG stream whose streams all fit
+the mode's size is made from the mode's largest processed picture (1916x1080
+here), scaled to each stream. Such YUV stream sizes advertise the mode's
+frame duration, and AE_AVAILABLE_TARGET_FPS_RANGES gets a fixed range at
+its rate ([60, 60]) after the two the request templates use. JPEG sizes and
+sets with a photo keep the full size source and 30 fps.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/android/camera_capabilities.cpp | 150 +++++++++++++++++++++++++++-
+ src/android/camera_capabilities.h   |  12 +++
+ src/android/camera_device.cpp       |  24 ++++-
+ 3 files changed, 179 insertions(+), 7 deletions(-)
+
+diff --git a/src/android/camera_capabilities.cpp b/src/android/camera_capabilities.cpp
+index f3cd74ac..d027211f 100644
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -455,6 +455,23 @@ bool CameraCapabilities::isSupportedStream(int androidFormat, const Size &size)
+ 			   });
+ }
+ 
++bool CameraCapabilities::fitsFastSource(const Size &size) const
++{
++	if (!fastFrameDuration_ || size.width > fastMode_.width ||
++	    size.height > fastMode_.height || !size.height)
++		return false;
++
++	/*
++	 * Only streams of the mode's aspect ratio: the fast mode is a crop of
++	 * the sensor, so a 4:3 stream scaled from it would lose field of view
++	 * that the full size source keeps. Compare width * height ratios in
++	 * integers, within 2%.
++	 */
++	const uint64_t lhs = static_cast<uint64_t>(size.width) * fastMode_.height;
++	const uint64_t rhs = static_cast<uint64_t>(fastMode_.width) * size.height;
++	return (lhs > rhs ? lhs - rhs : rhs - lhs) * 50 <= rhs;
++}
++
+ bool CameraCapabilities::isSupportedThumbnail(int32_t width, int32_t height) const
+ {
+ 	camera_metadata_ro_entry_t entry;
+@@ -516,6 +533,107 @@ CameraCapabilities::initializeRawResolutions(const PixelFormat &pixelFormat)
+ 	return supportedResolutions;
+ }
+ 
++/*
++ * The shortest frame, in nanoseconds, of the camera configured with \a config,
++ * or 0 if it can't be configured as it is or reports no frame durations.
++ */
++int64_t CameraCapabilities::configuredMinFrameDuration(CameraConfiguration *config)
++{
++	if (config->validate() != CameraConfiguration::Valid ||
++	    camera_->configure(config))
++		return 0;
++
++	const ControlInfoMap &controls = camera_->controls();
++	const auto frameDurations = controls.find(&controls::FrameDurationLimits);
++	if (frameDurations == controls.end())
++		return 0;
++
++	return frameDurations->second.min().get<int64_t>() * 1000;
++}
++
++/*
++ * Look for a sensor mode smaller than the full size one that runs faster,
++ * such as a 1080p mode for 60 fps video next to a 30 fps full size mode.
++ *
++ * The pipeline handler picks the smallest sensor mode whose processed output
++ * holds the requested size. The largest processed size of a mode is the
++ * mode's size less the border the interpolation of the ISP needs (below 16
++ * pixels), which libcamera doesn't report. So try sizes from the mode's own
++ * downwards, and keep the first one whose frames are shorter than those of
++ * the full size. Only the largest such mode is used.
++ */
++void CameraCapabilities::initializeFastSource(const Size &maxRes)
++{
++	fastSource_ = {};
++	fastMode_ = {};
++	fastFrameDuration_ = 0;
++
++	std::unique_ptr<CameraConfiguration> rawConfig =
++		camera_->generateConfiguration({ StreamRole::Raw });
++	if (!rawConfig)
++		return;
++
++	std::vector<Size> modes;
++	const StreamFormats &rawFormats = rawConfig->at(0).formats();
++	for (const PixelFormat &format : rawFormats.pixelformats())
++		for (const Size &size : rawFormats.sizes(format))
++			modes.push_back(size);
++	std::sort(modes.begin(), modes.end(), [](const Size &a, const Size &b) {
++		return a.width * a.height > b.width * b.height;
++	});
++	modes.erase(std::unique(modes.begin(), modes.end()), modes.end());
++	if (modes.size() < 2)
++		return;
++
++	std::unique_ptr<CameraConfiguration> config =
++		camera_->generateConfiguration({ StreamRole::Viewfinder });
++	if (!config)
++		return;
++	config->orientation = imageOrientation_;
++	StreamConfiguration &cfg = config->at(0);
++	cfg.pixelFormat = formats::NV12;
++
++	cfg.size = maxRes;
++	const int64_t fullDuration = configuredMinFrameDuration(config.get());
++	if (!fullDuration)
++		return;
++
++	/* The first mode is the full size one. */
++	for (auto mode = modes.begin() + 1; mode != modes.end(); ++mode) {
++		for (unsigned int border = 0; border <= 16; border += 2) {
++			if (border >= mode->width || border >= mode->height)
++				break;
++
++			const std::array<Size, 2> sizes{
++				Size(mode->width - border, mode->height),
++				Size(mode->width - border, mode->height - border),
++			};
++			/* Without a border both are the mode's own size. */
++			for (unsigned int i = 0; i < (border ? 2 : 1); i++) {
++				const Size &size = sizes[i];
++
++				cfg.size = size;
++				int64_t duration = configuredMinFrameDuration(config.get());
++				/* Ignore modes that are barely faster */
++				if (!duration || duration > fullDuration * 9 / 10)
++					continue;
++
++				/* Round as for the stream configurations below */
++				fastFrameDuration_ =
++					1e9 / static_cast<unsigned int>(floor(1e9 / duration + 0.05f));
++				fastSource_ = size;
++				fastMode_ = *mode;
++
++				LOG(HAL, Info)
++					<< "Streams up to " << fastMode_ << " from "
++					<< fastSource_ << " of a faster sensor mode, "
++					<< fastFrameDuration_ << " ns per frame";
++				return;
++			}
++		}
++	}
++}
++
+ /*
+  * Initialize the format conversion map to translate from Android format
+  * identifier to libcamera pixel formats and fill in the list of supported
+@@ -579,6 +697,8 @@ int CameraCapabilities::initializeStreamConfigurations()
+ 	}
+ 	cameraResolutions.push_back(maxRes);
+ 
++	initializeFastSource(maxRes);
++
+ 	/* Remove duplicated entries from the list of supported resolutions. */
+ 	std::sort(cameraResolutions.begin(), cameraResolutions.end());
+ 	auto last = std::unique(cameraResolutions.begin(), cameraResolutions.end());
+@@ -755,8 +875,22 @@ int CameraCapabilities::initializeStreamConfigurations()
+ 			minFrameDuration =
+ 				1e9 / static_cast<unsigned int>(floor(1e9 / minFrameDuration + 0.05f));
+ 
++			/*
++			 * The HAL makes a stream set without a photo whose
++			 * streams all fit the faster sensor mode from that
++			 * mode (CameraDevice::configureStreams()), so such a
++			 * stream runs at the mode's rate. JPEG keeps the full
++			 * size one's below.
++			 */
++			int64_t streamMinFrameDuration = minFrameDuration;
++			if (info.colourEncoding != PixelFormatInfo::ColourEncodingRAW &&
++			    fitsFastSource(res))
++				streamMinFrameDuration = std::min(minFrameDuration,
++								  fastFrameDuration_);
++
+ 			streamConfigurations_.push_back({
+-				res, androidFormat, minFrameDuration, maxFrameDuration,
++				res, androidFormat, streamMinFrameDuration,
++				maxFrameDuration,
+ 			});
+ 
+ 			/*
+@@ -1447,9 +1581,21 @@ int CameraCapabilities::initializeStaticMetadata()
+ 	int32_t minFps = std::ceil(1e9 / maxFrameDuration_);
+ 	/* Apps use this range for the preview: don't let it get any slower */
+ 	minFps = std::max(minFps, std::min(15, maxYUVFps));
+-	int32_t availableAeFpsTarget[] = {
++	std::vector<int32_t> availableAeFpsTarget = {
+ 		minFps, maxYUVFps, maxYUVFps, maxYUVFps,
+ 	};
++	/*
++	 * A faster sensor mode adds a fixed range at its rate, for video. It
++	 * comes last: the request templates take the first two ranges.
++	 */
++	if (fastFrameDuration_) {
++		const int32_t fastFps =
++			static_cast<int32_t>(floor(1e9 / fastFrameDuration_));
++		if (fastFps > maxYUVFps) {
++			availableAeFpsTarget.push_back(fastFps);
++			availableAeFpsTarget.push_back(fastFps);
++		}
++	}
+ 	staticMetadata_->addEntry(ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES,
+ 				  availableAeFpsTarget);
+ 
+diff --git a/src/android/camera_capabilities.h b/src/android/camera_capabilities.h
+index c7c8fd39..768fe808 100644
+--- a/src/android/camera_capabilities.h
++++ b/src/android/camera_capabilities.h
+@@ -42,6 +42,13 @@ public:
+ 	/* The largest processed size, and that of a binned picture */
+ 	const libcamera::Size &maxSize() const { return maxSize_; }
+ 	const libcamera::Size &halfSize() const { return halfSize_; }
++	/*
++	 * A smaller sensor mode that runs faster than the full size one, such
++	 * as 1080p at 60 fps: the processed size to ask libcamera for, and
++	 * whether a stream fits in it. Null and false without such a mode.
++	 */
++	const libcamera::Size &fastSourceSize() const { return fastSource_; }
++	bool fitsFastSource(const libcamera::Size &size) const;
+ 	unsigned int maxJpegBufferSize() const { return maxJpegBufferSize_; }
+ 	/* Is it one of the sizes the static metadata advertises? */
+ 	bool isSupportedStream(int androidFormat, const libcamera::Size &size) const;
+@@ -77,6 +84,8 @@ private:
+ 				 const std::vector<libcamera::Size> &resolutions);
+ 	std::vector<libcamera::Size>
+ 	initializeRawResolutions(const libcamera::PixelFormat &pixelFormat);
++	int64_t configuredMinFrameDuration(libcamera::CameraConfiguration *config);
++	void initializeFastSource(const libcamera::Size &maxRes);
+ 	int initializeStreamConfigurations();
+ 
+ 	int initializeStaticMetadata();
+@@ -86,6 +95,9 @@ private:
+ 	Lens lens_;
+ 	libcamera::Size maxSize_;
+ 	libcamera::Size halfSize_;
++	libcamera::Size fastSource_;
++	libcamera::Size fastMode_;
++	int64_t fastFrameDuration_ = 0;
+ 
+ 	int facing_;
+ 	int orientation_;
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index 5a1ecd32..37a2fc91 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -842,12 +842,19 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
+ 	 *   the largest stream: directly if it is the only stream, else shared in
+ 	 *   a buffer of the HAL. The ISP on the GPU scales the whole view to that
+ 	 *   size instead (doha_android#317); ScalerCrop says which it was.
++	 * - But a set without a photo whose streams all fit a faster sensor mode
++	 *   (CameraCapabilities::fitsFastSource()), such as 1080p video at 60 fps,
++	 *   is made from the largest picture of that mode. Streams up to the
++	 *   mode's size are scaled from it, so the ISP's border costs a few
++	 *   pixels of width. Only streams of the mode's aspect ratio fit: a
++	 *   4:3 stream would be cropped from the 16:9 view, so such a set
++	 *   keeps the full size source and its field of view.
+ 	 */
+ 	fullSource_ = false;
+ 	std::vector<Camera3StreamConfig> merged;
+ 	Camera3StreamConfig source;
+ 	Size largest;
+-	bool bigStill = false, bigStream = false;
++	bool bigStill = false, bigStream = false, allFast = true;
+ 	unsigned int processed = 0;
+ 	const Size full = capabilities_.maxSize();
+ 	const Size half = capabilities_.halfSize();
+@@ -859,9 +866,13 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
+ 
+ 		for (const auto &stream : streamConfig.streams) {
+ 			const bool still = stream.stream == jpegStream;
+-			if (!still)
+-				largest.expandTo(Size(stream.stream->width,
+-						      stream.stream->height));
++			if (!still) {
++				const Size size(stream.stream->width,
++						stream.stream->height);
++				largest.expandTo(size);
++				allFast = allFast &&
++					  capabilities_.fitsFastSource(size);
++			}
+ 			if (needsFullFrame(stream.stream, half))
+ 				(still ? bigStill : bigStream) = true;
+ 			source.streams.push_back(stream);
+@@ -871,7 +882,10 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
+ 
+ 	if (processed) {
+ 		source.config.pixelFormat = formats::NV12;
+-		source.config.size = bigStream && !bigStill ? largest : full;
++		if (!jpegStream && allFast)
++			source.config.size = capabilities_.fastSourceSize();
++		else
++			source.config.size = bigStream && !bigStill ? largest : full;
+ 		fullSource_ = source.config.size == full;
+ 
+ 		const bool direct = processed == 1 && !jpegStream &&
+-- 
+2.53.0
+

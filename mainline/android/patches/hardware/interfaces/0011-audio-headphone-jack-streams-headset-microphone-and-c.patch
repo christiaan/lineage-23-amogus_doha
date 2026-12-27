@@ -1,0 +1,708 @@
+audio: headphone jack: streams, headset microphone and calls (doha_android#224)
+
+Headphones on doha hang on another codec (WCD9370) and another port of the
+ADSP than the speaker, so they have a PCM device of their own, 4
+(MultiMedia4, kernel 0269-0271). The primary module now takes the wired
+devices that the framework connects:
+
+- Headset, headphones and line out play on device 4. Their ports in the
+  policy configuration are templates and must not have an address, so the
+  device number is here. Speaker and headphones together, for a ringtone or
+  an alarm, play on both devices.
+- A stream changes its device while it plays. The framework doesn't put it
+  into standby for a new device, and until now the change waited for the
+  next start(): music would have stayed on the speaker after a plug.
+- The headset's microphone has the PCM device of the built-in one; the mixer
+  selects it, before the capture opens.
+- A cellular call on headphones runs on the ADSP port of the headphones. The
+  voice session takes its ports when it starts, so a plug, an unplug or the
+  speaker button during a call starts it again: a gap, not a new call. The
+  headset's microphone is used only with a headset; headphones without one
+  leave the built-in microphone.
+- The volume keys of such a call set the codec's amplifier, 21 dB below 0 dB
+  in 1.5 dB steps. The digital gain in front of it is doha-audio-init's cap
+  and isn't touched. A call enters the headphones at a third at most until
+  their own volume is known, like the earpiece (0010).
+- A call on headphones waits until doha-audio-init has set their path up for
+  this sound card (vendor.doha.audio.hph_card and .hph): after an ADSP
+  restart it would otherwise start silent. Waiting isn't a failed attempt.
+  If the setup failed, or gives no result in 10 s, the call goes to the
+  earpiece with the built-in microphone, or to the speaker if there is no
+  earpiece, and to the headphones once their path works.
+
+Known limits: a recording that runs while a call starts, or the reverse, on
+different microphones shares one capture port, and the later one is silent.
+Without the kernel's jack nothing changes: no such device ever appears.
+
+Not tested on hardware. The changed files pass the compiler with the
+module's own flags (syntax only), and tests/doha-call-audio-hal-selftest.sh
+runs the call part against a mock sound card.
+
+Applies after 0010.
+
+diff --git a/audio/aidl/default/ModulePrimary.cpp b/audio/aidl/default/ModulePrimary.cpp
+index b4aba79..cf57910 100644
+--- a/audio/aidl/default/ModulePrimary.cpp
++++ b/audio/aidl/default/ModulePrimary.cpp
+@@ -34,6 +34,7 @@ using aidl::android::hardware::audio::common::hasMmapFlag;
+ using aidl::android::hardware::audio::common::SinkMetadata;
+ using aidl::android::hardware::audio::common::SourceMetadata;
+ using aidl::android::hardware::audio::core::StreamDescriptor;
++using aidl::android::media::audio::common::AudioDeviceDescription;
+ using aidl::android::media::audio::common::AudioInputFlags;
+ using aidl::android::media::audio::common::AudioIoFlags;
+ using aidl::android::media::audio::common::AudioOffloadInfo;
+@@ -61,6 +62,18 @@ ndk::ScopedAStatus ModulePrimary::setMicMute(bool in_mute) {
+     return Module::setMicMute(in_mute);
+ }
+ 
++ndk::ScopedAStatus ModulePrimary::populateConnectedDevicePort(AudioPort* audioPort,
++                                                              int32_t nextPortId) {
++    // The headphone jack is on the primary card, like the speaker: there is nothing to
++    // ask the device for, and the mix ports have static profiles.
++    if (audioPort->ext.getTag() == AudioPortExt::device &&
++        audioPort->ext.get<AudioPortExt::device>().device.type.connection ==
++                AudioDeviceDescription::CONNECTION_ANALOG) {
++        return ndk::ScopedAStatus::ok();
++    }
++    return Module::populateConnectedDevicePort(audioPort, nextPortId);
++}
++
+ ndk::ScopedAStatus ModulePrimary::calculateBufferSizeFrames(
+         const ::aidl::android::media::audio::common::AudioFormatDescription& format,
+         const ::aidl::android::media::audio::common::AudioIoFlags& flags, int32_t latencyMs,
+diff --git a/audio/aidl/default/include/core-impl/ModulePrimary.h b/audio/aidl/default/include/core-impl/ModulePrimary.h
+index 07c4aa5..d651fd2 100644
+--- a/audio/aidl/default/include/core-impl/ModulePrimary.h
++++ b/audio/aidl/default/include/core-impl/ModulePrimary.h
+@@ -32,6 +32,9 @@ class ModulePrimary final : public Module {
+   protected:
+     ndk::ScopedAStatus getTelephony(std::shared_ptr<ITelephony>* _aidl_return) override;
+     ndk::ScopedAStatus setMicMute(bool in_mute) override;
++    ndk::ScopedAStatus populateConnectedDevicePort(
++            ::aidl::android::media::audio::common::AudioPort* audioPort,
++            int32_t nextPortId) override;
+ 
+     ndk::ScopedAStatus calculateBufferSizeFrames(
+             const ::aidl::android::media::audio::common::AudioFormatDescription& format,
+diff --git a/audio/aidl/default/include/core-impl/StreamPrimary.h b/audio/aidl/default/include/core-impl/StreamPrimary.h
+index 87dcc3b..ce2128b 100644
+--- a/audio/aidl/default/include/core-impl/StreamPrimary.h
++++ b/audio/aidl/default/include/core-impl/StreamPrimary.h
+@@ -62,20 +62,32 @@ class StreamPrimary : public StreamAlsaMonoPipe {
+             primary::PrimaryMixer::kAlsaCard, primary::PrimaryMixer::kAlsaDevice};
+     static constexpr StreamPrimary::AlsaDeviceId kStubDeviceId{
+             primary::PrimaryMixer::kInvalidAlsaCard, primary::PrimaryMixer::kInvalidAlsaDevice};
++    // The headphones' own front end on doha, MultiMedia4. Not in the policy configuration:
++    // the port of a removable device must not have an address.
++    static constexpr StreamPrimary::AlsaDeviceId kWiredDeviceId{primary::PrimaryMixer::kAlsaCard,
++                                                                4};
++
++    // What a stream plays to or records from.
++    struct Route {
++        std::vector<AlsaDeviceId> alsaDeviceIds{kStubDeviceId};
++        bool headsetMic = false;  // else the built-in one, which has the same ALSA device
++        bool isStub() const { return alsaDeviceIds[0] == kStubDeviceId; }
++        bool operator==(const Route&) const = default;
++    };
+ 
+     static AlsaDeviceId getCardAndDeviceId(
+-            const std::vector<::aidl::android::media::audio::common::AudioDevice>& devices);
++            const ::aidl::android::media::audio::common::AudioDevice& device);
+     static bool useStubStream(bool isInput,
+                               const ::aidl::android::media::audio::common::AudioDevice& device);
+ 
+-    bool isStubStreamOnWorker() const { return mCurrAlsaDeviceId == kStubDeviceId; }
++    bool isStubStreamOnWorker() const { return mCurrRoute.isStub(); }
+ 
+     DriverStubImpl mStubDriver;
+     mutable std::mutex mLock;
+-    AlsaDeviceId mAlsaDeviceId GUARDED_BY(mLock) = kStubDeviceId;
++    Route mRoute GUARDED_BY(mLock);
+ 
+     // Used by the worker thread only.
+-    AlsaDeviceId mCurrAlsaDeviceId = kStubDeviceId;
++    Route mCurrRoute;
+ };
+ 
+ class StreamInPrimary final : public StreamIn, public StreamPrimary, public StreamInHwGainHelper {
+diff --git a/audio/aidl/default/primary/DohaCallAudio.cpp b/audio/aidl/default/primary/DohaCallAudio.cpp
+index f7b6f48..8d4a99e 100644
+--- a/audio/aidl/default/primary/DohaCallAudio.cpp
++++ b/audio/aidl/default/primary/DohaCallAudio.cpp
+@@ -53,6 +53,8 @@ constexpr char kWakeLock[] = "doha-call-audio";
+ 
+ constexpr char kDownlinkRoute[] = "PRI_MI2S_RX Voice Mixer VoiceMMode1";
+ constexpr char kUplinkRoute[] = "VoiceMMode1 Capture Mixer TX_CODEC_DMA_TX_3";
++// Only there if the kernel has the headphone jack.
++constexpr char kWiredDownlinkRoute[] = "RX_CODEC_DMA_RX_0 Voice Mixer VoiceMMode1";
+ 
+ // Speaker gain. The amplifier runs without its protection firmware, so
+ // doha-audio-init caps it at analog 10 (10.5 dB) and digital 769 (-6 dB;
+@@ -86,6 +88,20 @@ constexpr char kEarpieceProperty[] = "vendor.doha.callaudio.earpiece_volume";
+ // false keeps calls on the speaker. Read at each mode or device change.
+ constexpr char kEarpieceEnableProperty[] = "vendor.doha.callaudio.earpiece";
+ 
++// Headphones: doha-audio-init sets the path up and caps its digital gain, for calls and
++// everything else. A call's volume is the codec's amplifier behind that, 1.5 dB steps,
++// 20 is 0 dB; outside a call it stays at 20.
++constexpr char kWiredLeftGain[] = "HPHL Volume";
++constexpr char kWiredRightGain[] = "HPHR Volume";
++constexpr int kWiredFull = 20;
++constexpr float kWiredRange = 14;  // 21 dB
++// How that went, and for which card (see cardId()), written in the order card,
++// state. A new card has no headphone path for up to about 4 s. After this time
++// without a result the call goes to the earpiece.
++constexpr char kWiredCardProperty[] = "vendor.doha.audio.hph_card";
++constexpr char kWiredStateProperty[] = "vendor.doha.audio.hph";
++constexpr auto kWiredWait = std::chrono::seconds(10);
++
+ // Volume keys in a call: Android sends index / steps, 1/15 to 15/15, and this is the
+ // digital gain between 0 and 1: 20 dB for the speaker. The earpiece gets 9 dB more,
+ // what its full volume was raised by, so that its lowest steps stay as soft as they
+@@ -97,7 +113,7 @@ constexpr float kEarpieceRange = 232;
+ // sends the earpiece's volume. Until that comes the last one is the speaker's or a
+ // Bluetooth headset's, which is always 1. So a cellular call enters the earpiece at a
+ // third at most. If the volume is the same the framework doesn't send it at all: after
+-// this time the last one holds.
++// this time the last one holds. The headphones are as close to the ear: the same for them.
+ constexpr float kSettleVolume = 1.0f / 3;
+ constexpr auto kSettleTime = std::chrono::milliseconds(500);
+ 
+@@ -149,6 +165,41 @@ bool setMicGain(struct mixer* mixer, bool mute) {
+     return set(mixer, kMicGain, mute ? kMicGainMuted : kMicGainOn);
+ }
+ 
++// The built-in main microphone (WCD9370 ADC1) or the headset's (ADC2), over SoundWire to
++// the TX macro's decimator 0, as in mic-test.sh (#224). The other one goes off: only the
++// ports that are on when the capture starts are used. Powered only while a capture runs,
++// so nobody has to switch it off.
++bool selectMic(struct mixer* m, bool headset) {
++    if (!set(m, "TX DEC0 MUX", "SWR_MIC") || !set(m, "TX_AIF1_CAP Mixer DEC0", 1)) return false;
++    if (headset) {
++        return set(m, "ADC1_MIXER Switch", 0) && set(m, "ADC1 Switch", 0) &&
++               set(m, "TX SMIC MUX0", "SWR_MIC2") && set(m, "ADC2 MUX", "INP2") &&
++               set(m, "ADC2 Switch", 1) && set(m, "ADC2_MIXER Switch", 1) &&
++               set(m, "ADC2 Volume", 8);
++    }
++    return set(m, "ADC2_MIXER Switch", 0) && set(m, "ADC2 Switch", 0) &&
++           set(m, "TX SMIC MUX0", "SWR_MIC0") && set(m, "ADC1 Switch", 1) &&
++           set(m, "ADC1_MIXER Switch", 1) && set(m, "ADC1 Volume", 8);
++}
++
++bool isWired(DohaCallAudio::Output output) {
++    return output == DohaCallAudio::Output::HEADPHONES || output == DohaCallAudio::Output::HEADSET;
++}
++
++bool hasWired(struct mixer* mixer) {
++    return mixer_get_ctl_by_name(mixer, kWiredDownlinkRoute) != nullptr;
++}
++
++enum class WiredPath { READY, NOT_YET, FAILED };
++
++WiredPath wiredPath(uint64_t card) {
++    using ::android::base::GetProperty;
++    if (GetProperty(kWiredCardProperty, "") != std::to_string(card)) return WiredPath::NOT_YET;
++    const std::string state = GetProperty(kWiredStateProperty, "");
++    if (state == "ok") return WiredPath::READY;
++    return state.empty() || state == "busy" ? WiredPath::NOT_YET : WiredPath::FAILED;
++}
++
+ bool hasEarpiece(struct mixer* mixer) {
+     return mixer_get_ctl_by_name(mixer, kEarpieceSwitch) != nullptr &&
+            mixer_get_ctl_by_name(mixer, kSpeakerSwitch) != nullptr;
+@@ -167,10 +218,19 @@ int digitalGain(int full, float range, float volume) {
+     return std::max(full - static_cast<int>(std::lround((1.0f - volume) * range)), 0);
+ }
+ 
++int wiredGain(float volume) {
++    return digitalGain(kWiredFull, kWiredRange, volume);
++}
++
++bool setWiredGain(struct mixer* mixer, int gain) {
++    const bool left = set(mixer, kWiredLeftGain, gain);
++    return set(mixer, kWiredRightGain, gain) && left;
++}
++
+ int speakerGain(float volume) {
+-    return digitalGain(::android::base::GetIntProperty(kDigitalCallProperty, kDigitalCall, 0,
+-                                                       kDigitalCap),
+-                       kSpeakerRange, volume);
++    return digitalGain(
++            ::android::base::GetIntProperty(kDigitalCallProperty, kDigitalCall, 0, kDigitalCap),
++            kSpeakerRange, volume);
+ }
+ 
+ // At most what the kernel allows: it refuses a higher value, and then the call would go
+@@ -240,11 +300,13 @@ void DohaCallAudio::setMode(bool inCall, bool inCommunication) {
+     mCond.notify_one();
+ }
+ 
+-void DohaCallAudio::setEarpiece(bool earpiece) {
++void DohaCallAudio::setOutput(Output output) {
+     std::lock_guard l(mLock);
+-    if (mEarpiece == earpiece) return;
+-    mEarpiece = earpiece;
+-    if (earpiece) mSettleUntil = std::chrono::steady_clock::now() + kSettleTime;
++    if (mOutput == output) return;
++    mOutput = output;
++    if (output != Output::SPEAKER) {
++        mSettleUntil = std::chrono::steady_clock::now() + kSettleTime;
++    }
+     mGeneration++;
+     mCond.notify_one();
+ }
+@@ -273,6 +335,20 @@ bool DohaCallAudio::isMicMuted() {
+     return mMicMute;
+ }
+ 
++void DohaCallAudio::selectRecordingMic(bool headset) {
++    // A call that starts now waits for this and then selects its own.
++    std::lock_guard m(mMicLock);
++    {
++        std::lock_guard l(mLock);
++        if (mInCall) return;
++    }
++    const auto mixer = openMixer();
++    if (mixer == nullptr || !selectMic(mixer.get(), headset)) {
++        LOG(ERROR) << "failed to select the " << (headset ? "headset's" : "built-in")
++                   << " microphone";
++    }
++}
++
+ void DohaCallAudio::run() {
+     // A previous HAL process may have died during a call.
+     stop();
+@@ -282,6 +358,10 @@ void DohaCallAudio::run() {
+     int attempts = 0;
+     int volumeChecks = 0;
+     bool waitingForCard = false;
++    // Since when the headphones' path isn't set up, and of which card.
++    std::chrono::steady_clock::time_point wiredWaitSince;
++    uint64_t wiredWaitCard = 0;
++    bool wiredFellBack = false;
+     bool timedOut = false;
+     std::unique_lock l(mLock);
+     while (true) {
+@@ -289,15 +369,59 @@ void DohaCallAudio::run() {
+         const bool inCall = mInCall;
+         const bool micMute = mMicMute;
+         // Outside a call everything plays on the speaker, whatever the policy says.
+-        bool earpiece = mEarpiece && (mInCall || mInCommunication);
++        bool earpiece = mOutput == Output::EARPIECE && (mInCall || mInCommunication);
++        Output output = mOutput;
+         const auto settleUntil = mSettleUntil;
+-        const bool settling =
+-                inCall && earpiece && std::chrono::steady_clock::now() < settleUntil;
++        const bool settling = inCall && output != Output::SPEAKER &&
++                              std::chrono::steady_clock::now() < settleUntil;
+         float volume = inCall ? mVoiceVolume : 1.0f;
+         if (settling) volume = std::min(volume, kSettleVolume);
+         l.unlock();
+         const bool newVolume = volume != mVolume;
+         mVolume = volume;
++
++        // A call on headphones whose path isn't set up would be silent. (Without a
++        // card it waits anyway.)
++        bool waitingForWired = false;
++        bool fallBack = false;
++        if (const uint64_t card = cardId(); inCall && isWired(output) && card != 0) {
++            const WiredPath path = wiredPath(card);
++            if (path != WiredPath::NOT_YET) {
++                wiredWaitSince = {};
++                fallBack = path == WiredPath::FAILED;
++            } else {
++                const auto now = std::chrono::steady_clock::now();
++                if (wiredWaitSince == std::chrono::steady_clock::time_point() ||
++                    wiredWaitCard != card) {
++                    LOG(INFO) << "the headphones aren't set up yet";
++                    wiredWaitSince = now;
++                    wiredWaitCard = card;
++                }
++                if (now - wiredWaitSince >= kWiredWait) {
++                    fallBack = true;
++                } else if (active && card == mCardId) {
++                    // Stay where the call is until then.
++                    output = isWired(mCallOutput) ? mCallOutput
++                             : mOnEarpiece        ? Output::EARPIECE
++                                                  : Output::SPEAKER;
++                } else {
++                    waitingForWired = true;
++                }
++            }
++        } else {
++            wiredWaitSince = {};
++        }
++        if (fallBack) {
++            if (!wiredFellBack) {
++                LOG(ERROR) << "no headphone path (" << kWiredStateProperty << " is '"
++                           << ::android::base::GetProperty(kWiredStateProperty, "")
++                           << "'), the call goes to the earpiece";
++            }
++            output = Output::EARPIECE;
++        }
++        wiredFellBack = fallBack;
++        if (inCall) earpiece = output == Output::EARPIECE;
++
+         if (earpiece && !::android::base::GetBoolProperty(kEarpieceEnableProperty, true)) {
+             LOG(INFO) << "earpiece turned off by " << kEarpieceEnableProperty
+                       << ", using the speaker";
+@@ -312,6 +436,15 @@ void DohaCallAudio::run() {
+             active = false;
+             attempts = 0;
+         }
++        if (active && inCall && output != mCallOutput &&
++            (isWired(output) || isWired(mCallOutput))) {
++            // Another port of the ADSP, which the session takes only when it starts.
++            LOG(INFO) << "headphones " << (isWired(output) ? "connected" : "gone")
++                      << ", the call audio starts again";
++            stop();
++            active = false;
++            attempts = 0;
++        }
+         if (!inCall) {
+             if (active || waitingForCard || attempts > 0) stop();
+             active = waitingForCard = false;
+@@ -322,10 +455,14 @@ void DohaCallAudio::run() {
+             waitingForCard = true;
+             attempts = 0;
+             retry = true;
++        } else if (!active && attempts < kMaxAttempts && waitingForWired) {
++            // Not an attempt either.
++            waitingForCard = true;
++            retry = true;
+         } else if (!active && attempts < kMaxAttempts) {
+             waitingForCard = false;
+             mCardId = cardId();
+-            active = start(micMute, earpiece);
++            active = start(micMute, earpiece, output);
+             volumeChecks = kVolumeChecks;
+             appliedMute = micMute;
+             if (!active) {
+@@ -433,12 +570,16 @@ void DohaCallAudio::applyVolume(struct mixer* mixer, bool toEarpiece) {
+         const int earpiece = earpieceGain(mixer, mVolume);
+         set(mixer, kEarpieceDigitalGain, earpiece);
+         LOG(INFO) << "call volume " << mVolume << ", earpiece gain " << earpiece;
++    } else if (isWired(mCallOutput)) {
++        const int wired = wiredGain(mVolume);
++        setWiredGain(mixer, wired);
++        LOG(INFO) << "call volume " << mVolume << ", headphone gain " << wired;
+     } else {
+         LOG(INFO) << "call volume " << mVolume << ", speaker gain " << speaker;
+     }
+ }
+ 
+-// doha-audio-init may have set the speaker's gain after start().
++// doha-audio-init may have set the speaker's or the headphones' gain after start().
+ void DohaCallAudio::checkVolume(bool earpiece) {
+     const auto mixer = openMixer();
+     if (mixer == nullptr) return;
+@@ -447,9 +588,16 @@ void DohaCallAudio::checkVolume(bool earpiece) {
+         LOG(INFO) << "the speaker's gain was changed, setting it again";
+         applyVolume(mixer.get(), earpiece);
+     }
++    if (!isWired(mCallOutput)) return;
++    ctl = mixer_get_ctl_by_name(mixer.get(), kWiredLeftGain);
++    if (ctl != nullptr && mixer_ctl_get_value(ctl, 0) != wiredGain(mVolume)) {
++        LOG(INFO) << "the headphones' gain was changed, setting it again";
++        setWiredGain(mixer.get(), wiredGain(mVolume));
++    }
+ }
+ 
+-bool DohaCallAudio::start(bool micMute, bool earpiece) {
++bool DohaCallAudio::start(bool micMute, bool earpiece, Output output) {
++    mCallOutput = output;
+     const auto mixer = openMixer();
+     if (mixer == nullptr) {
+         LOG(ERROR) << "no sound card";
+@@ -465,18 +613,21 @@ bool DohaCallAudio::start(bool micMute, bool earpiece) {
+     // After the speaker's gain, so that a switch to it during the call is safe.
+     if (!applyOutput(m, earpiece)) return false;
+ 
+-    // Main microphone: WCD9370 ADC1 over SoundWire to the TX macro's
+-    // decimator 0, as in mic-test.sh (#224). Powered only while a capture
+-    // runs, so stop() leaves it set.
+-    if (!setMicGain(m, micMute) || !set(m, "TX DEC0 MUX", "SWR_MIC") ||
+-        !set(m, "TX SMIC MUX0", "SWR_MIC0") || !set(m, "TX_AIF1_CAP Mixer DEC0", 1) ||
+-        !set(m, "ADC1 Switch", 1) || !set(m, "ADC1_MIXER Switch", 1) ||
+-        !set(m, "ADC1 Volume", 8)) {
+-        return false;
++    // Headphones without a microphone leave the built-in one.
++    if (!setMicGain(m, micMute)) return false;
++    {
++        std::lock_guard l(mMicLock);
++        if (!selectMic(m, output == Output::HEADSET)) return false;
+     }
+ 
+-    // Before opening: the front end looks up its back end on open.
+-    if (!set(m, kDownlinkRoute, 1) || !set(m, kUplinkRoute, 1)) return false;
++    // Before opening: the front end looks up its back end on open. One downlink only, or
++    // the call would be on the speaker as well.
++    const bool wired = isWired(output);
++    if (wired && !setWiredGain(m, wiredGain(mVolume))) return false;
++    if (wired && !set(m, kDownlinkRoute, 0)) return false;
++    if (!set(m, wired ? kWiredDownlinkRoute : kDownlinkRoute, 1) || !set(m, kUplinkRoute, 1)) {
++        return false;
++    }
+ 
+     if (acquire_wake_lock(PARTIAL_WAKE_LOCK, kWakeLock) < 0) {
+         LOG(WARNING) << "no wake lock, the call goes silent if the phone suspends";
+@@ -492,7 +643,13 @@ bool DohaCallAudio::start(bool micMute, bool earpiece) {
+             return false;
+         }
+     }
+-    LOG(INFO) << "call audio on, speaker gain " << gain << (micMute ? ", microphone muted" : "");
++    if (wired) {
++        LOG(INFO) << "call audio on, " << (output == Output::HEADSET ? "headset" : "headphones")
++                  << ", gain " << wiredGain(mVolume) << (micMute ? ", microphone muted" : "");
++    } else {
++        LOG(INFO) << "call audio on, speaker gain " << gain
++                  << (micMute ? ", microphone muted" : "");
++    }
+     return true;
+ }
+ 
+@@ -505,6 +662,10 @@ void DohaCallAudio::stop() {
+     if (const auto mixer = openMixer(); mixer != nullptr) {
+         set(mixer.get(), kDownlinkRoute, 0);
+         set(mixer.get(), kUplinkRoute, 0);
++        if (hasWired(mixer.get())) {
++            set(mixer.get(), kWiredDownlinkRoute, 0);
++            setWiredGain(mixer.get(), kWiredFull);
++        }
+         setMicGain(mixer.get(), false);
+         // Off the earpiece before the speaker's gain goes up.
+         applyOutput(mixer.get(), false);
+diff --git a/audio/aidl/default/primary/DohaCallAudio.h b/audio/aidl/default/primary/DohaCallAudio.h
+index 42d4eaf..9622478 100644
+--- a/audio/aidl/default/primary/DohaCallAudio.h
++++ b/audio/aidl/default/primary/DohaCallAudio.h
+@@ -48,28 +48,37 @@ namespace aidl::android::hardware::audio::core::primary {
+  * It also selects the earpiece or the speaker amplifier (doha_android#224):
+  * both hang on the same link, and a mixer switch each says which one plays.
+  * Never both, and the earpiece only in a call (cellular or VoIP).
++ *
++ * The headphone jack is on another codec (WCD9370) and another port of the ADSP. Streams
++ * reach it with a PCM device of their own; a cellular call has to be started again on that
++ * port, with the headset's microphone if there is one.
+  */
+ class DohaCallAudio {
+   public:
+     static DohaCallAudio& getInstance();
+ 
++    enum class Output { SPEAKER, EARPIECE, HEADPHONES, HEADSET };
++
+     // Audio mode: a cellular call (IN_CALL), a VoIP call (IN_COMMUNICATION) or neither.
+     void setMode(bool inCall, bool inCommunication);
+     // The device that the framework connected to the output stream.
+-    void setEarpiece(bool earpiece);
++    void setOutput(Output output);
+     // The volume keys of a cellular call, 0 to 1. Applied only during such a call:
+     // a VoIP call's volume is in its samples.
+     void setVoiceVolume(float volume);
+     void setMicMute(bool mute);
+     // As last set, also outside a call: for recordings.
+     bool isMicMuted();
++    // Before a recording opens its PCM, on its own thread. A cellular call keeps the
++    // microphone that it has.
++    void selectRecordingMic(bool headset);
+ 
+   private:
+     DohaCallAudio();
+     [[noreturn]] void run();
+ 
+     // Worker thread only.
+-    bool start(bool micMute, bool earpiece);
++    bool start(bool micMute, bool earpiece, Output output);
+     void stop();
+     bool applyOutput(struct mixer* mixer, bool earpiece);
+     void applyVolume(struct mixer* mixer, bool toEarpiece);
+@@ -80,20 +89,23 @@ class DohaCallAudio {
+     // Guarded by mLock. mGeneration counts the requests.
+     bool mInCall = false;
+     bool mInCommunication = false;
+-    bool mEarpiece = false;
++    Output mOutput = Output::SPEAKER;
+     float mVoiceVolume = 1.0f / 3;  // until the framework sends one
+-    // Until then mVoiceVolume may be another output's: set when a call or the earpiece
+-    // starts, cleared by the next volume.
++    // Until then mVoiceVolume may be another output's: set when a call, the earpiece or
++    // the headphones start, cleared by the next volume.
+     std::chrono::steady_clock::time_point mSettleUntil;
+     bool mMicMute = false;
+     uint32_t mGeneration = 0;
+ 
++    std::mutex mMicLock;  // the microphone's mixer path; before mLock if both
++
+     // Worker thread only.
+     struct pcm* mPlayback = nullptr;
+     struct pcm* mCapture = nullptr;
+-    float mVolume = 1.0f;      // mVoiceVolume in a cellular call, else 1
+-    bool mOnEarpiece = false;  // what was last asked of applyOutput()
+-    int mOutputFailures = 0;   // since it last worked
++    float mVolume = 1.0f;                  // mVoiceVolume in a cellular call, else 1
++    Output mCallOutput = Output::SPEAKER;  // of the last start()
++    bool mOnEarpiece = false;              // what was last asked of applyOutput()
++    int mOutputFailures = 0;               // since it last worked
+     // Sound cards, see cardId(): of the call, and of the last applyOutput().
+     uint64_t mCardId = 0;
+     uint64_t mOutputCardId = 0;
+diff --git a/audio/aidl/default/primary/StreamPrimary.cpp b/audio/aidl/default/primary/StreamPrimary.cpp
+index 3c7f5d9..7ed900b 100644
+--- a/audio/aidl/default/primary/StreamPrimary.cpp
++++ b/audio/aidl/default/primary/StreamPrimary.cpp
+@@ -22,6 +22,8 @@
+ #include <android-base/parseint.h>
+ #include <android-base/properties.h>
+ #include <audio_utils/clock.h>
++#include <algorithm>
++
+ #include <error/Result.h>
+ #include <error/expected_utils.h>
+ 
+@@ -72,20 +74,22 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
+ }
+ 
+ ::android::status_t StreamPrimary::start() {
+-    bool isStub = true, shutdownAlsaStream = false;
++    bool shutdownAlsaStream = false;
+     {
+         std::lock_guard l(mLock);
+-        isStub = mAlsaDeviceId == kStubDeviceId;
+-        shutdownAlsaStream =
+-                mCurrAlsaDeviceId != mAlsaDeviceId && mCurrAlsaDeviceId != kStubDeviceId;
+-        mCurrAlsaDeviceId = mAlsaDeviceId;
++        shutdownAlsaStream = mCurrRoute != mRoute && !mCurrRoute.isStub();
++        mCurrRoute = mRoute;
+     }
+     if (shutdownAlsaStream) {
+         StreamAlsaMonoPipe::shutdown();  // Close currently opened ALSA devices.
+     }
+-    if (isStub) {
++    if (isStubStreamOnWorker()) {
+         return mStubDriver.start();
+     }
++    if (mIsInput) {
++        // Before the capture opens: the codec looks at it then.
++        primary::DohaCallAudio::getInstance().selectRecordingMic(mCurrRoute.headsetMic);
++    }
+     RETURN_STATUS_IF_ERROR(StreamAlsaMonoPipe::start());
+     mStartTimeNs = ::android::uptimeNanos();
+     mFramesSinceStart = 0;
+@@ -95,6 +99,17 @@ StreamPrimary::StreamPrimary(StreamContext* context, const Metadata& metadata)
+ 
+ ::android::status_t StreamPrimary::transfer(void* buffer, size_t frameCount,
+                                             size_t* actualFrameCount, int32_t* latencyMs) {
++    // The framework doesn't put a playing stream into standby for a new device, e.g. when
++    // headphones are plugged in.
++    bool routeChanged;
++    {
++        std::lock_guard l(mLock);
++        routeChanged = mCurrRoute != mRoute;
++    }
++    if (routeChanged) {
++        LOG(INFO) << __func__ << ": the device changed, opening the new one";
++        RETURN_STATUS_IF_ERROR(start());
++    }
+     if (isStubStreamOnWorker()) {
+         return mStubDriver.transfer(buffer, frameCount, actualFrameCount, latencyMs);
+     }
+@@ -150,49 +165,81 @@ void StreamPrimary::shutdown() {
+ 
+ ndk::ScopedAStatus StreamPrimary::setConnectedDevices(const ConnectedDevices& devices) {
+     LOG(DEBUG) << __func__ << ": " << ::android::internal::ToString(devices);
+-    if (devices.size() > 1) {
+-        LOG(ERROR) << __func__ << ": primary stream can only be connected to one device, got: "
+-                   << devices.size();
++    // Several outputs are the speaker and the headphones, for a ringtone or an alarm.
++    if (devices.size() > 1 &&
++        (mIsInput || std::any_of(devices.begin(), devices.end(), [this](const auto& device) {
++             return useStubStream(mIsInput, device);
++         }))) {
++        LOG(ERROR) << __func__ << ": unsupported combination of " << devices.size() << " devices";
+         return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+     }
++    Route route;
++    if (!devices.empty() && !useStubStream(mIsInput, devices[0])) {
++        route.alsaDeviceIds.clear();
++        for (const auto& device : devices) {
++            const AlsaDeviceId id = getCardAndDeviceId(device);
++            if (std::find(route.alsaDeviceIds.begin(), route.alsaDeviceIds.end(), id) ==
++                route.alsaDeviceIds.end()) {
++                route.alsaDeviceIds.push_back(id);
++            }
++        }
++        route.headsetMic = mIsInput && devices[0].type.type == AudioDeviceType::IN_HEADSET;
++    }
+     {
+-        const bool useStubDriver = devices.empty() || useStubStream(mIsInput, devices[0]);
+         std::lock_guard l(mLock);
+-        mAlsaDeviceId = useStubDriver ? kStubDeviceId : getCardAndDeviceId(devices);
++        mRoute = std::move(route);
+     }
+     if (!devices.empty()) {
+         auto streamDataProcessor = getContext().getStreamDataProcessor().lock();
+         if (streamDataProcessor != nullptr) {
+             streamDataProcessor->setAudioDevice(devices[0]);
+         }
+-        // Earpiece and speaker are one PCM, the mixer selects the amplifier.
++        // Earpiece and speaker are one PCM, the mixer selects the amplifier. A call follows
++        // the output, also to the headphones.
+         if (!mIsInput) {
+-            primary::DohaCallAudio::getInstance().setEarpiece(
+-                    devices[0].type.type == AudioDeviceType::OUT_SPEAKER_EARPIECE);
++            using Output = primary::DohaCallAudio::Output;
++            Output output = Output::SPEAKER;
++            for (const auto& device : devices) {
++                if (device.type.connection == AudioDeviceDescription::CONNECTION_ANALOG) {
++                    output = device.type.type == AudioDeviceType::OUT_HEADSET ? Output::HEADSET
++                                                                              : Output::HEADPHONES;
++                } else if (devices.size() == 1 &&
++                           device.type.type == AudioDeviceType::OUT_SPEAKER_EARPIECE) {
++                    output = Output::EARPIECE;
++                }
++            }
++            primary::DohaCallAudio::getInstance().setOutput(output);
+         }
+     }
+     return StreamAlsaMonoPipe::setConnectedDevices(devices);
+ }
+ 
+ std::vector<alsa::DeviceProfile> StreamPrimary::getDeviceProfiles() {
+-    return {alsa::DeviceProfile{.card = mCurrAlsaDeviceId.first,
+-                                .device = mCurrAlsaDeviceId.second,
+-                                .direction = mIsInput ? PCM_IN : PCM_OUT,
+-                                .isExternal = false}};
++    std::vector<alsa::DeviceProfile> profiles;
++    for (const auto& [card, device] : mCurrRoute.alsaDeviceIds) {
++        profiles.push_back(alsa::DeviceProfile{.card = card,
++                                               .device = device,
++                                               .direction = mIsInput ? PCM_IN : PCM_OUT,
++                                               .isExternal = false});
++    }
++    return profiles;
+ }
+ 
+ bool StreamPrimary::isStubStream() {
+     std::lock_guard l(mLock);
+-    return mAlsaDeviceId == kStubDeviceId;
++    return mRoute.isStub();
+ }
+ 
+ // static
+-StreamPrimary::AlsaDeviceId StreamPrimary::getCardAndDeviceId(
+-        const std::vector<AudioDevice>& devices) {
+-    if (devices.empty() || devices[0].address.getTag() != AudioDeviceAddress::id) {
++StreamPrimary::AlsaDeviceId StreamPrimary::getCardAndDeviceId(const AudioDevice& device) {
++    if (device.type.connection == AudioDeviceDescription::CONNECTION_ANALOG &&
++        device.type.type != AudioDeviceType::IN_HEADSET) {
++        return kWiredDeviceId;  // Headset, headphones, line out.
++    }
++    if (device.address.getTag() != AudioDeviceAddress::id) {
+         return kDefaultCardAndDeviceId;
+     }
+-    std::string deviceAddress = devices[0].address.get<AudioDeviceAddress::id>();
++    std::string deviceAddress = device.address.get<AudioDeviceAddress::id>();
+     AlsaDeviceId cardAndDeviceId;
+     if (const size_t suffixPos = deviceAddress.rfind("CARD_");
+         suffixPos == std::string::npos ||

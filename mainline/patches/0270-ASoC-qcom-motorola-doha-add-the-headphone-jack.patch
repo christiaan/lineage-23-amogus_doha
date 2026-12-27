@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 16:19:29 +0000
+Subject: [PATCH] ASoC: qcom: motorola-doha: add the headphone jack
+
+The WCD9370 that records the built-in microphones also drives the headphone
+jack. Add what the card needs for it (doha #224):
+
+ - the back end RX_CODEC_DMA_RX_0, with the SoundWire stream handling that
+   the capture back end has;
+ - the jack: plug, headphones or headset, and buttons, with the keys of the
+   sm8250 and sc8280xp cards, which are also the vendor's. The card works
+   without it if that fails;
+ - limits: the digital and the amplifier's volume can't go above 0 dB,
+   which is where the vendor's mixer path plays, and start at -40 and
+   -30 dB.
+
+The jack pins get no DAPM routes. An unplug would otherwise switch off the
+RX macro's clock under a running stream.
+
+Not tested on hardware (doha #224): only the touched objects and the dtb
+were built (W=1 KCFLAGS=-Werror, p1241k config).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/soc/qcom/motorola-doha.c | 91 +++++++++++++++++++++++++++++++++-
+ 1 file changed, 89 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/qcom/motorola-doha.c b/sound/soc/qcom/motorola-doha.c
+index 28d2fd2fb..931559530 100644
+--- a/sound/soc/qcom/motorola-doha.c
++++ b/sound/soc/qcom/motorola-doha.c
+@@ -26,6 +26,10 @@
+  * the SoundWire stream handling of the sm8250 card. Their bias comes
+  * from the CS48L31 (MICBIAS1A/1B), linked in the device tree's
+  * audio-routing.
++ *
++ * The same WCD9370 has the headphone jack: it plays through the LPASS RX
++ * macro (ADSP port RX_CODEC_DMA_RX_0), records the headset's microphone
++ * through the TX port above, and reports plugs and buttons.
+  */
+ 
+ #include <dt-bindings/sound/qcom,q6afe.h>
+@@ -39,6 +43,7 @@
+ #include <sound/control.h>
+ #include <sound/cs35l41.h>
+ #include <sound/cs48l32.h>
++#include <sound/jack.h>
+ #include <sound/pcm.h>
+ #include <sound/pcm_params.h>
+ #include <sound/soc.h>
+@@ -66,12 +71,39 @@
+ #define DOHA_RCV_DIGITAL_MAX	817	/* 0 dB; 0.125 dB steps */
+ #define DOHA_RCV_DIGITAL_INIT	577	/* -30 dB */
+ 
++/*
++ * Headphone volume, as values of the RX macro's digital controls and the
++ * WCD9370's amplifier controls. The vendor's mixer path plays at 0 dB in both,
++ * which is also the most that makes sense: above it the signal clips. The card
++ * starts 70 dB lower, so that nothing is loud before user space has set it.
++ */
++#define DOHA_HPH_DIGITAL_MAX	84	/* 0 dB; 1 dB steps */
++#define DOHA_HPH_DIGITAL_INIT	44	/* -40 dB */
++#define DOHA_HPH_ANALOG_MAX	20	/* 0 dB; 1.5 dB steps */
++#define DOHA_HPH_ANALOG_INIT	0	/* -30 dB */
++
++static const struct {
++	const char *name;
++	int max;
++	int init;
++} doha_hph_volumes[] = {
++	{ "RX_RX0 Digital Volume", DOHA_HPH_DIGITAL_MAX, DOHA_HPH_DIGITAL_INIT },
++	{ "RX_RX1 Digital Volume", DOHA_HPH_DIGITAL_MAX, DOHA_HPH_DIGITAL_INIT },
++	{ "RX_RX0 Mix Digital Volume", DOHA_HPH_DIGITAL_MAX, DOHA_HPH_DIGITAL_INIT },
++	{ "RX_RX1 Mix Digital Volume", DOHA_HPH_DIGITAL_MAX, DOHA_HPH_DIGITAL_INIT },
++	{ "HPHL Volume", DOHA_HPH_ANALOG_MAX, DOHA_HPH_ANALOG_INIT },
++	{ "HPHR Volume", DOHA_HPH_ANALOG_MAX, DOHA_HPH_ANALOG_INIT },
++};
++
+ struct doha_snd_data {
+ 	struct mutex lock;	/* mi2s_users */
+ 	unsigned int mi2s_users;	/* running primary MI2S RX/TX links */
+ 	bool stream_prepared[AFE_PORT_MAX];	/* SoundWire back ends */
+ 	struct soc_mixer_control rcv_analog;	/* limited copies */
+ 	struct soc_mixer_control rcv_digital;
++	struct soc_mixer_control hph[ARRAY_SIZE(doha_hph_volumes)];
++	struct snd_soc_jack jack;
++	bool jack_setup;
+ };
+ 
+ static const struct snd_soc_pcm_stream doha_amp_params = {
+@@ -226,7 +258,7 @@ static const struct snd_soc_ops doha_mi2s_ops = {
+ 	.shutdown = doha_mi2s_shutdown,
+ };
+ 
+-/* WCD9370 capture: the SoundWire stream runs with the AFE port */
++/* WCD9370: the SoundWire stream runs with the AFE port */
+ static int doha_sdw_prepare(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+@@ -292,6 +324,54 @@ static int doha_limit_volume(struct snd_soc_card *card, const char *name,
+ 	return 0;
+ }
+ 
++/* RX_CODEC_DMA_RX_0 -> RX macro -> WCD9370: quiet until user space sets it */
++static int doha_hph_init(struct snd_soc_pcm_runtime *rtd)
++{
++	struct doha_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(doha_hph_volumes); i++) {
++		ret = doha_limit_volume(rtd->card, doha_hph_volumes[i].name,
++					&data->hph[i], doha_hph_volumes[i].max,
++					doha_hph_volumes[i].init);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++/*
++ * The jack, on the capture link: the codec's interrupts come over that bus.
++ * Without it the speaker and the built-in microphones still work, so don't
++ * fail the card.
++ *
++ * Its "Headphone Jack" and "Mic Jack" pins have no routes on purpose. With
++ * routes, an unplug would switch off the RX macro and its clock under a
++ * running stream, and the ADSP's port would stop taking data; user space
++ * moves the stream back to the speaker itself.
++ */
++static int doha_jack_init(struct snd_soc_pcm_runtime *rtd)
++{
++	struct doha_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++	int ret;
++
++	ret = qcom_snd_wcd_jack_setup(rtd, &data->jack, &data->jack_setup);
++	if (ret)
++		dev_warn(rtd->card->dev, "No headphone jack detection: %d\n", ret);
++
++	return 0;
++}
++
++/* The card also goes away when the ADSP restarts: no reports to it any more */
++static void doha_jack_exit(struct snd_soc_pcm_runtime *rtd)
++{
++	struct doha_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++
++	if (data->jack_setup)
++		qcom_snd_headset_jack_cleanup(rtd);
++}
++
+ static const struct snd_soc_dapm_widget doha_speaker_widgets[] = {
+ 	SND_SOC_DAPM_SPK("Speaker", NULL),
+ };
+@@ -513,8 +593,15 @@ static int doha_platform_probe(struct platform_device *pdev)
+ 		return ret;
+ 
+ 	for_each_card_prelinks(card, i, link) {
+-		if (link->no_pcm && link->id == TX_CODEC_DMA_TX_3) {
++		if (link->no_pcm && (link->id == TX_CODEC_DMA_TX_3 ||
++				     link->id == RX_CODEC_DMA_RX_0)) {
+ 			/* DPCM back end: codec DMA to the WCD9370 */
++			if (link->id == RX_CODEC_DMA_RX_0) {
++				link->init = doha_hph_init;
++			} else {
++				link->init = doha_jack_init;
++				link->exit = doha_jack_exit;
++			}
+ 			link->be_hw_params_fixup = doha_be_hw_params_fixup;
+ 			link->ops = &doha_sdw_ops;
+ 		} else if (link->no_pcm) {
+-- 
+2.53.0
+

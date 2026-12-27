@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 23 Dec 2026 12:00:00 +0000
+Subject: [PATCH] pinctrl: qcom: sm6125: Fix SDC and UFS reset register offsets
+
+The SDC_QDSD and UFS_RESET pin groups were copied from the downstream
+trinket driver, which keeps their ctl_reg as an offset from one 0x400000
+base that starts at TLMM physical 0x400000 (its SOUTH/WEST/EAST tile
+offsets are added on top for the GPIO groups only). Mainline instead maps
+one region per tile (west 0x500000, south 0x900000, east 0xd00000, 4 MiB
+each) and adds ctl_reg to the tile base, so the copied values land in the
+wrong place:
+
+  group      downstream   tile base   correct offset in the tile
+  sdc1_*     0x18d000     WEST        0x8d000  (phys 0x58d000)
+  ufs_reset  0x190000     WEST        0x90000  (phys 0x590000)
+  sdc2_*     0x58b000     SOUTH       0x8b000  (phys 0x98b000)
+
+sdc1 and ufs_reset stay inside the 4 MiB west mapping, so they silently
+read and write another TLMM register block. sdc2 lies 0x18b000 bytes
+past the end of the south mapping: configuring it (sdhci-msm applying
+its pinctrl state) accesses whatever is mapped after the region, and on
+SM6125 faulted in msm_config_group_set() with the TLMM lock held.
+
+Use the offsets relative to their tile.
+
+Fixes: 0c3ae641a27a ("drivers: qcom: pinctrl: Add pinctrl driver for sm6125")
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+---
+ drivers/pinctrl/qcom/pinctrl-sm6125.c | 16 ++++++++--------
+ 1 file changed, 8 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/pinctrl/qcom/pinctrl-sm6125.c b/drivers/pinctrl/qcom/pinctrl-sm6125.c
+index 7447ef9a4..5a9d00734 100644
+--- a/drivers/pinctrl/qcom/pinctrl-sm6125.c
++++ b/drivers/pinctrl/qcom/pinctrl-sm6125.c
+@@ -1208,14 +1208,14 @@ static const struct msm_pingroup sm6125_groups[] = {
+ 	[130] = PINGROUP(130, SOUTH, phase_flag, _, _, _, _, _, _, _, _),
+ 	[131] = PINGROUP(131, SOUTH, phase_flag, _, _, _, _, _, _, _, _),
+ 	[132] = PINGROUP(132, SOUTH, _, _, _, _, _, _, _, _, _),
+-	[133] = UFS_RESET(ufs_reset, 0x190000),
+-	[134] = SDC_QDSD_PINGROUP(sdc1_rclk, WEST, 0x18d000, 15, 0),
+-	[135] = SDC_QDSD_PINGROUP(sdc1_clk, WEST, 0x18d000, 13, 6),
+-	[136] = SDC_QDSD_PINGROUP(sdc1_cmd, WEST, 0x18d000, 11, 3),
+-	[137] = SDC_QDSD_PINGROUP(sdc1_data, WEST, 0x18d000, 9, 0),
+-	[138] = SDC_QDSD_PINGROUP(sdc2_clk, SOUTH, 0x58b000, 14, 6),
+-	[139] = SDC_QDSD_PINGROUP(sdc2_cmd, SOUTH, 0x58b000, 11, 3),
+-	[140] = SDC_QDSD_PINGROUP(sdc2_data, SOUTH, 0x58b000, 9, 0),
++	[133] = UFS_RESET(ufs_reset, 0x90000),
++	[134] = SDC_QDSD_PINGROUP(sdc1_rclk, WEST, 0x8d000, 15, 0),
++	[135] = SDC_QDSD_PINGROUP(sdc1_clk, WEST, 0x8d000, 13, 6),
++	[136] = SDC_QDSD_PINGROUP(sdc1_cmd, WEST, 0x8d000, 11, 3),
++	[137] = SDC_QDSD_PINGROUP(sdc1_data, WEST, 0x8d000, 9, 0),
++	[138] = SDC_QDSD_PINGROUP(sdc2_clk, SOUTH, 0x8b000, 14, 6),
++	[139] = SDC_QDSD_PINGROUP(sdc2_cmd, SOUTH, 0x8b000, 11, 3),
++	[140] = SDC_QDSD_PINGROUP(sdc2_data, SOUTH, 0x8b000, 9, 0),
+ };
+ 
+ static const struct msm_gpio_wakeirq_map sm6125_mpm_map[] = {
+-- 
+2.53.0
+

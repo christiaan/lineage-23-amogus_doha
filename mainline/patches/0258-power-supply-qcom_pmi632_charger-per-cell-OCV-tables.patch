@@ -1,0 +1,290 @@
+From b05844b23582adbc1ddaf4b62cff2b9095743ecb Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 25 Dec 2026 16:22:20 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: per-cell OCV tables in 2
+ % steps
+
+The OCV table had 12 points from the ATL cell's profile. doha ships with
+an ATL or a SCUD 4000 mAh cell, and the test unit has the SCUD one
+(mmi,battid SB18C52858, #302). SCUD's 25 C OCV is 10-18 mV lower than
+ATL's from 60 to 96 % (70 %: 4.023 against 4.041 V), so every OCV the
+counter starts or re-anchors from read 2-4 points high there on a SCUD
+cell. The 12 points also interpolated badly in the 40-60 % plateau,
+where the profile has a point every 2 %.
+
+Take the 25 C column of both profiles' pc-temp-v1-lut at the profile's
+own levels (2 % steps, 1 % below 10 %), the column the old table came
+from, and pick the table at probe the way downstream picks the profile:
+SCUD if the bootloader's /chosen string mmi,battid holds SCUD's
+serialnum, ATL if it holds ATL's, and ATL (doha's df-serialnum) for a
+missing or unknown id. The battery-id resistor can't be used: both
+profiles have qcom,batt-id-kohm = <0>. The bootloader does pass
+mmi,battid to the mainline image (#254 c20507). The choice is logged
+at probe.
+
+Only the SCUD path is tested on a phone so far; an ATL unit gets the
+same data as before, with more points. No temperature columns (fine
+for indoor use); downstream looks a resting OCV up in the discharge
+table (v2), which reads 1-3 points higher in the plateau, so v1 errs
+low there.
+
+The tables are data from the GPL-2.0 downstream dtsi files (Copyright
+(c) 2018-2019, The Linux Foundation), in this GPL file.
+
+Refs #302, #87
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 138 +++++++++++++++------
+ 1 file changed, 103 insertions(+), 35 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index 6bb8bc9b6..aa807fb42 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -46,6 +46,7 @@
+ #include <linux/module.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm.h>
+ #include <linux/pm_wakeup.h>
+@@ -53,6 +54,7 @@
+ #include <linux/property.h>
+ #include <linux/ratelimit.h>
+ #include <linux/regmap.h>
++#include <linux/string.h>
+ #include <linux/sysfs.h>
+ #include <linux/timekeeping.h>
+ #include <linux/workqueue.h>
+@@ -316,17 +318,53 @@ static const struct pmi632_zone pmi632_zones[] = {
+ #define ZONE_TEMP_MIN		0	/* decidegrees C, below: too cold */
+ #define ZONE_TEMP_MAX		600	/* decidegrees C, from here: too hot */
+ 
+-/* Rough open-circuit voltage to state of charge, 25 C column of the ATL
+- * profile (qg-batterydata-kd40-atl-4000mah.dtsi; SCUD is within 15 mV) */
+-static const struct {
+-	int uv;
+-	int pct;
+-} pmi632_ocv[] = {
+-	{ 4382000, 100 }, { 4261000, 90 }, { 4145000, 80 }, { 4041000, 70 },
+-	{ 3959000, 60 }, { 3863000, 50 }, { 3826000, 40 }, { 3802000, 30 },
+-	{ 3770000, 20 }, { 3707000, 10 }, { 3669000, 5 }, { 3400000, 0 },
++/*
++ * Open-circuit voltage to state of charge: the 25 C column of the cell
++ * profile's pc-temp-v1-lut, in 0.1 mV, at the profile's own levels (2 %
++ * steps, 1 % below 10 %). doha ships with one of two 4000 mAh cells, ATL
++ * (qg-batterydata-kd40-atl-4000mah.dtsi) or SCUD (...-kd40-scud-...,
++ * GPL-2.0, Copyright (c) 2018-2019, The Linux Foundation). SCUD reads
++ * 10-18 mV lower than ATL from 60 to 96 %, 2-4 points on the ATL table.
++ * Downstream picks the profile by the bootloader's battery serial, the
++ * /chosen string mmi,battid, containing the profile's serialnum, with ATL
++ * as doha's default (of_batterydata.c, trinket-doha-common-overlay.dtsi);
++ * the id resistor reads 0 for both, so it can't tell them apart. Same
++ * here, see pmi632_ocv_select(). No temperature columns: indoors only.
++ */
++static const u8 pmi632_ocv_pct[] = {
++	100, 98, 96, 94, 92, 90, 88, 86, 84, 82, 80, 78, 76, 74, 72, 70,
++	68, 66, 64, 62, 60, 58, 56, 54, 52, 50, 48, 46, 44, 42, 40, 38,
++	36, 34, 32, 30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10,
++	9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+ };
+ 
++#define BATT_SN_ATL		"SB18C52857"
++static const u16 pmi632_ocv_atl[] = {
++	43822, 43577, 43334, 43094, 42852, 42606, 42365, 42129,
++	41900, 41673, 41449, 41234, 41033, 40836, 40626, 40408,
++	40210, 40038, 39877, 39728, 39587, 39407, 39148, 38908,
++	38752, 38630, 38533, 38458, 38390, 38322, 38259, 38202,
++	38151, 38102, 38058, 38016, 37975, 37936, 37884, 37802,
++	37700, 37588, 37459, 37306, 37167, 37073, 37043, 37028,
++	37007, 36949, 36689, 36254, 35680, 34894, 33659, 30000,
++};
++
++#define BATT_SN_SCUD		"SB18C52858"
++static const u16 pmi632_ocv_scud[] = {
++	43829, 43521, 43249, 42990, 42739, 42495, 42253, 42015,
++	41782, 41555, 41330, 41122, 40947, 40774, 40528, 40231,
++	40031, 39905, 39780, 39639, 39492, 39344, 39191, 38981,
++	38693, 38527, 38467, 38419, 38358, 38295, 38237, 38182,
++	38134, 38091, 38053, 38016, 37980, 37940, 37897, 37834,
++	37738, 37625, 37493, 37345, 37186, 37086, 37054, 37036,
++	37018, 36989, 36844, 36446, 35886, 35123, 33957, 30000,
++};
++
++static_assert(ARRAY_SIZE(pmi632_ocv_atl) == ARRAY_SIZE(pmi632_ocv_pct));
++static_assert(ARRAY_SIZE(pmi632_ocv_scud) == ARRAY_SIZE(pmi632_ocv_pct));
++
++#define OCV_UV(t, i)		((t)[i] * 100)
++
+ /*
+  * Android switches the phone off as soon as the capacity reads 0 and the
+  * battery isn't charging, and takes a capacity it can't read for 0. The
+@@ -604,6 +642,7 @@ struct pmi632_chg {
+ 	s64 cc_poll_bt_ns;	/* ktime_get_boottime_ns() of the last poll run, any outcome */
+ 	s64 cc_rest_sleep_ms;	/* quiet time in suspend, see CC_RESUME_REST_UA */
+ 	int cc_last_ua;		/* S2 average current at the last poll */
++	const u16 *ocv;		/* OCV table of the cell, see pmi632_ocv_select() */
+ 	int cc_rest;		/* polls in a row at rest */
+ 	int cc_s3_raw;		/* S3 good OCV raw at the last poll, -1: not read yet */
+ 	bool cc_hold;		/* no QG current: counting 0 mA, see pmi632_cc_update() */
+@@ -1577,41 +1616,69 @@ static void pmi632_qg_check(struct pmi632_chg *chg)
+ }
+ 
+ /* From the OCV; rough from the loaded voltage, wrong while charging or under load */
+-static int pmi632_capacity(int uv)
++static int pmi632_capacity(struct pmi632_chg *chg, int uv)
+ {
++	const u16 *t = chg->ocv;
+ 	int i;
+ 
+-	if (uv >= pmi632_ocv[0].uv)
+-		return 100;
+-	for (i = 1; i < ARRAY_SIZE(pmi632_ocv); i++) {
+-		if (uv >= pmi632_ocv[i].uv) {
+-			int du = pmi632_ocv[i - 1].uv - pmi632_ocv[i].uv;
+-			int dp = pmi632_ocv[i - 1].pct - pmi632_ocv[i].pct;
++	if (uv >= OCV_UV(t, 0))
++		return pmi632_ocv_pct[0];
++	for (i = 1; i < ARRAY_SIZE(pmi632_ocv_pct); i++) {
++		if (uv >= OCV_UV(t, i)) {
++			int du = OCV_UV(t, i - 1) - OCV_UV(t, i);
++			int dp = pmi632_ocv_pct[i - 1] - pmi632_ocv_pct[i];
+ 
+-			return pmi632_ocv[i].pct +
+-			       DIV_ROUND_CLOSEST((uv - pmi632_ocv[i].uv) * dp, du);
++			return pmi632_ocv_pct[i] +
++			       DIV_ROUND_CLOSEST((uv - OCV_UV(t, i)) * dp, du);
+ 		}
+ 	}
+ 	return 0;
+ }
+ 
+ /* The OCV for a level, the inverse of pmi632_capacity() */
+-static int pmi632_ocv_uv(int pct)
++static int pmi632_ocv_uv(struct pmi632_chg *chg, int pct)
+ {
++	const u16 *t = chg->ocv;
+ 	int i;
+ 
+-	if (pct >= pmi632_ocv[0].pct)
+-		return pmi632_ocv[0].uv;
+-	for (i = 1; i < ARRAY_SIZE(pmi632_ocv); i++) {
+-		if (pct >= pmi632_ocv[i].pct) {
+-			int du = pmi632_ocv[i - 1].uv - pmi632_ocv[i].uv;
+-			int dp = pmi632_ocv[i - 1].pct - pmi632_ocv[i].pct;
++	if (pct >= pmi632_ocv_pct[0])
++		return OCV_UV(t, 0);
++	for (i = 1; i < ARRAY_SIZE(pmi632_ocv_pct); i++) {
++		if (pct >= pmi632_ocv_pct[i]) {
++			int du = OCV_UV(t, i - 1) - OCV_UV(t, i);
++			int dp = pmi632_ocv_pct[i - 1] - pmi632_ocv_pct[i];
+ 
+-			return pmi632_ocv[i].uv +
+-			       DIV_ROUND_CLOSEST((pct - pmi632_ocv[i].pct) * du, dp);
++			return OCV_UV(t, i) +
++			       DIV_ROUND_CLOSEST((pct - pmi632_ocv_pct[i]) * du, dp);
+ 		}
+ 	}
+-	return pmi632_ocv[ARRAY_SIZE(pmi632_ocv) - 1].uv;
++	return OCV_UV(t, ARRAY_SIZE(pmi632_ocv_pct) - 1);
++}
++
++/*
++ * The cell's OCV table, as downstream picks its profile (see
++ * pmi632_ocv_pct): SCUD if the bootloader's mmi,battid holds its serial,
++ * else ATL, doha's default (also for a missing or unknown id).
++ */
++static void pmi632_ocv_select(struct pmi632_chg *chg)
++{
++	struct device_node *np = of_find_node_by_path("/chosen");
++	const char *sn = NULL, *cell;
++
++	if (np && of_property_read_string(np, "mmi,battid", &sn))
++		sn = NULL;
++	if (sn && strnstr(sn, BATT_SN_SCUD, 32)) {
++		chg->ocv = pmi632_ocv_scud;
++		cell = "SCUD";
++	} else if (sn && strnstr(sn, BATT_SN_ATL, 32)) {
++		chg->ocv = pmi632_ocv_atl;
++		cell = "ATL";
++	} else {
++		chg->ocv = pmi632_ocv_atl;
++		cell = "ATL (default)";
++	}
++	dev_info(chg->dev, "battery id %s: %s OCV table\n", sn ? sn : "none", cell);
++	of_node_put(np);
+ }
+ 
+ static int pmi632_cc_pct(struct pmi632_chg *chg)
+@@ -1667,7 +1734,7 @@ static void pmi632_cc_saved_check(struct pmi632_chg *chg)
+ 			 pct, chg->cc_saved_age);
+ 		return;
+ 	}
+-	duv = pmi632_ocv_uv(pct) - chg->cc_start_uv;
++	duv = pmi632_ocv_uv(chg, pct) - chg->cc_start_uv;
+ 	if (abs(duv) > CC_SAVED_TOL_UV ||
+ 	    abs(pct - chg->cc_start_pct) > CC_SAVED_TOL_PCT) {
+ 		dev_info(chg->dev, "coulomb counter: saved level %d %% (%d s old) rejected: start %d %% at %d uV, saved level's OCV %d uV from it\n",
+@@ -1726,11 +1793,11 @@ static void pmi632_cc_start(struct pmi632_chg *chg, int avg_uv, int ua,
+ 	    !pmi632_qg_read16(chg, QG_S7_PON_OCV_V, false, &raw) &&
+ 	    pmi632_uv_plausible(pmi632_qg_uv(raw))) {
+ 		pon_uv = pmi632_qg_uv(raw);
+-		pon_pct = pmi632_capacity(pon_uv);
++		pon_pct = pmi632_capacity(chg, pon_uv);
+ 	}
+ 	/* ua < 0 while discharging: the OCV is above the loaded voltage */
+ 	est_uv = avg_uv - (int)div_s64((s64)ua * CC_R_MOHM, 1000);
+-	est_pct = pmi632_capacity(est_uv);
++	est_pct = pmi632_capacity(chg, est_uv);
+ 	tol = from_vbat ? CC_START_VBAT_TOL_UV :
+ 	      CC_START_TOL_UV + (int)div_s64((s64)abs(ua) * CC_R_TOL_MOHM, 1000);
+ 	if (pon_pct >= 0 && abs(pon_uv - est_uv) <= tol) {
+@@ -1793,7 +1860,7 @@ static void pmi632_cc_resume_anchor(struct pmi632_chg *chg, int avg_uv, int ua)
+ 	chg->cc_rest_sleep_ms = 0;
+ 	if (!pmi632_uv_plausible(ocv))
+ 		return;
+-	pct = pmi632_capacity(ocv);
++	pct = pmi632_capacity(chg, ocv);
+ 	chg->cc_nah += div_s64(pmi632_cc_nah(pct) - chg->cc_nah, CC_REST_DIV);
+ 	chg->cc_nah = clamp_t(s64, chg->cc_nah, 0, BAT_DESIGN_NAH);
+ 	dev_info(chg->dev, "coulomb counter: resume OCV %d uV = %d %% (S2 avg %d uV at %d uA, %lld s asleep), %d %% -> %d %%\n",
+@@ -1956,7 +2023,7 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 			chg->cc_s3_raw = pmi632_s3_ref(raw);
+ 		} else if (abs(raw - chg->cc_s3_raw) > 2 &&
+ 			   pmi632_uv_plausible(pmi632_qg_uv(raw))) {
+-			int pct = pmi632_capacity(pmi632_qg_uv(raw));
++			int pct = pmi632_capacity(chg, pmi632_qg_uv(raw));
+ 
+ 			dev_info(chg->dev, "coulomb counter: S3 good OCV %d uV, %d %% -> %d %%\n",
+ 				 pmi632_qg_uv(raw), pmi632_cc_pct(chg), pct);
+@@ -1984,7 +2051,7 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 	}
+ 	if (chg->cc_rest >= CC_REST_POLLS &&
+ 	    !pmi632_iio(chg->vbat, &uv) && pmi632_uv_plausible(uv)) {
+-		target = pmi632_cc_nah(pmi632_capacity(uv));
++		target = pmi632_cc_nah(pmi632_capacity(chg, uv));
+ 		if (chg->cc_hold)
+ 			target = clamp_t(s64, target,
+ 					 chg->cc_hold_nah - pmi632_cc_nah(CC_HOLD_MAX_DRIFT),
+@@ -2125,7 +2192,7 @@ static int pmi632_bat_capacity(struct pmi632_chg *chg)
+ 		} else {
+ 			int pend;
+ 
+-			cap = pmi632_capacity(uv);
++			cap = pmi632_capacity(chg, uv);
+ 			pend = pmi632_cc_pending_pct(chg, cap);
+ 			chg->cc_saved_shown = pend >= 0;
+ 			if (pend >= 0)
+@@ -2468,6 +2535,7 @@ static int pmi632_chg_probe(struct platform_device *pdev)
+ 	ret = device_property_read_u32(dev, "reg", &chg->base);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "no base address\n");
++	pmi632_ocv_select(chg);
+ 
+ 	ret = pmi632_get_iio(chg, "bat_therm", &chg->bat_therm);
+ 	if (!ret)
+-- 
+2.53.0
+

@@ -8,7 +8,8 @@ On a Moto G8 Plus (SM6125, WCN3950, WLAN firmware
 WLAN.HL.3.0.2-00467) the WLAN firmware crashes each time the
 interface is brought up:
 
-  PDM: service 'wlan_process' crash: 'EX:wlan_process:0x1:WLAN RT:0x208f:PC=0xb0006480'
+  PDM: service 'wlan_process' crash:
+    'EX:wlan_process:0x1:WLAN RT:0x208f:PC=0xb0006480'
 
 With the WMI debug mask the last command before the crash is
 WMI_PDEV_SET_QUIET_MODE (period 100, duration 0, enabled 0), sent by

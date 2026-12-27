@@ -1,0 +1,5 @@
+5,1,0,-;Linux version 6.18.0-doha (selftest fixture)
+4,230,60100,-;doha-variant: unknown panel (mmi,panel_name "", msm_drm.dsi_display0 ""), keeping the DT default Tianma FT8719
+6,389,975451,-;msm_dpu 5e01000.display-controller: [drm] fb0: msm-kmsdrmfb frame buffer device
+6,395,990000,-;input: FocalTech FT8719 Touchscreen as /devices/platform/soc@0/4ac0000.geniqup/4a88000.spi/spi_master/spi0/spi0.0/input/input2
+14,411,21175486,-;doha5: doha6: touch: no touchscreen input device

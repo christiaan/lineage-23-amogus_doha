@@ -1,0 +1,286 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 23 Dec 2026 18:00:00 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125-motorola-doha: add the PM6125
+ thermistors and a skin thermal zone
+
+The stock thermal-engine (vendor/etc/thermal-engine-doha.conf) does its
+throttling on msm_therm, a board thermistor on the PM6125 ADC, from
+42 C. The mainline DT reads only xo_therm through the ADC and leaves
+the ADC_TM5 thermal monitor disabled, so there is no such zone: the
+CPUs only throttle at the 90 C TSENS trips, and the thermal HAL has no
+SKIN temperature to report.
+
+Describe the thermistors as downstream does (trinket.dtsi and
+trinket-doha-common-overlay.dtsi): pa_therm0 on AMUX_THM1, quiet_therm
+on AMUX_THM2, xo_therm and msm_therm on GPIO1 (PM6125 gpio3, set to
+high impedance), all with the 100k pull-up, ratiometric, 200 us settle
+time. Downstream's emmc_ufs_therm on GPIO3 (gpio6) is disabled on doha,
+whose gpio6 drives the codec BOB enable, so it stays out.
+
+Enable the ADC_TM5 block with the four channels. Downstream read
+msm_therm by polling (adc-tm5-iio) and the others with ADC_TM; here all
+four use the hardware monitor, so trips raise an interrupt.
+
+skin-thermal (msm_therm) gets the stock set points as passive trips
+mapped to cpufreq cooling: gold floor 1804800/1536000/1401600 kHz at
+42/44/46 C, silver 1612800/1420800 kHz at 43/50 C, each with the stock
+2 C clear margin as hysteresis and 1 s polling while passive, the stock
+sampling period. Each trip pins one cooling state (lower == upper),
+which assumes 8-entry cpufreq-hw tables (silver 300000..1804800, gold
+300000..2016000 kHz). Stock's display dimming from 48 C and its battery
+action at 49 C are not reproduced here.
+
+The pa, quiet and xo zones only report, as downstream (125 C trips with
+no cooling device). Their trip is "hot", not "critical", so a channel
+that misreads cannot power the phone off before it has been checked on
+hardware.
+
+Not tested on hardware yet (Forgejo #232).
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+---
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index cf533a8..cd491e9 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -342,6 +342,152 @@
+ 			};
+ 		};
+ 	};
++
++	thermal-zones {
++		/*
++		 * msm_therm, the board thermistor the stock thermal-engine
++		 * throttles on (vendor/etc/thermal-engine-doha.conf, SS-MSM-*
++		 * sections). Set points, clear points and frequency floors are
++		 * the stock ones: gold 1804800/1536000/1401600 kHz at 42/44/46 C,
++		 * silver 1612800/1420800 kHz at 43/50 C, each cleared 2 C lower.
++		 * The cooling states assume the cpufreq-hw tables silver 300000..
++		 * 1804800 (8 entries) and gold 300000..2016000 (8 entries): state
++		 * 1 is the second highest frequency, and so on.
++		 */
++		skin-thermal {
++			polling-delay-passive = <1000>;
++			polling-delay = <0>;
++			thermal-sensors = <&pm6125_adc_tm 3>;
++
++			trips {
++				skin_gold0: trip-point0 {
++					temperature = <42000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++
++				skin_silver0: trip-point1 {
++					temperature = <43000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++
++				skin_gold1: trip-point2 {
++					temperature = <44000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++
++				skin_gold2: trip-point3 {
++					temperature = <46000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++
++				skin_silver1: trip-point4 {
++					temperature = <50000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++			};
++
++			cooling-maps {
++				/* gold floor 1804800 kHz */
++				map0 {
++					trip = <&skin_gold0>;
++					cooling-device = <&cpu4 1 1>,
++							 <&cpu5 1 1>,
++							 <&cpu6 1 1>,
++							 <&cpu7 1 1>;
++				};
++
++				/* silver floor 1612800 kHz */
++				map1 {
++					trip = <&skin_silver0>;
++					cooling-device = <&cpu0 1 1>,
++							 <&cpu1 1 1>,
++							 <&cpu2 1 1>,
++							 <&cpu3 1 1>;
++				};
++
++				/* gold floor 1536000 kHz */
++				map2 {
++					trip = <&skin_gold1>;
++					cooling-device = <&cpu4 2 2>,
++							 <&cpu5 2 2>,
++							 <&cpu6 2 2>,
++							 <&cpu7 2 2>;
++				};
++
++				/* gold floor 1401600 kHz */
++				map3 {
++					trip = <&skin_gold2>;
++					cooling-device = <&cpu4 3 3>,
++							 <&cpu5 3 3>,
++							 <&cpu6 3 3>,
++							 <&cpu7 3 3>;
++				};
++
++				/* silver floor 1420800 kHz */
++				map4 {
++					trip = <&skin_silver1>;
++					cooling-device = <&cpu0 2 2>,
++							 <&cpu1 2 2>,
++							 <&cpu2 2 2>,
++							 <&cpu3 2 2>;
++				};
++			};
++		};
++
++		/*
++		 * The other PM6125 thermistors only report, as downstream (its
++		 * trips at 125 C have no cooling device). "hot" rather than
++		 * "critical", so a misreading channel cannot power the phone off
++		 * before it has been checked on hardware; TSENS keeps the
++		 * critical trips.
++		 */
++		pa-thermal {
++			polling-delay-passive = <0>;
++			polling-delay = <0>;
++			thermal-sensors = <&pm6125_adc_tm 0>;
++
++			trips {
++				pa-hot {
++					temperature = <125000>;
++					hysteresis = <1000>;
++					type = "hot";
++				};
++			};
++		};
++
++		quiet-thermal {
++			polling-delay-passive = <0>;
++			polling-delay = <0>;
++			thermal-sensors = <&pm6125_adc_tm 1>;
++
++			trips {
++				quiet-hot {
++					temperature = <125000>;
++					hysteresis = <1000>;
++					type = "hot";
++				};
++			};
++		};
++
++		xo-thermal {
++			polling-delay-passive = <0>;
++			polling-delay = <0>;
++			thermal-sensors = <&pm6125_adc_tm 2>;
++
++			trips {
++				xo-hot {
++					temperature = <125000>;
++					hysteresis = <1000>;
++					type = "hot";
++				};
++			};
++		};
++	};
+ };
+ 
+ /*
+@@ -670,7 +816,83 @@
+ 	};
+ };
+ 
++/*
++ * Board thermistors on the PM6125 ADC, as downstream trinket.dtsi and
++ * trinket-doha-common-overlay.dtsi: pa_therm0 on AMUX_THM1, quiet_therm on
++ * AMUX_THM2, xo_therm (already in pm6125.dtsi) and msm_therm on GPIO1
++ * (PM6125 gpio3), all 100k pull-up and ratiometric. Downstream's
++ * emmc_ufs_therm (GPIO3, PM6125 gpio6) is disabled on doha, whose gpio6
++ * drives the codec BOB enable instead.
++ */
++&pm6125_adc {
++	pinctrl-0 = <&msm_therm_default>;
++	pinctrl-names = "default";
++
++	channel@4d {
++		reg = <ADC5_AMUX_THM1_100K_PU>;
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++		qcom,pre-scaling = <1 1>;
++		label = "pa_therm0";
++	};
++
++	channel@4e {
++		reg = <ADC5_AMUX_THM2_100K_PU>;
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++		qcom,pre-scaling = <1 1>;
++		label = "quiet_therm";
++	};
++
++	channel@52 {
++		reg = <ADC5_GPIO1_100K_PU>;
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++		qcom,pre-scaling = <1 1>;
++		label = "msm_therm";
++	};
++};
++
++&pm6125_adc_tm {
++	status = "okay";
++
++	pa-therm@0 {
++		reg = <0>;
++		io-channels = <&pm6125_adc ADC5_AMUX_THM1_100K_PU>;
++		qcom,ratiometric;
++		qcom,hw-settle-time-us = <200>;
++	};
++
++	quiet-therm@1 {
++		reg = <1>;
++		io-channels = <&pm6125_adc ADC5_AMUX_THM2_100K_PU>;
++		qcom,ratiometric;
++		qcom,hw-settle-time-us = <200>;
++	};
++
++	xo-therm@2 {
++		reg = <2>;
++		io-channels = <&pm6125_adc ADC5_XO_THERM_100K_PU>;
++		qcom,ratiometric;
++		qcom,hw-settle-time-us = <200>;
++	};
++
++	msm-therm@3 {
++		reg = <3>;
++		io-channels = <&pm6125_adc ADC5_GPIO1_100K_PU>;
++		qcom,ratiometric;
++		qcom,hw-settle-time-us = <200>;
++	};
++};
++
+ &pm6125_gpios {
++	/* msm_therm input (ADC GPIO1), high impedance as downstream */
++	msm_therm_default: msm-therm-default-state {
++		pins = "gpio3";
++		function = "normal";
++		bias-high-impedance;
++	};
++
+ 	/* As the vendor's dtbo entry 0, the one retail phones use */
+ 	codec_mclk: codec-mclk-state {
+ 		pins = "gpio5";
+-- 
+2.43.0
+

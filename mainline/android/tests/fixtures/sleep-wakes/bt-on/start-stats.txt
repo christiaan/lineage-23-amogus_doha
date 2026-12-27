@@ -1,0 +1,6 @@
+boottime 161 monotonic 161 date 1797752161
+success 0
+fail 0
+failed_suspend 0
+last_failed_dev 
+wake_lock 

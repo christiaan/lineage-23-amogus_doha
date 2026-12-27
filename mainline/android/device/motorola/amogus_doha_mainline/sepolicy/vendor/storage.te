@@ -5,3 +5,20 @@ allow init sysfs_devices_block:file rw_file_perms;
 r_dir_file({ e2fs fsck }, sysfs_devices_block)
 # The mount points of persist and fsg (mainline/android/modem, sensors)
 allow init mnt_vendor_file:dir mounton;
+
+# NTFS microSD cards (#367, #231, p1222e). vold mounts them through ntfs-3g
+# (mount.ntfs, fsck.ntfs), which AOSP's policy doesn't expect on a vold_device:
+# the card mounted and read fine enforcing, but these were logged per mount:
+#   avc: denied { ioctl } comm="mount.ntfs" path="/dev/block/vold/public:179,97"
+#     ioctlcmd=0x125e (BLKROGET) and 0x40081271 (BLKBSZSET)  scontext=vold  tclass=blk_file
+#   same BLKBSZSET from comm="fsck.ntfs" scontext=fsck_untrusted
+# `ioctl` itself is allowed (rw_file_perms); only the xperm list lacks them.
+allowxperm vold vold_device:blk_file ioctl { BLKROGET BLKBSZSET };
+allowxperm fsck_untrusted vold_device:blk_file ioctl { BLKBSZSET };
+# fsck.ntfs stats /dev/fuse (getattr x4 per run), and mount.ntfs stats the
+# modem's EFS partition /dev/block/mmcblk0p45 while looking for the card's
+# device (getattr, once). Neither is needed (the mount works without them),
+# and an fsck or vold that may stat those nodes gains nothing worth having:
+# silence, don't allow.
+dontaudit fsck_untrusted fuse_device:chr_file getattr;
+dontaudit vold modem_efs_block_device:blk_file getattr;

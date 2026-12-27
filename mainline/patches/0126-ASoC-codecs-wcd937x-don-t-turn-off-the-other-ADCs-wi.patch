@@ -6,17 +6,18 @@ Subject: [PATCH] ASoC: codecs: wcd937x: don't turn off the other ADCs with one
 wcd937x_enable_req() powers all three TX channels up and down together, and
 wcd937x_codec_enable_adc() clears an ADC clock that all ADCs share, without
 checking whether another ADC is still on. When ADC2 powers down while ADC1
-stays on, ADC1 loses its enable bit and its clocks, but DAPM still has it as
-powered and never turns it on again. Every later capture is a short transient
-followed by zeros, until ADC1 itself is power cycled.
+stays on, ADC1 loses its enable bit and its clocks, but DAPM still has it
+as powered and never turns it on again. Every later capture is a short
+transient followed by zeros, until ADC1 itself is power cycled.
 
 On the Motorola Moto G8 Plus this takes one control: with "ADC1_MIXER
-Switch" on, switch "ADC2_MIXER Switch" on and off. ANA_TX_CH1 then goes from
-0xa8 to 0x28, CDC_ANA_CLK_CTL from 0x18 to 0x10 and CDC_DIG_CLK_CTL from 0xf0
-to 0x60. No stream needs to be open: the mixer switch alone powers the ADC.
+Switch" on, switch "ADC2_MIXER Switch" on and off. ANA_TX_CH1 then goes
+from 0xa8 to 0x28, CDC_ANA_CLK_CTL from 0x18 to 0x10 and CDC_DIG_CLK_CTL
+from 0xf0 to 0x60. No stream needs to be open: the mixer switch alone
+powers the ADC.
 
-Count the powered ADCs and requests, and only turn the shared parts off with
-the last one.
+Count the powered ADCs and requests, and only turn the shared parts off
+with the last one.
 
 Signed-off-by: Christiaan <christiaan@baartse.nl>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

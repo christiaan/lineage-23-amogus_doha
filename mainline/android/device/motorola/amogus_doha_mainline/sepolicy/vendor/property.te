@@ -10,11 +10,29 @@ get_prop(hal_keymint_default, vendor_boot_security_patch_level_prop)
 
 # State that our boot scripts report; each has one writer.
 vendor_internal_prop(vendor_doha_audio_prop)
+# doha_spk_prot's state (#366): its own type, so that domain can't set the
+# audio mixer gate in vendor_doha_audio_prop
+vendor_internal_prop(vendor_doha_spkprot_prop)
 vendor_internal_prop(vendor_doha_modem_prop)
 vendor_internal_prop(vendor_doha_ro_prop)
 vendor_internal_prop(vendor_doha_sensors_prop)
 # doha_usb_bind's report of the bound USB mode, which init.doha.rc copies
 vendor_internal_prop(vendor_doha_usb_prop)
+# doha_usb_wd's inputs (restore, secs, hb, cancel: set by root over adb, the
+# su domain, which needs no rule on userdebug) and its state (#254, 767b)
+vendor_internal_prop(vendor_doha_usb_wd_prop)
+# doha_nfc_sku's report whether the NFC chip is there (#235), from which
+# init.doha.rc sets ro.boot.product.vendor.sku
+vendor_internal_prop(vendor_doha_nfc_prop)
+
+# doha_fps_id's report of the fingerprint sensor vendor (#130), from which
+# init.doha.rc sets ro.vendor.hw.fps_id
+vendor_internal_prop(vendor_doha_fps_prop)
+# The copy init.doha.rc makes (vendor_init runs the vendor rc). It needs its
+# own label: unlabeled it would be default_prop, which vendor_init may not
+# set, and the copy would fail silently.
+vendor_internal_prop(vendor_doha_fps_ro_prop)
+set_prop(vendor_init, vendor_doha_fps_ro_prop)
 
 # vendor.wlan.{driver,firmware}.version, set by the Wi-Fi HAL.
 vendor_internal_prop(vendor_wlan_version_prop)
@@ -28,27 +46,26 @@ vendor_restricted_prop(vendor_graphics_prop)
 # other options. The service only reads them, so that it can't open its own
 # gate. vendor_init is needed: init checks each line of /vendor/build.prop,
 # where the gate's default comes from, as if vendor_init set it.
-# vendor.radio.open.setup_finished: same label, set by vendor_init in
-# radio-hal-open.rc from persist.sys.device_provisioned, which a vendor
-# service may not read (neverallow on provisioned_prop).
 vendor_internal_prop(vendor_radio_open_prop)
 set_prop(vendor_init, vendor_radio_open_prop)
 get_prop(hal_radio_open, vendor_radio_open_prop)
-# For which SIM mobile data was switched on: the service's own note. set_prop
-# includes reading it. No default in the image, so nothing for vendor_init.
-vendor_internal_prop(vendor_radio_open_sim_prop)
-set_prop(hal_radio_open, vendor_radio_open_sim_prop)
-# A person's approval of mobile data for a new SIM (#306): the service
-# publishes vendor.radio.open.approval_needed (the SIM waiting) and takes
-# vendor.radio.open.approve_sim (that SIM's id, written by whatever shows the
-# approval dialog). Only the service gets a rule here; the writer is root
-# over adb until a dialog exists, and its domain gets set_prop on
-# vendor_radio_open_approval_prop with it (check the neverallows then).
-vendor_internal_prop(vendor_radio_open_approval_prop)
-set_prop(hal_radio_open, vendor_radio_open_approval_prop)
 
 # Camera (#239): the off switch persist.vendor.doha.camera and the GPU ISP
 # choice persist.vendor.doha.camera.gpu_isp (#317), which only root and the
 # build set, and what doha-camera reports
 vendor_internal_prop(vendor_doha_camera_switch_prop)
 vendor_internal_prop(vendor_doha_camera_prop)
+
+# Deep sleep switch (#232): persist.vendor.doha.deepsleep, 1 from the build
+# (device.mk), 0 leaves the gates at the kernel's defaults (off). Only root
+# and the build set it; init.doha.rc reads it as a trigger. vendor_init:
+# init checks each line of /vendor/build.prop, where the default comes from,
+# as if vendor_init set it.
+vendor_internal_prop(vendor_doha_deepsleep_prop)
+set_prop(vendor_init, vendor_doha_deepsleep_prop)
+
+# vendor.doha.slotb_mark (#252): init.doha.rc's state of the boot-time
+# /dev/block/bootdevice link through which vold has the boot HAL mark slot B
+# successful. Only vendor_init sets it; the trigger needs the read too.
+vendor_internal_prop(vendor_doha_slotb_prop)
+set_prop(vendor_init, vendor_doha_slotb_prop)

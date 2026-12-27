@@ -15,7 +15,8 @@ Now it gets 48 kHz, 16 bit, and 2 channels (FL, FR) for RX or 1 channel
 This also changes the downlink, which worked with the wrong format. Not
 tested on hardware.
 
-Fixes: "ASoC: qdsp6: q6cvp: add commands in cvd 2.3"
+This fixes patch 0104 of this series ("ASoC: qdsp6: q6cvp: add commands in
+cvd 2.3"), which is not in mainline.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  sound/soc/qcom/qdsp6/q6cvp.c | 4 ++--

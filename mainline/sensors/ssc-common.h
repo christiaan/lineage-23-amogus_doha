@@ -50,6 +50,29 @@ static uint32_t ssc_node, ssc_port;
 static uint16_t txn = 1;
 static uint8_t qmi_buf[BUF_SIZE];
 
+/*
+ * Option value: decimal digits only (no sign, no space, no 0x or octal
+ * prefix: atoi/strtoul(.., 0) took "-1" as 4294967295 and "010" as 8) and
+ * at most max. 0 and *out set, or -1.
+ */
+static inline int ssc_parse_uint(const char *s, unsigned long max, unsigned long *out)
+{
+	unsigned long v = 0;
+
+	if (!*s)
+		return -1;
+	for (; *s; s++) {
+		unsigned long d = (unsigned long)(*s - '0');
+
+		/* max - d would wrap for max < 9 and let "9" pass a max of 5 */
+		if (*s < '0' || *s > '9' || v > max / 10 || (v == max / 10 && d > max % 10))
+			return -1;
+		v = v * 10 + d;
+	}
+	*out = v;
+	return 0;
+}
+
 /* ---- protobuf, the few wire types the SSC uses ---- */
 
 struct pb {
@@ -200,10 +223,12 @@ static inline int find_ssc(int ms)
 		return -1;
 	}
 	while (found < 0 && now_ms() < end) {
-		struct pollfd pfd = { .fd = fd, .events = POLLIN };
+		struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+		long left = end - now_ms();
 		ssize_t r;
 
-		if (poll(&pfd, 1, end - now_ms()) <= 0)
+		/* the clock moved on since the loop test: a negative timeout would block for good */
+		if (left <= 0 || poll(&pfd, 1, left > 0x7fffffff ? 0x7fffffff : (int)left) <= 0)
 			break;
 		r = recv(fd, &pkt, sizeof(pkt), 0);
 		if (r < (ssize_t)sizeof(pkt) || pkt.cmd != QRTR_TYPE_NEW_SERVER)

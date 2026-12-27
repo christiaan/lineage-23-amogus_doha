@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 23 Dec 2026 12:00:00 +0000
+Subject: [PATCH] interconnect: qcom: sm6125: program MM virt QoS
+
+The MM virt providers (mmrt_virt, mmnrt_virt) have no registers of
+their own: in DT they are children of the SNOC with no reg, and icc-rpm
+falls back to the parent's regmap. Their QoS ports are SNOC ports.
+Downstream msm-4.14 trinket-bus.dtsi says the same: fab-mmrt_virt and
+fab-mmnrt_virt map "mmrt_virt-base"/"mmnrt_virt-base", which are the
+SNOC's 0x1880000/0x60200 again, with the SNOC's qcom,base-offset
+0x15000 and qcom,qos-off 0x1000, and no qcom,bypass-qos-prg, so
+downstream programs them at boot.
+
+Mark four of their masters AP-owned whose port, mode and priority in
+the table already match downstream: qxm_mdp0 (port 5, "bypass"),
+qxm_vfe0 (10, "bypass"), qxm_venus0 (9, "bypass") and qxm_venus_arm9
+(13, "fixed", prio 4), all qcom,ap-owned and qcom,forwarding there.
+
+Both drivers treat a QNOC port the same way: downstream
+msm_bus_qnoc_adhoc.c msm_bus_noc_qos_init() ignores qcom,qos-mode and
+writes the default priority (qcom,prio, 0 when absent) and the urgent
+forwarding bit to MAINCTL_LOW (base + 0x15000 + 0x8 + 0x1000 * port);
+icc-rpm qcom_icc_set_qnoc_qos() writes areq_prio and urg_fwd_en to the
+same register. So "bypass" here writes no mode: the three bypass ports
+get priority 0 and forwarding on, the ARM9 port priority 4 and
+forwarding on. Downstream also clears the limiter and regulator enable
+bits of these ports; icc-rpm leaves them at their reset values.
+
+None of the four has an RPM ID in the table (mas_rpm_id -1), so making
+them AP-owned changes no RPM vote; the mmaxi bus clocks are still set
+from the aggregate as before.
+
+Left out: qxm_cpp (port 15, prio 3) and qxm_jpeg (port 4, prio 1),
+also AP-owned downstream: the camera has no driver here yet, and QCM2290
+has no precedent for port 15.
+
+No interface clocks are added. Downstream lists no QoS clocks for the
+MM virt fabrics or these masters, and writes them at msm_bus init,
+before the display, camera and video drivers enable their AXI clocks.
+Mainline QCM2290 (qcm2290.c: mas_mdp0 port 5, mas_video_p0 9,
+mas_camnoc_hf 10, mas_video_proc 13, on mmrt/mmnrt virt providers with
+qcm2290_snoc_regmap_config and qos_offset 0x15000) marks the same four
+ports AP-owned with no intf_clocks.
+
+The risk of this patch is that a QoS write to a port whose AXI clock is
+off hangs the bus at probe, or that the MDP write disturbs the splash
+scanout the bootloader left running (a display underrun or a hang at
+first MDSS probe). The writes run once, when the SNOC probe populates
+the virt providers.
+
+Doha draft, untested on hardware.
+---
+ drivers/interconnect/qcom/sm6125.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/interconnect/qcom/sm6125.c b/drivers/interconnect/qcom/sm6125.c
+index a0e1e8957..292b9ff32 100644
+--- a/drivers/interconnect/qcom/sm6125.c
++++ b/drivers/interconnect/qcom/sm6125.c
+@@ -19,8 +19,10 @@
+  * The SNOC masters that downstream trinket-bus.dtsi marks qcom,ap-owned
+  * with a qport, qos-mode and prio are AP-owned here too, so probe writes
+  * their default priority and urgent forwarding, as downstream and
+- * QCM2290 do. The BIMC and the MM virt nodes keep their QoS values
+- * unwritten: BIMC bypass masters need none; apps_proc, tcu_0 not yet.
++ * QCM2290 do. So are the MM virt masters MDP, VFE, Venus and the Venus
++ * ARM9: their QoS ports are SNOC ports, written through the SNOC regmap
++ * at the same 0x15000 offset. The BIMC, CPP and JPEG keep their QoS
++ * values unwritten: BIMC bypass masters need none; apps_proc, tcu_0 not yet.
+  */
+ 
+ enum {
+@@ -1006,6 +1008,7 @@ static struct qcom_icc_node qxm_mdp0 = {
+ 	.id = SM6125_MASTER_MDP_PORT0,
+ 	.channels = 1,
+ 	.buswidth = 16,
++	.qos.ap_owned = true,
+ 	.qos.qos_port = 5,
+ 	.qos.qos_mode = NOC_QOS_MODE_BYPASS,
+ 	.qos.urg_fwd_en = true,
+@@ -1020,6 +1023,7 @@ static struct qcom_icc_node qxm_vfe0 = {
+ 	.id = SM6125_MASTER_VFE0,
+ 	.channels = 1,
+ 	.buswidth = 16,
++	.qos.ap_owned = true,
+ 	.qos.qos_port = 10,
+ 	.qos.qos_mode = NOC_QOS_MODE_BYPASS,
+ 	.qos.urg_fwd_en = true,
+@@ -1081,6 +1085,7 @@ static struct qcom_icc_node qxm_venus0 = {
+ 	.id = SM6125_MASTER_VIDEO_P0,
+ 	.channels = 1,
+ 	.buswidth = 32,
++	.qos.ap_owned = true,
+ 	.qos.qos_port = 9,
+ 	.qos.qos_mode = NOC_QOS_MODE_BYPASS,
+ 	.qos.urg_fwd_en = true,
+@@ -1095,6 +1100,7 @@ static struct qcom_icc_node qxm_venus_arm9 = {
+ 	.id = SM6125_MASTER_VIDEO_PROC,
+ 	.channels = 1,
+ 	.buswidth = 8,
++	.qos.ap_owned = true,
+ 	.qos.qos_port = 13,
+ 	.qos.qos_mode = NOC_QOS_MODE_FIXED,
+ 	.qos.areq_prio = 4,
+-- 
+2.53.0
+

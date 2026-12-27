@@ -1,0 +1,6 @@
+# SYNTHETIC, not from hardware: hand-made rows in the p1223c-2 column format for charge-check.sh selftest (#302). Charge does not stop: still Charging with current at 4.32-4.41 V (the last 3 rows qualify), charge_control on.
+uptime	adb	status	charge_control	behaviour	start_thr	end_thr	limit	online	voltage_now	current_now	capacity	health
+0	ok	Charging	on	-	-	-	-	1	4250000	500000	88	Good
+10	ok	Charging	on	-	-	-	-	1	4320000	500000	91	Good
+20	ok	Charging	on	-	-	-	-	1	4380000	495000	94	Good
+30	ok	Charging	on	-	-	-	-	1	4410000	490000	96	Good

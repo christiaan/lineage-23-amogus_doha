@@ -1,0 +1,81 @@
+From 67f5ef3fc266701495cc41c2f8dd4d79fefc4218 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 25 Dec 2026 16:18:11 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: don't report 100 % at
+ Full
+
+Every coulomb counter poll with status Full set the count to the full
+4000 mAh. Our charger terminates at a 4.2 V float (the owner's choice,
+"about 85 %"), while the OCV table and the 4000 mAh are the cell's
+4.4 V profile, so a finished charge showed 100 % with the cell at about
+87 %. On 2026-12-24 every S3 good OCV on the cable (4.226-4.232 V) moved
+the count 100 -> 87 % and the next poll put it back to 100; the night run
+then started from that false 100 and its drain looked twice as fast as it
+was. On 2026-12-25 mainline showed 100 % Full at about 4.20 V and
+LineageOS read 88 % on the same charge a few minutes later (#302).
+
+Drop the override and report the honest scale, the one LineageOS uses:
+a 4.2 V stop reads about 87 %. The count at Full is left to the S3 good
+OCV, which QG takes every few minutes on the cable, and the rest
+re-anchor now also runs at Full: charging has terminated and the battery
+is idle, so VBAT is the OCV there, as the S3 values show. It still
+doesn't run while charging or paused (Not charging).
+
+No register writes and no change to charging.
+
+Refs #302, #87
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 21 ++++++++++++++-------
+ 1 file changed, 14 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index 0d89578ae..9c3f1d661 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -369,9 +369,14 @@ static const struct {
+  * At rest on battery (no USB input, |avg I| and |last I| below CC_REST_UA
+  * for CC_REST_POLLS polls in a row)
+  * VBAT is the OCV, and the count moves 1/CC_REST_DIV of the way to it per
+- * poll. Not with a USB input: while charging (CV taper) or paused after a
+- * charge VBAT is above the OCV. A new S3 good OCV (taken by QG after deep
+- * sleep) resets the count to it.
++ * poll. The same at Full: charging has terminated and the battery is idle
++ * (S3 good OCVs on the cable read 4.226-4.232 V then, the same as VBAT).
++ * Not while charging (CV taper) or paused after a charge (Not charging,
++ * the charger may still hold VBAT above the OCV). A new S3 good OCV
++ * (taken by QG after deep sleep) resets the count to it.
++ * Full does not mean 100 %: charging stops at a 4.2 V float, but the
++ * table and BAT_DESIGN_UAH are for the cell's 4.4 V profile, so a
++ * finished charge reads about 87 %, the same scale as LineageOS (#302).
+  * Full capacity: the design 4000 mAh (profile FCC 3891-4128 mAh by
+  * temperature), no learning, nothing stored: every boot starts again.
+  */
+@@ -1882,8 +1887,12 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 		}
+ 	}
+ 
+-	/* VBAT is the OCV only at rest on battery, see the comment at CC_PERIOD */
+-	if (status == POWER_SUPPLY_STATUS_DISCHARGING &&
++	/*
++	 * VBAT is the OCV only at rest on battery, or Full (charging
++	 * terminated, the battery idle), see the comment at CC_PERIOD
++	 */
++	if ((status == POWER_SUPPLY_STATUS_DISCHARGING ||
++	     status == POWER_SUPPLY_STATUS_FULL) &&
+ 	    abs(ua) < CC_REST_UA && abs(last_ua) < CC_REST_UA) {
+ 		if (chg->cc_rest < CC_REST_POLLS)
+ 			chg->cc_rest++;
+@@ -1900,8 +1909,6 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 		chg->cc_nah += div_s64(target - chg->cc_nah, CC_REST_DIV);
+ 	}
+ 
+-	if (status == POWER_SUPPLY_STATUS_FULL)
+-		chg->cc_nah = BAT_DESIGN_NAH;
+ 	chg->cc_nah = clamp_t(s64, chg->cc_nah, 0, BAT_DESIGN_NAH);
+ stamp:
+ 	chg->cc_last_ns = now;
+-- 
+2.53.0
+

@@ -1,0 +1,25 @@
+// doha on a mainline kernel (doha_android#268, #225): injects proximity
+// near/far into SensorService so the PROXIMITY_SCREEN_OFF wake lock test
+// runs without a call (mainline/android/prox-screenoff-test.sh part A).
+// Test tool, userdebug only (PRODUCT_PACKAGES_DEBUG in device.mk). Never
+// built yet.
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_binary {
+    name: "doha_proxinject",
+    system_ext_specific: true,
+    srcs: ["doha_proxinject.cpp"],
+    shared_libs: [
+        "libbinder",
+        "liblog",
+        "libsensor",
+        "libutils",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}

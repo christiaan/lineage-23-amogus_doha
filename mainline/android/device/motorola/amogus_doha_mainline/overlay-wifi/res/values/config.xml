@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- A randomized MAC address per network, as in the LineageOS 24.0 build
+         (device/qcom/common). AOSP's default false makes the phone use its
+         factory address on every network. -->
+    <bool name="config_wifi_connected_mac_randomization_supported">true</bool>
+    <!-- WCN3990 has a 5 GHz radio (it connects at 5280 MHz, VHT80), on every
+         doha. AOSP's default false leaves 5 GHz out of the hotspot settings;
+         the hotspot stays on 2.4 GHz until the user picks 5 GHz. Not set,
+         see docs/mainline/WIFI.md: 802.11ac, automatic channel selection
+         and WPA3 for the hotspot. -->
+    <bool name="config_wifi5ghzSupport">true</bool>
+</resources>

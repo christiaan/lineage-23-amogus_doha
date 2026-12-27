@@ -1,0 +1,5 @@
+[    9.100000] CFI failure at ufs_cb+0x20/0x80 (target: ufs_other+0x0/0x40; expected type: 0x1234abcd)
+[    9.200000] CFI failure at ufs_cb+0x20/0x80 (target: ufs_other+0x0/0x40; expected type: 0x1234abcd)
+[    9.300000] CFI failure at wlan_ops+0x8/0x30 (target: wlan_cb+0x0/0x20; expected type: 0x5678ef01)
+[    9.400000] CFI failure at rcu_fn+0x44/0x90 (no target information)
+[    9.400001] CPU: 1 PID: 1 Comm: swapper Tainted: G        W          7.4.0 #1

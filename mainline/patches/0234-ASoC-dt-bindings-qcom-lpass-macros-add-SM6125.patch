@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 19:40:09 +0000
+Subject: [PATCH] ASoC: dt-bindings: qcom: lpass macros: add SM6125
+
+SM6125 (trinket) has the same RX/TX/VA macro blocks as SM6115, but its
+ADSP firmware rejects the LPASS core hardware vote (AFE 0x100f4 answers
+"unsupported"), so LPASS_HW_DCODEC_VOTE can never be enabled there, and
+the downstream trinket tree never uses it. The sm6115 schema requires a
+"dcodec" clock, so an SM6125 DT that leaves it out fails dtbs_check, and
+one that adds it fails to probe. "dcodec" is optional in all three
+drivers.
+
+RX and TX macros: the sm6115 driver data works unchanged on SM6125, so
+add qcom,sm6125-lpass-{rx,tx}-macro with the sm6115 compatible as
+fallback, and clocks mclk, npl, fsgen.
+
+VA macro: the driver already has its own qcom,sm6125-lpass-va-macro
+entry, because the sm6115 data reads the codec version from CORE_ID
+registers that read 0 on SM6125 and expects a VA SoundWire master that
+SM6125 lacks, so sm6115 is no valid fallback. Add the compatible on its
+own, with clocks mclk and npl (the TX core MCLK and NPL feed it; the
+ADSP refuses VA_CORE_MCLK).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/sound/qcom,lpass-rx-macro.yaml   | 19 +++++++++++++++++++
+ .../bindings/sound/qcom,lpass-tx-macro.yaml   | 19 +++++++++++++++++++
+ .../bindings/sound/qcom,lpass-va-macro.yaml   | 16 ++++++++++++++++
+ 3 files changed, 54 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/sound/qcom,lpass-rx-macro.yaml b/Documentation/devicetree/bindings/sound/qcom,lpass-rx-macro.yaml
+index 4988e7e..e85ba61 100644
+--- a/Documentation/devicetree/bindings/sound/qcom,lpass-rx-macro.yaml
++++ b/Documentation/devicetree/bindings/sound/qcom,lpass-rx-macro.yaml
+@@ -27,6 +27,9 @@ properties:
+               - qcom,sm8750-lpass-rx-macro
+               - qcom,x1e80100-lpass-rx-macro
+           - const: qcom,sm8550-lpass-rx-macro
++      - items:
++          - const: qcom,sm6125-lpass-rx-macro
++          - const: qcom,sm6115-lpass-rx-macro
+ 
+   reg:
+     maxItems: 1
+@@ -83,6 +86,22 @@ allOf:
+                 - const: npl
+                 - const: fsgen
+ 
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: qcom,sm6125-lpass-rx-macro
++    then:
++      properties:
++        clocks:
++          minItems: 3
++          maxItems: 3
++        clock-names:
++          items:
++            - const: mclk
++            - const: npl
++            - const: fsgen
++
+   - if:
+       properties:
+         compatible:
+diff --git a/Documentation/devicetree/bindings/sound/qcom,lpass-tx-macro.yaml b/Documentation/devicetree/bindings/sound/qcom,lpass-tx-macro.yaml
+index d8682ff..ce6f497 100644
+--- a/Documentation/devicetree/bindings/sound/qcom,lpass-tx-macro.yaml
++++ b/Documentation/devicetree/bindings/sound/qcom,lpass-tx-macro.yaml
+@@ -27,6 +27,9 @@ properties:
+               - qcom,sm8750-lpass-tx-macro
+               - qcom,x1e80100-lpass-tx-macro
+           - const: qcom,sm8550-lpass-tx-macro
++      - items:
++          - const: qcom,sm6125-lpass-tx-macro
++          - const: qcom,sm6115-lpass-tx-macro
+ 
+   reg:
+     maxItems: 1
+@@ -107,6 +110,22 @@ allOf:
+             - const: dcodec
+             - const: fsgen
+ 
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: qcom,sm6125-lpass-tx-macro
++    then:
++      properties:
++        clocks:
++          minItems: 3
++          maxItems: 3
++        clock-names:
++          items:
++            - const: mclk
++            - const: npl
++            - const: fsgen
++
+   - if:
+       properties:
+         compatible:
+diff --git a/Documentation/devicetree/bindings/sound/qcom,lpass-va-macro.yaml b/Documentation/devicetree/bindings/sound/qcom,lpass-va-macro.yaml
+index aea31fb..9cf1b9e 100644
+--- a/Documentation/devicetree/bindings/sound/qcom,lpass-va-macro.yaml
++++ b/Documentation/devicetree/bindings/sound/qcom,lpass-va-macro.yaml
+@@ -15,6 +15,7 @@ properties:
+       - enum:
+           - qcom,sc7280-lpass-va-macro
+           - qcom,sm6115-lpass-va-macro
++          - qcom,sm6125-lpass-va-macro
+           - qcom,sm8250-lpass-va-macro
+           - qcom,sm8450-lpass-va-macro
+           - qcom,sm8550-lpass-va-macro
+@@ -101,6 +102,21 @@ allOf:
+               - const: mclk
+               - const: macro
+               - const: dcodec
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: qcom,sm6125-lpass-va-macro
++    then:
++      properties:
++        clocks:
++          minItems: 2
++          maxItems: 2
++        clock-names:
++          items:
++            - const: mclk
++            - const: npl
++
+   - if:
+       properties:
+         compatible:
+-- 
+2.53.0
+

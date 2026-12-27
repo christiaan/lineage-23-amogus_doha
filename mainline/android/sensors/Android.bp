@@ -89,7 +89,8 @@ sh_binary {
 // Our AIDL sensors HAL (#225, S4): ISensors V3 over the SSC (QRTR, QMI
 // service 400), same shape as AOSP's sensors/aidl/default, SSC protocol
 // from ssc-common.h. ssc_core.cpp has no Android dependency; its host
-// test is ssc_core_test.cpp (plain g++, not built here). Never built yet.
+// test is ssc_core_test.cpp (plain g++, not built here; it is run by
+// mainline/tests/run-host-tests.sh).
 cc_binary {
     name: "android.hardware.sensors-service.doha",
     defaults: ["doha_sensors_defaults"],

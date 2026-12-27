@@ -1,0 +1,13 @@
+Note: Google Test filter = -*ChangeVibrationAmplitude*:*OnThenOffBeforeTimeout*
+[==========] Running 4 tests from 1 test suite.
+[----------] 4 tests from Vibrator/VibratorAidl
+[ RUN      ] Vibrator/VibratorAidl.OnWithCallback/TOP_LEVEL_VIBRATOR_0
+[       OK ] Vibrator/VibratorAidl.OnWithCallback/TOP_LEVEL_VIBRATOR_0 (262 ms)
+[ RUN      ] Vibrator/VibratorAidl.ValidateEffect/TOP_LEVEL_VIBRATOR_0
+[       OK ] Vibrator/VibratorAidl.ValidateEffect/TOP_LEVEL_VIBRATOR_0 (351 ms)
+[ RUN      ] Vibrator/VibratorAidl.InvalidEffectsUnsupported/TOP_LEVEL_VIBRATOR_0
+[       OK ] Vibrator/VibratorAidl.InvalidEffectsUnsupported/TOP_LEVEL_VIBRATOR_0 (2 ms)
+[ RUN      ] Vibrator/VibratorAidl.GetQFactor/TOP_LEVEL_VIBRATOR_0
+[       OK ] Vibrator/VibratorAidl.GetQFactor/TOP_LEVEL_VIBRATOR_0 (1 ms)
+[==========] 4 tests from 1 test suite ran. (620 ms total)
+[  PASSED  ] 4 tests.

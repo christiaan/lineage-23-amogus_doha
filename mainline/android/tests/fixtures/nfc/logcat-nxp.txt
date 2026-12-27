@@ -1,0 +1,2 @@
+12-22 08:57:27.762   460  1729 D NxpTml  : Write errno : 6
+12-22 08:57:27.762   460   466 E NxpHal  : write_unlocked failed - NFCC Maybe in Standby Mode (max count = 0x6)

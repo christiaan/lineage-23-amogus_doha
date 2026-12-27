@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The notch: the value of the LineageOS build's dohaFrameworkOverlay.
+         A DEVICE_PACKAGE_OVERLAYS entry loses to vendor/lineage's 28dp. -->
+    <dimen name="status_bar_height_portrait">80.0px</dimen>
+</resources>

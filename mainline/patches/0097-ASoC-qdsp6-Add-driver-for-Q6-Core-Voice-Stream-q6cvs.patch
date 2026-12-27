@@ -73,7 +73,7 @@ index 000000000..440715870
 +
 +MODULE_AUTHOR("Stephan Gerhold <stephan@gerhold.net>");
 +MODULE_DESCRIPTION("Q6 Core Voice Stream");
-+MODULE_LICENSE("GPL v2");
++MODULE_LICENSE("GPL");
 diff --git a/sound/soc/qcom/qdsp6/q6cvs.h b/sound/soc/qcom/qdsp6/q6cvs.h
 new file mode 100644
 index 000000000..5c204682c

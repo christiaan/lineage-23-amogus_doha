@@ -1,0 +1,74 @@
+[==========] Running 331 tests from 29 test suites.
+[----------] Global test environment set-up.
+[       OK ] InstanceTest.FeatureVersionInAidl (4 ms)
+[       OK ] SecureElementProvisioningTest.ValidConfigurations (0 ms)
+
+[==========] 331 tests from 29 test suites ran.
+[  PASSED  ] 270 tests.
+[  SKIPPED ] 34 tests, listed below:
+[  SKIPPED ] SecureElementProvisioningTest.StrongBoxDoesNotImplementTeeMethods
+[  SKIPPED ] SecureElementProvisioningTest.UnimplementedTest
+[  SKIPPED ] SecureElementProvisioningTest.ChallengeQualityTest
+[  SKIPPED ] SecureElementProvisioningTest.ProvisioningTest
+[  SKIPPED ] SecureElementProvisioningTest.InvalidProvisioningTest
+[  SKIPPED ] PerInstance/AttestKeyTest.SecondIMEIAttestationIDSuccess/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/AttestKeyTest.MultipleIMEIAttestationIDSuccess/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/AttestKeyTest.SwappedIMEIAttestationIDSuccess/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/AuthTest.TimeoutAuthenticationIncorrectTimestampToken/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/AuthTest.ImportWrappedKeyAuthPerOperation/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/DeviceUniqueAttestationTest.RsaDeviceUniqueAttestation/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/DeviceUniqueAttestationTest.EcdsaDeviceUniqueAttestation/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/DeviceUniqueAttestationTest.EcdsaDeviceUniqueAttestationID/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/DeviceUniqueAttestationTest.EcdsaDeviceUniqueAttestationMismatchID/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/KeyBlobUpgradeTest.UpgradeKeyBlobsBefore/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/KeyBlobUpgradeTest.UpgradeKeyBlobsAfter/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/KeyBlobUpgradeTest.UseKeyBlobsBeforeOrAfter/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/KeyBlobUpgradeTest.DeleteRRKeyBlobsAfter/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/NewKeyGenerationTest.RsaWithRkpAttestation/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/NewKeyGenerationTest.EcdsaWithRkpAttestation/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/ImportKeyTest.EcdsaSuccessCurveNotSpecified/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/ImportWrappedKeyTest.RsaKey/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/ImportWrappedKeyTest.EcKey/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/UsageCountLimitTest.TestSingleUseKeyAndRollbackResistance/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/GetHardwareInfoTest.GetHardwareInfoNonEmptyNames/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/KeyDeletionTest.DeleteKey/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/KeyDeletionTest.DeleteInvalidKey/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/KeyDeletionTest.DeleteAllKeys/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/VsrRequirementTest.Vsr13Test/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/VsrRequirementTest.Vsr14Test/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/VsrRequirementTest.Vsr16Test/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/VsrRequirementTest.Vsr17Test/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/MlDsaTest.ImportWrappedRawSeed/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  SKIPPED ] PerInstance/StrongBoxMlDsaTest.KeyGenerationFails/0_android_hardware_security_keymint_IKeyMintDevice_default
+[  FAILED  ] 27 tests, listed below:
+[  FAILED  ] InstanceTest.AidlVersionInFeature
+[  FAILED  ] SecureElementProvisioningTest.TeeOnly
+[  FAILED  ] PerInstance/AttestKeyTest.AllRsaSizes/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/AttestKeyTest.RsaAttestedAttestKeys/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/AttestKeyTest.RsaAttestKeyChaining/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/AttestKeyTest.EcAttestKeyChaining/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/AttestKeyTest.AlternateAttestKeyChaining/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/AttestKeyTest.AllEcCurves/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/AttestKeyTest.EcdsaAttestationID/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/BootloaderStateTest.BootloaderIsUnlocked/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/BootloaderStateTest.VbStateIsUnverified/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/BootloaderStateTest.VbmetaDigest/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/NewKeyGenerationTest.RsaWithAttestation/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/NewKeyGenerationTest.RsaEncryptionWithAttestation/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/NewKeyGenerationTest.LimitedUsageRsaWithAttestation/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/NewKeyGenerationTest.EcdsaAttestation/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/NewKeyGenerationTest.EcdsaAttestationCurve25519/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/NewKeyGenerationTest.EcdsaAttestationTags/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/NewKeyGenerationTest.EcdsaAttestationIdTags/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/NewKeyGenerationTest.EcdsaAttestationIdAllTags/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/NewKeyGenerationTest.DeviceIdAttestationDisabled/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/NewKeyGenerationTest.EcdsaAttestationUniqueIdLargeDates/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/NewKeyGenerationTest.EcdsaAttestationUniqueId/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/NewKeyGenerationTest.EcdsaAttestationTagNoApplicationId/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/NewKeyGenerationTest.AttestationApplicationIDLengthProperlyEncoded/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/MlDsaTest.GenerateWithAttestation/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+[  FAILED  ] PerInstance/MlDsaTest.AttestToEcdsaKey/0_android_hardware_security_keymint_IKeyMintDevice_default, where GetParam() = "android.hardware.security.keymint.IKeyMintDevice/default"
+
+27 FAILED TESTS
+  YOU HAVE 2 DISABLED TESTS
+

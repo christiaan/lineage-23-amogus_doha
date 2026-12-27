@@ -23,7 +23,12 @@
 #
 # Sets vendor.doha.efs_ro=1 only when every partition reports
 # read-only; rmtfs, and with it the modem, doesn't start otherwise.
-d=/dev/block/by-name
+# Host selftest overrides only (tests/modem-helpers-selftest.sh); unset, the
+# paths are the real ones.
+d=${DOHA_BYNAME:-/dev/block/by-name}
+fsgdir=${DOHA_FSG_DIR:-/mnt/vendor/fsg}
+mounts=${DOHA_PROC_MOUNTS:-/proc/mounts}
+kmsg=${DOHA_KMSG:-/dev/kmsg}
 for p in modemst1 modemst2 fsc fsg_a fsg_b; do
 	if [ "$(blockdev --getro "$d/$p")" != 1 ]; then
 		log -p e -t doha-rmtfs-prep "$d/$p is not read-only; rmtfs and the modem stay off"
@@ -36,15 +41,22 @@ _a|_b) ;;
 *) log -p e -t doha-rmtfs-prep "unknown slot suffix '$slot'"; exit 1 ;;
 esac
 
-r=/mnt/vendor/rmtfs
+r=${DOHA_RMTFS_DIR:-/mnt/vendor/rmtfs}
 [ -d "$r" ] || { log -p e -t doha-rmtfs-prep "no $r"; exit 1; }
 rm -f "$r/modemst1" "$r/modemst2" "$r/fsc" "$r/fsg"
 for p in modemst1 modemst2 fsc; do
-	if [ -e "$d/$p" ]; then ln -s "$d/$p" "$r/$p"; else ln -s "$d/$p$slot" "$r/$p"; fi
+	# Only the node whose read-only flag was checked above is linked; a
+	# slot-suffixed one would be unchecked and unlabelled, so refuse.
+	if [ ! -e "$d/$p" ]; then
+		log -p e -t doha-rmtfs-prep "$d/$p vanished; rmtfs and the modem stay off"
+		echo "doha-rmtfs-prep: $d/$p missing, refusing" >> "$kmsg"
+		exit 1
+	fi
+	ln -s "$d/$p" "$r/$p"
 done
 
 fsgok=0
-grep -q " /mnt/vendor/fsg ext4 " /proc/mounts && fsgok=1
+grep -q " $fsgdir ext4 " "$mounts" && fsgok=1
 
 img=
 if [ $fsgok = 1 ]; then
@@ -63,11 +75,11 @@ if [ $fsgok = 1 ]; then
 		# Try the dsds name first, then the non-dsds one.
 		for n in ${fsgid:+${dev}_${fsgid}_${dsds}${radio}} ${dev}_${dsds}${radio} \
 		         ${fsgid:+${dev}_${fsgid}_${radio}} ${dev}_${radio}; do
-			if [ -f "/mnt/vendor/fsg/$n.img.gz" ]; then img=$n.img.gz; break; fi
+			if [ -f "$fsgdir/$n.img.gz" ]; then img=$n.img.gz; break; fi
 		done
 	fi
 fi
-if [ -n "$img" ] && zcat "/mnt/vendor/fsg/$img" > "$r/fsg" && [ -s "$r/fsg" ]; then
+if [ -n "$img" ] && zcat "$fsgdir/$img" > "$r/fsg" && [ -s "$r/fsg" ]; then
 	chmod 0400 "$r/fsg"
 	msg="FSG image $img ($(wc -c < "$r/fsg") bytes)"
 else
@@ -75,10 +87,14 @@ else
 	# will most likely stay offline with it, hence the loud message.
 	rm -f "$r/fsg"
 	ln -s "$d/fsg$slot" "$r/fsg"
-	echo "doha-rmtfs: no FSG image for $dev/$radio, modem will likely stay offline" > /dev/kmsg
+	if [ $fsgok = 1 ]; then
+		echo "doha-rmtfs: no FSG image for $dev/$radio, modem will likely stay offline" >> "$kmsg"
+	else
+		echo "doha-rmtfs: fsg not mounted at $fsgdir, modem will likely stay offline" >> "$kmsg"
+	fi
 	msg="no FSG image for radio '$radio' dualsim '$(getprop ro.boot.dualsim)' (fsg mounted: $fsgok): serving the raw fsg$slot partition"
 fi
 log -p i -t doha-rmtfs-prep "$msg"
-echo "doha-rmtfs-prep: $msg" > /dev/kmsg
+echo "doha-rmtfs-prep: $msg" >> "$kmsg"
 setprop vendor.doha.efs_ro 1
 log -p i -t doha-rmtfs-prep "EFS partitions read-only, slot ${slot#_}"

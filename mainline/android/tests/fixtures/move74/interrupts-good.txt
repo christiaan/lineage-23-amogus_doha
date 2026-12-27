@@ -1,0 +1,3 @@
+           CPU0       CPU1
+ 11:       1234       1000     GICv3  30 Level     arch_timer
+ 87:          0          0     GICv3 276 Edge      apps_wdog_bark

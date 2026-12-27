@@ -1,0 +1,1 @@
+sound card gone (ADSP stopped or restarting); mixer is set again when it is back

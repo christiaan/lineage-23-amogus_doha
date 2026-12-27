@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 23 Dec 2026 12:00:00 +0000
+Subject: [PATCH] thermal: qcom: lmh: support SM6125, one interrupt for
+ both clusters
+
+On SM6125 one LMh (LLM) block at 0xf550800 serves both CPU clusters,
+with one interrupt, SPI 37, which is cleared by writing LLM +0x8. The
+downstream msm-4.14 kernel requests SPI 37 twice with IRQF_SHARED, one
+handler per cluster, and neither can tell which cluster fired. Mainline
+cpufreq-hw on OSM SoCs cannot clear the interrupt itself and requests
+each dcvsh-irq-N without IRQF_SHARED, so the LMh interrupt has to come
+through lmh.c's domain, and that domain has one entry and raises only
+hwirq 0.
+
+Add a qcom,sm6125-lmh match with a new LMH_SHARED_CLUSTERS flag:
+
+- the domain gets two hwirqs, one per cluster, and the parent handler
+  raises both, since the cluster cannot be told apart; each cpufreq
+  policy then compares the frequency the hardware runs (+0x704) with its
+  own request and re-enables its interrupt when it is not limited;
+- the parent interrupt is enabled while any child is enabled and
+  disabled when the last one is, counted under a lock, so one cluster
+  masking its child does not mask the other cluster's;
+- the thermal thresholds are still set for the one node id from the
+  "cpus" phandle (cpu0, cluster 0), as downstream does: the boot
+  firmware already runs the algorithm on both clusters.
+
+LMH_ENABLE_ALGOS is not set: downstream never sends the algorithm
+enable calls on this SoC (no qcom,legacy-lmh-enable). Every other SoC
+keeps a one-entry domain, and its enable/disable sequence is unchanged
+(one child: the count goes 0 -> 1 -> 0 as before).
+
+Draft for doha (Forgejo #232): compiled only, not run on hardware.
+---
+ drivers/thermal/qcom/lmh.c | 70 ++++++++++++++++++++++++++++++++------
+ 1 file changed, 59 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/thermal/qcom/lmh.c b/drivers/thermal/qcom/lmh.c
+index 6bfe25021..5fa651e32 100644
+--- a/drivers/thermal/qcom/lmh.c
++++ b/drivers/thermal/qcom/lmh.c
+@@ -30,22 +30,44 @@
+ 
+ #define LMH_REG_DCVS_INTR_CLR		0x8
+ 
+-#define LMH_ENABLE_ALGOS		1
++#define LMH_ENABLE_ALGOS		BIT(0)
++/*
++ * One LMh block and one interrupt serve both CPU clusters (SM6125): the
++ * domain gets one hwirq per cluster, 0 and 1, and the hardware cannot
++ * tell which cluster raised the interrupt.
++ */
++#define LMH_SHARED_CLUSTERS		BIT(1)
++
++#define LMH_MAX_IRQS			2
+ 
+ struct lmh_hw_data {
+ 	void __iomem *base;
+ 	struct irq_domain *domain;
+ 	int irq;
++	unsigned int nr_irqs;
++	/* Children (hwirqs) that are enabled; the parent is on while any is */
++	unsigned long enabled;
++	raw_spinlock_t lock;
+ };
+ 
+ static irqreturn_t lmh_handle_irq(int hw_irq, void *data)
+ {
+ 	struct lmh_hw_data *lmh_data = data;
+-	int irq = irq_find_mapping(lmh_data->domain, 0);
++	unsigned int i;
++	int irq;
+ 
+-	/* Call the cpufreq driver to handle the interrupt */
+-	if (irq)
+-		generic_handle_irq(irq);
++	/*
++	 * Call the cpufreq driver to handle the interrupt. With a shared
++	 * interrupt the cluster that is limited cannot be told apart, so
++	 * raise every child; each cpufreq policy then compares the frequency
++	 * the hardware runs with its own request and re-enables its child
++	 * when it is not limited.
++	 */
++	for (i = 0; i < lmh_data->nr_irqs; i++) {
++		irq = irq_find_mapping(lmh_data->domain, i);
++		if (irq)
++			generic_handle_irq(irq);
++	}
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -53,17 +75,33 @@ static irqreturn_t lmh_handle_irq(int hw_irq, void *data)
+ static void lmh_enable_interrupt(struct irq_data *d)
+ {
+ 	struct lmh_hw_data *lmh_data = irq_data_get_irq_chip_data(d);
++	unsigned long flags, was;
++
++	raw_spin_lock_irqsave(&lmh_data->lock, flags);
++	was = lmh_data->enabled;
++	lmh_data->enabled |= BIT(irqd_to_hwirq(d));
+ 
+ 	/* Clear the existing interrupt */
+ 	writel(0xff, lmh_data->base + LMH_REG_DCVS_INTR_CLR);
+-	enable_irq(lmh_data->irq);
++	/* The parent is shared by all children: enable it only once */
++	if (!was)
++		enable_irq(lmh_data->irq);
++	raw_spin_unlock_irqrestore(&lmh_data->lock, flags);
+ }
+ 
+ static void lmh_disable_interrupt(struct irq_data *d)
+ {
+ 	struct lmh_hw_data *lmh_data = irq_data_get_irq_chip_data(d);
++	unsigned long flags, was;
+ 
+-	disable_irq_nosync(lmh_data->irq);
++	raw_spin_lock_irqsave(&lmh_data->lock, flags);
++	was = lmh_data->enabled;
++	lmh_data->enabled &= ~BIT(irqd_to_hwirq(d));
++
++	/* Keep the parent on while another child still wants it */
++	if (was && !lmh_data->enabled)
++		disable_irq_nosync(lmh_data->irq);
++	raw_spin_unlock_irqrestore(&lmh_data->lock, flags);
+ }
+ 
+ static struct irq_chip lmh_irq_chip = {
+@@ -101,7 +139,7 @@ static int lmh_probe(struct platform_device *pdev)
+ 	struct device_node *cpu_node;
+ 	struct lmh_hw_data *lmh_data;
+ 	int temp_low, temp_high, temp_arm, cpu_id, ret;
+-	unsigned int enable_alg;
++	unsigned long flags;
+ 	u32 node_id;
+ 
+ 	if (!qcom_scm_is_available())
+@@ -111,6 +149,8 @@ static int lmh_probe(struct platform_device *pdev)
+ 	if (!lmh_data)
+ 		return -ENOMEM;
+ 
++	raw_spin_lock_init(&lmh_data->lock);
++
+ 	lmh_data->base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(lmh_data->base))
+ 		return PTR_ERR(lmh_data->base);
+@@ -143,6 +183,11 @@ static int lmh_probe(struct platform_device *pdev)
+ 	 * Only sdm845 has lmh hardware currently enabled from hlos. If this is needed
+ 	 * for other platforms, revisit this to check if the <cpu-id, node-id> should be part
+ 	 * of a dt match table.
++	 *
++	 * With LMH_SHARED_CLUSTERS the node points at cpu0 and the thresholds
++	 * below are set for cluster 0 only, as the downstream (msm-4.14)
++	 * driver does on SM6125; the firmware already runs the algorithm on
++	 * both clusters.
+ 	 */
+ 	if (cpu_id == 0) {
+ 		node_id = LMH_CLUSTER0_NODE_ID;
+@@ -156,9 +201,10 @@ static int lmh_probe(struct platform_device *pdev)
+ 	if (!qcom_scm_lmh_dcvsh_available())
+ 		return -EINVAL;
+ 
+-	enable_alg = (uintptr_t)of_device_get_match_data(dev);
++	flags = (uintptr_t)of_device_get_match_data(dev);
++	lmh_data->nr_irqs = (flags & LMH_SHARED_CLUSTERS) ? LMH_MAX_IRQS : 1;
+ 
+-	if (enable_alg) {
++	if (flags & LMH_ENABLE_ALGOS) {
+ 		ret = qcom_scm_lmh_dcvsh(LMH_SUB_FN_CRNT, LMH_ALGO_MODE_ENABLE, 1,
+ 					 LMH_NODE_DCVS, node_id, 0);
+ 		if (ret)
+@@ -211,7 +257,8 @@ static int lmh_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	lmh_data->irq = platform_get_irq(pdev, 0);
+-	lmh_data->domain = irq_domain_create_linear(dev_fwnode(dev), 1, &lmh_irq_ops, lmh_data);
++	lmh_data->domain = irq_domain_create_linear(dev_fwnode(dev), lmh_data->nr_irqs,
++						    &lmh_irq_ops, lmh_data);
+ 	if (!lmh_data->domain) {
+ 		dev_err(dev, "Error adding irq_domain\n");
+ 		return -EINVAL;
+@@ -233,6 +280,7 @@ static int lmh_probe(struct platform_device *pdev)
+ static const struct of_device_id lmh_table[] = {
+ 	{ .compatible = "qcom,sc8180x-lmh", },
+ 	{ .compatible = "qcom,sdm845-lmh", .data = (void *)LMH_ENABLE_ALGOS},
++	{ .compatible = "qcom,sm6125-lmh", .data = (void *)LMH_SHARED_CLUSTERS},
+ 	{ .compatible = "qcom,sm8150-lmh", },
+ 	{}
+ };
+-- 
+2.53.0
+

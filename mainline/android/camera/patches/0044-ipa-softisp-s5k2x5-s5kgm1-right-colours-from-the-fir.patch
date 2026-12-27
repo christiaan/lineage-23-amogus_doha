@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 19:05:00 +0000
+Subject: [PATCH 44/44] ipa: softisp: s5k2x5, s5kgm1: right colours from the
+ first frames
+
+With the colour matrix the preview started with a strong green-yellow
+cast that took about 40 frames to go away (doha_android#347): the white
+balance started at gains of 1.0, while these sensors need about 1.3 for
+red and 2.5 for blue indoors.
+
+Give both tuning files starting gains and a fast start. The files without
+the matrix stay as they are.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/ipa/softisp/data/s5k2x5.yaml | 9 +++++++++
+ src/ipa/softisp/data/s5kgm1.yaml | 9 +++++++++
+ 2 files changed, 18 insertions(+)
+
+diff --git a/src/ipa/softisp/data/s5k2x5.yaml b/src/ipa/softisp/data/s5k2x5.yaml
+index d9cbc7b..0f425fb 100644
+--- a/src/ipa/softisp/data/s5k2x5.yaml
++++ b/src/ipa/softisp/data/s5k2x5.yaml
+@@ -9,7 +9,16 @@ algorithms:
+   - BlackLevel:
+       # 64 at 10 bits, as a 16-bit value
+       blackLevel: 4096
++  # The colour matrix also amplifies the cast of a wrong white balance, so
++  # start near the right gains and go to the measured ones at once.
+   - Awb:
++      startupFrames: 6
++      # Only the gains of the first frames, not a calibration: both sensors
++      # measured red 1.2-1.3, blue 2.0-2.6 in warm indoor light, daylight
++      # needs more red and less blue.
++      colourGains:
++        - ct: 5000
++          gains: [ 1.4, 2.1 ]
+   # Borrowed, not measured: the 4640 K matrix of the Sony IMX708 in
+   # src/ipa/rpi/pisp/data/imx708.json (Raspberry Pi Ltd, BSD-2-Clause).
+   # A phone-class sensor with an IR cut filter and one of the milder
+diff --git a/src/ipa/softisp/data/s5kgm1.yaml b/src/ipa/softisp/data/s5kgm1.yaml
+index c02aac7..b369b26 100644
+--- a/src/ipa/softisp/data/s5kgm1.yaml
++++ b/src/ipa/softisp/data/s5kgm1.yaml
+@@ -9,7 +9,16 @@ algorithms:
+   - BlackLevel:
+       # 64 at 10 bits, as a 16-bit value
+       blackLevel: 4096
++  # The colour matrix also amplifies the cast of a wrong white balance, so
++  # start near the right gains and go to the measured ones at once.
+   - Awb:
++      startupFrames: 6
++      # Only the gains of the first frames, not a calibration: both sensors
++      # measured red 1.2-1.3, blue 2.0-2.6 in warm indoor light, daylight
++      # needs more red and less blue.
++      colourGains:
++        - ct: 5000
++          gains: [ 1.4, 2.1 ]
+   # Borrowed, not measured: the 4640 K matrix of the Sony IMX708 in
+   # src/ipa/rpi/pisp/data/imx708.json (Raspberry Pi Ltd, BSD-2-Clause).
+   # A phone-class sensor with an IR cut filter and one of the milder
+-- 
+2.53.0
+

@@ -149,6 +149,7 @@ class SscSensors : public BnSensors {
     std::unique_ptr<AidlMessageQueue<int32_t, SynchronizedReadWrite>> mWakeLockQueue;
     EventFlag* mEventQueueFlag = nullptr;
     std::shared_ptr<ISensorsCallback> mCallback;
+    std::mutex mInitLock;  // serialises initialize()'s join/restart of mWakeLockThread
     std::thread mWakeLockThread;
     std::atomic_bool mWakeLockRun{false};
     std::mutex mWakeLockLock;

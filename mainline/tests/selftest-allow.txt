@@ -1,0 +1,3 @@
+# Scripts under mainline/android/ that have a `selftest)` case label but are
+# deliberately not in run-host-tests.sh. One path (relative to android/) per
+# line, then a reason. Empty on purpose: add a line, not a hole.

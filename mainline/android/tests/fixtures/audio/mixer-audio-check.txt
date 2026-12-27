@@ -1,0 +1,14 @@
+PRI_MI2S_RX Audio Mixer MultiMedia1: Off 
+PRI_MI2S_RX Audio Mixer MultiMedia2: On 
+ASP2TX1 Input 1: ASP1RX1 
+ASP2TX2 Input 1: ASP1RX2 
+SPK PCM Source: ASP 
+SPK Analog PCM Volume: 10 
+SPK Digital PCM Volume: 769 
+MultiMedia1 Mixer PRI_MI2S_TX: On 
+MultiMedia2 Mixer PRI_MI2S_TX: Off
+MultiMedia1 Mixer TX_CODEC_DMA_TX_3: On  
+ASP1TX1 Input 1: None 
+ASP1TX2 Input 1: None 
+SPK ASP TX1 Source: VMON 
+SPK ASP TX2 Source: IMON 

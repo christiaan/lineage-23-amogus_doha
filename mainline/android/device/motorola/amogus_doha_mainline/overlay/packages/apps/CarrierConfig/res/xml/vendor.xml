@@ -1,0 +1,22 @@
+<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<!-- The display settings of the LineageOS 24.0 build's vendor.xml
+     (device/qcom/common): "4G" instead of "LTE" in the status bar, the "4G+"
+     icon with carrier aggregation, and no IMS APN in the APN list, with its
+     exceptions for three German networks. Its IMS switches (VoLTE, Wi-Fi
+     calling, video) are not copied: mainline's IMS is different (#240). -->
+<carrier_config_list>
+    <carrier_config>
+        <boolean name="hide_ims_apn_bool" value="true" />
+        <boolean name="show_4g_for_lte_data_icon_bool" value="true" />
+        <boolean name="hide_lte_plus_data_icon_bool" value="false" />
+    </carrier_config>
+    <carrier_config mcc="262" mnc="03">
+        <boolean name="show_4g_for_lte_data_icon_bool" value="false" />
+    </carrier_config>
+    <carrier_config mcc="262" mnc="07">
+        <boolean name="show_4g_for_lte_data_icon_bool" value="false" />
+    </carrier_config>
+    <carrier_config mcc="262" mnc="11">
+        <boolean name="show_4g_for_lte_data_icon_bool" value="false" />
+    </carrier_config>
+</carrier_config_list>

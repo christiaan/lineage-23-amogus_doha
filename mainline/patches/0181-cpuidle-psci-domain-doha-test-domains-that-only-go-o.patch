@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 19 Dec 2026 15:21:07 +0000
+Subject: [PATCH] cpuidle: psci-domain: doha test: domains that only go off in
+ suspend
+
+doha #232 needs a power domain above both CPU clusters, with the MPM as
+its parent: when it goes off, the MPM driver hands the wakeup list and
+timer to the RPM, and the domain's PSCI state is the system state, after
+which only MPM pins and the MPM timer wake the SoC. Neither may happen in
+CPU idle: the MPM timer would have to hold the next hrtimer, which no
+merged driver writes, and a too long min-residency-us isn't a safe way to
+keep the governor out.
+
+So a domain marked "qcom,suspend-only" gets its own governor: never in
+CPU idle or hotplug (power_down_ok), only in s2idle (system_power_down_ok,
+after tick_freeze() set SYSTEM_SUSPEND), and only when asked:
+cpuidle_psci_domain.system_sleep=1 lets it go off with the clusters' PSCI
+state (RPM told, nothing deeper), =2 also with its own state. The default
+0 keeps the domain on, so an image with these patches behaves as before;
+the governor also keeps the domain's "rejected" counter for real
+refusals by TZ. Writable at run time in /sys/module/.
+
+With =2 the system state only reaches TZ after the MPM told the RPM:
+genpd powers this domain off before its parent, and if the MPM's power_off
+then fails (mailbox error) genpd_sync_power_off() just counts a rejection
+and leaves this domain off. Writing the state in our power_off would then
+send the last CPU into system collapse with the RPM untold. So power_off
+only notes it, and the MPM domain's GENPD_NOTIFY_OFF (sent only after its
+power_off succeeded, on the same CPU in the same chain) writes it; on
+failure the CPU gets the clusters' state, as with =1.
+
+Not for upstream: qcom,suspend-only isn't a binding.
+
+Untested on hardware (doha #232): builds without warnings (W=1).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/cpuidle/cpuidle-psci-domain.c | 137 +++++++++++++++++++++++++-
+ 1 file changed, 136 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/cpuidle/cpuidle-psci-domain.c b/drivers/cpuidle/cpuidle-psci-domain.c
+index eed9ad946..19724c15d 100644
+--- a/drivers/cpuidle/cpuidle-psci-domain.c
++++ b/drivers/cpuidle/cpuidle-psci-domain.c
+@@ -12,6 +12,7 @@
+ #include <linux/cpu.h>
+ #include <linux/device.h>
+ #include <linux/kernel.h>
++#include <linux/moduleparam.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+@@ -44,11 +45,134 @@ static int psci_pd_power_off(struct generic_pm_domain *pd)
+ 	return 0;
+ }
+ 
++/*
++ * doha #232: a domain marked "qcom,suspend-only" (the system domain above
++ * both clusters) may only go off in system suspend: the MPM then tells the
++ * RPM, and from the system state below the kernel's timers can't wake the
++ * SoC. Opt-in, so that an image with it behaves as before until asked:
++ *   0: never off (default)
++ *   1: off in suspend, so that the RPM is told, with the clusters' PSCI state
++ *   2: off in suspend with the domain's own PSCI state (the system state)
++ */
++static unsigned int system_sleep;
++module_param(system_sleep, uint, 0644);
++MODULE_PARM_DESC(system_sleep,
++		 "Suspend-only domains: 0 never off, 1 off without a state of their own, 2 off with their state");
++
++/* CPU idle and CPU hotplug: never */
++static bool psci_pd_suspend_only_power_down_ok(struct dev_pm_domain *pd)
++{
++	return false;
++}
++
++/*
++ * s2idle: system_state becomes SYSTEM_SUSPEND in tick_freeze(), which every
++ * CPU passes before it suspends its own domain, so it's set by the time the
++ * last one gets here.
++ */
++static bool psci_pd_suspend_only_system_power_down_ok(struct dev_pm_domain *pd)
++{
++	struct generic_pm_domain *genpd = pd_to_genpd(pd);
++
++	if (!READ_ONCE(system_sleep) || system_state != SYSTEM_SUSPEND)
++		return false;
++
++	genpd->state_idx = genpd->state_count - 1;
++	return true;
++}
++
++static struct dev_power_governor psci_pd_suspend_only_gov = {
++	.power_down_ok = psci_pd_suspend_only_power_down_ok,
++	.system_power_down_ok = psci_pd_suspend_only_system_power_down_ok,
++};
++
++/*
++ * With system_sleep=2 the system state must only reach TZ once the MPM has
++ * told the RPM. genpd powers a domain off before its parent: our power_off
++ * runs first, then the MPM's, and if the MPM's fails (mailbox error)
++ * genpd_sync_power_off() only counts it as "rejected" and leaves this
++ * domain off. Had we written the system state here, the last CPU would
++ * enter system collapse with the RPM untold, waking on nothing.
++ *
++ * So power_off only notes the state, and the MPM domain's GENPD_NOTIFY_OFF,
++ * which genpd sends only after its power_off succeeded, writes it. Both run
++ * on the last CPU in one genpd_sync_power_off() chain. On failure genpd
++ * sends GENPD_NOTIFY_ON instead, the state stays the clusters' (as with
++ * system_sleep=1), and the MPM's "rejected" counter goes up.
++ */
++static struct generic_pm_domain *psci_suspend_only_pd;
++static struct generic_pm_domain *psci_suspend_only_pending;
++static struct generic_pm_domain *psci_suspend_only_parent;
++
++static int psci_pd_power_off_suspend_only(struct generic_pm_domain *pd)
++{
++	WRITE_ONCE(psci_suspend_only_pending,
++		   READ_ONCE(system_sleep) >= 2 ? pd : NULL);
++	return 0;
++}
++
++static int psci_pd_suspend_only_parent_notify(struct notifier_block *nb,
++					      unsigned long action, void *data)
++{
++	struct generic_pm_domain *pd = READ_ONCE(psci_suspend_only_pending);
++
++	switch (action) {
++	case GENPD_NOTIFY_OFF:
++		if (pd)
++			psci_pd_power_off(pd);
++		fallthrough;
++	case GENPD_NOTIFY_ON:
++		WRITE_ONCE(psci_suspend_only_pending, NULL);
++		break;
++	}
++
++	return NOTIFY_OK;
++}
++
++static struct notifier_block psci_pd_suspend_only_parent_nb = {
++	.notifier_call = psci_pd_suspend_only_parent_notify,
++};
++
++/*
++ * Called once the topology is linked. Without a parent nothing ever writes
++ * the domain's own state: system_sleep=2 then acts like 1.
++ */
++static void psci_pd_suspend_only_watch_parent(void)
++{
++	struct generic_pm_domain *pd = psci_suspend_only_pd;
++	struct gpd_link *link;
++
++	if (!pd)
++		return;
++
++	link = list_first_entry_or_null(&pd->child_links, struct gpd_link,
++					child_node);
++	if (!link) {
++		pr_warn("%s: suspend-only domain without a parent, no system state\n",
++			pd->name);
++		return;
++	}
++
++	psci_suspend_only_parent = link->parent;
++	raw_notifier_chain_register(&psci_suspend_only_parent->power_notifiers,
++				    &psci_pd_suspend_only_parent_nb);
++}
++
++static void psci_pd_suspend_only_unwatch_parent(void)
++{
++	if (psci_suspend_only_parent)
++		raw_notifier_chain_unregister(&psci_suspend_only_parent->power_notifiers,
++					      &psci_pd_suspend_only_parent_nb);
++	psci_suspend_only_parent = NULL;
++	psci_suspend_only_pd = NULL;
++}
++
+ static int psci_pd_init(struct device_node *np, bool use_osi)
+ {
+ 	struct generic_pm_domain *pd;
+ 	struct psci_pd_provider *pd_provider;
+ 	struct dev_power_governor *pd_gov;
++	bool suspend_only;
+ 	int ret = -ENOMEM;
+ 
+ 	pd = dt_idle_pd_alloc(np, psci_dt_parse_state_node);
+@@ -66,8 +190,13 @@ static int psci_pd_init(struct device_node *np, bool use_osi)
+ 	 * On a PREEMPT_RT based configuration the domain idle states are
+ 	 * supported, but only during system-wide suspend.
+ 	 */
++	suspend_only = of_property_read_bool(np, "qcom,suspend-only");
+ 	if (use_osi) {
+-		pd->power_off = psci_pd_power_off;
++		if (suspend_only) {
++			pd->power_off = psci_pd_power_off_suspend_only;
++			psci_suspend_only_pd = pd;
++		} else
++			pd->power_off = psci_pd_power_off;
+ 		pd->flags |= GENPD_FLAG_ACTIVE_WAKEUP | GENPD_FLAG_POWER_UNKNOWN;
+ 		pd->state_idx = pd->state_count ? pd->state_count - 1 : 0;
+ 	} else {
+@@ -76,6 +205,8 @@ static int psci_pd_init(struct device_node *np, bool use_osi)
+ 
+ 	/* Use governor for CPU PM domains if it has some states to manage. */
+ 	pd_gov = pd->states ? &pm_domain_cpu_gov : NULL;
++	if (suspend_only)
++		pd_gov = &psci_pd_suspend_only_gov;
+ 
+ 	ret = pm_genpd_init(pd, pd_gov, use_osi);
+ 	if (ret)
+@@ -159,6 +290,8 @@ static int psci_cpuidle_domain_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto remove_pd;
+ 
++	psci_pd_suspend_only_watch_parent();
++
+ 	if (use_osi) {
+ 		/* let's try to enable OSI. */
+ 		ret = psci_set_osi_mode(true);
+@@ -171,9 +304,11 @@ static int psci_cpuidle_domain_probe(struct platform_device *pdev)
+ 	return 0;
+ 
+ remove_pd:
++	psci_pd_suspend_only_unwatch_parent();
+ 	dt_idle_pd_remove_topology(np);
+ 	psci_pd_remove();
+ exit:
++	psci_suspend_only_pd = NULL;
+ 	pr_err("failed to create CPU PM domains ret=%d\n", ret);
+ 	return ret;
+ }
+-- 
+2.53.0
+

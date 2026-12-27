@@ -1,0 +1,7 @@
+# AOSP has no file_contexts entry for /data/nfc, so it is system_data_file
+# and the NFC service app (domain nfc, only allowed nfc_data_file) can't
+# create NfcEventLog's event_log.binpb.new there. The denial is hidden by
+# "dontaudit appdomain system_data_file:dir write", which is why p1223i-1
+# showed only "Failed to create directory for /data/nfc/event_log.binpb.new"
+# and no avc (#235). init's mkdir (system init.rc) restorecons it at boot.
+/data/nfc(/.*)?    u:object_r:nfc_data_file:s0

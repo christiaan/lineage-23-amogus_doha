@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 24 Dec 2026 14:00:00 +0000
+Subject: [PATCH] cpufreq: add an ignore_inefficient debug switch for A/B power
+ runs
+
+Patch 0217 gave the Moto G8 Plus an energy model that flags 300 MHz
+inefficient on both clusters (all low OPPs share one voltage corner), and
+since v5.16 schedutil skips inefficient rows, so idle CPUs sit at 614.4 or
+652.8 MHz and never at 300 MHz. Whether that costs screen-off power is
+unmeasured, and no runtime knob lets the same image run with the skip off:
+scaling_max_freq=300000 pins the clock instead of letting schedutil pick it.
+
+Add the module parameter cpufreq.ignore_inefficient (0644, default off). While
+set, cpufreq_frequency_table_target() behaves as if no row were inefficient.
+The energy model and EAS placement are unchanged, so it isolates the one
+effect under test. Default behaviour is unchanged.
+---
+ drivers/cpufreq/cpufreq.c | 12 ++++++++++++
+ include/linux/cpufreq.h   |  3 +++
+ 2 files changed, 15 insertions(+)
+
+diff --git a/drivers/cpufreq/cpufreq.c b/drivers/cpufreq/cpufreq.c
+index 4332cb114..b42a74c70 100644
+--- a/drivers/cpufreq/cpufreq.c
++++ b/drivers/cpufreq/cpufreq.c
+@@ -63,6 +63,18 @@ static struct cpufreq_driver *cpufreq_driver;
+ static DEFINE_PER_CPU(struct cpufreq_policy *, cpufreq_cpu_data);
+ static DEFINE_RWLOCK(cpufreq_driver_lock);
+ 
++/*
++ * Debug knob, /sys/module/cpufreq/parameters/ignore_inefficient: when set,
++ * frequency resolution treats every row of the table as efficient, so
++ * schedutil may pick a state the energy model flagged as inefficient.
++ * Read by the inline table search in <linux/cpufreq.h>.
++ */
++bool cpufreq_ignore_inefficient;
++EXPORT_SYMBOL_GPL(cpufreq_ignore_inefficient);
++module_param_named(ignore_inefficient, cpufreq_ignore_inefficient, bool, 0644);
++MODULE_PARM_DESC(ignore_inefficient,
++		 "Do not skip energy-model inefficient frequencies (A/B debugging)");
++
+ static DEFINE_STATIC_KEY_FALSE(cpufreq_freq_invariance);
+ bool cpufreq_supports_freq_invariance(void)
+ {
+diff --git a/include/linux/cpufreq.h b/include/linux/cpufreq.h
+index be1eaa43a..4282d2d70 100644
+--- a/include/linux/cpufreq.h
++++ b/include/linux/cpufreq.h
+@@ -1072,6 +1072,8 @@ static inline bool cpufreq_is_in_limits(struct cpufreq_policy *policy,
+ 	return freq == clamp_val(freq, min, max);
+ }
+ 
++extern bool cpufreq_ignore_inefficient;
++
+ static inline int cpufreq_frequency_table_target(struct cpufreq_policy *policy,
+ 						 unsigned int target_freq,
+ 						 unsigned int min,
+@@ -1079,6 +1081,7 @@ static inline int cpufreq_frequency_table_target(struct cpufreq_policy *policy,
+ 						 unsigned int relation)
+ {
+ 	bool efficiencies = policy->efficiencies_available &&
++			    !READ_ONCE(cpufreq_ignore_inefficient) &&
+ 			    (relation & CPUFREQ_RELATION_E);
+ 	int idx;
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,2 @@
+Unable to open PCM device (cannot set hw params: Invalid argument)
+Captured 0 frames

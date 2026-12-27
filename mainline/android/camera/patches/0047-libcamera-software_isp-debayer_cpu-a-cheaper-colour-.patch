@@ -1,0 +1,253 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 19:35:26 +0000
+Subject: [PATCH 47/48] libcamera: software_isp: debayer_cpu: a cheaper colour
+ matrix for NV12
+
+The matrix needed 9 table lookups, clamps and a gamma lookup for every pixel.
+On the Moto G8 Plus that took 1080p recording from 30 to 21-27 fps
+(doha_android#239), so it is off by default there.
+
+An NV12 picture has one colour per 2x2 pixels, so for NV12 and NV21 apply the
+matrix to the mean of each block in rgbToNV12(), and add the change in luma to
+the 4 pixels. The values already had their gamma then: square them, matrix,
+square root. With a gamma of 2.2 that differs from a matrix on linear values
+by 0.3 (mean) and 2 (99 %) in Lab on a recorded picture; without the matrix it
+is 6 and 18.
+
+The square root comes from the NEON estimate. Going by the instruction timing
+of the Cortex-A53 and A73 (llvm-mca) the matrix takes about a third of the time
+it did; not measured on the phone. The NEON code gives the same picture as the
+scalar code to within 1 level, and without the matrix the picture is the same
+as before.
+
+It also ends the coarse steps in dark areas that the matrix gave: its gamma
+table has 256 entries, that of the path without the matrix 1024.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/libcamera/software_isp/debayer_cpu.cpp | 125 +++++++++++++++++----
+ src/libcamera/software_isp/debayer_cpu.h   |   7 ++
+ 2 files changed, 112 insertions(+), 20 deletions(-)
+
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index 45f1e48..314f9df 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -56,6 +56,7 @@ private:
+ 	void process4(uint32_t frame, const uint8_t *src, uint8_t *dst);
+ 	void processHalf(uint32_t frame, const uint8_t *src, uint8_t *dst);
+ 	void binLines(uint8_t *dst, const uint8_t *line0, const uint8_t *line1);
++	void rgbToNV12(uint8_t *y0, uint8_t *y1, uint8_t *uv, unsigned int width);
+ 	void debayerLinePair(uint8_t *dst, unsigned int y, const uint8_t *linePointers[],
+ 			     const uint8_t *src, bool last);
+ 
+@@ -546,6 +547,9 @@ int DebayerCpu::setDebayerFunctions(PixelFormat inputFormat,
+ 	xShift_ = 0;
+ 	swapRedBlueGains_ = false;
+ 	yuvOutput_ = outputFormat == formats::NV12 || outputFormat == formats::NV21;
++	/* rgbToNV12() applies it, once per 2x2 block instead of per pixel */
++	if (yuvOutput_)
++		ccmEnabled = false;
+ 	swapUV_ = outputFormat == formats::NV21;
+ 
+ 	auto invalidFmt = []() -> int {
+@@ -703,7 +707,8 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 	if (ret != 0)
+ 		return -EINVAL;
+ 
+-	ccmEnabled_ = ccmEnabled;
++	ccmEnabled_ = ccmEnabled && !yuvOutput_;
++	blockCcmEnabled_ = ccmEnabled && yuvOutput_;
+ 
+ 	/*
+ 	 * Lookup tables must be initialized because the initial value is used for
+@@ -985,10 +990,20 @@ void DebayerCpuThread::process2(uint32_t frame, const uint8_t *src, uint8_t *dst
+ /*
+  * Convert two lines of BGR888 (B first in memory) to two luma lines and one
+  * chroma line, BT.601 full range like JPEG.
++ *
++ * A colour matrix is applied here too, to the mean of each 2x2 block instead of
++ * to every pixel: the result gives the block's chroma, and what to add to the
++ * luma of its 4 pixels. The matrix is for linear values, but these have had
++ * their gamma and contrast. Squaring them is close enough to undo that, and
++ * needs no tables.
+  */
+-static void rgbToNV12(const uint8_t *p0, const uint8_t *p1, uint8_t *y0, uint8_t *y1,
+-		      uint8_t *uv, unsigned int width, bool swapUV)
++void DebayerCpuThread::rgbToNV12(uint8_t *y0, uint8_t *y1, uint8_t *uv,
++				 unsigned int width)
+ {
++	const uint8_t *p0 = rgbLines_[0].data(), *p1 = rgbLines_[1].data();
++	const std::array<std::array<float, 3>, 3> &ccm = debayer_->blockCcm_;
++	const bool useCcm = debayer_->blockCcmEnabled_;
++	const bool swapUV = debayer_->swapUV_;
+ 	unsigned int x = 0;
+ 
+ #if defined(__aarch64__)
+@@ -1009,16 +1024,70 @@ static void rgbToNV12(const uint8_t *p0, const uint8_t *p1, uint8_t *y0, uint8_t
+ 		return vreinterpretq_s16_u16(m);
+ 	};
+ 
++	auto square = [](int16x4_t v) {
++		return vcvtq_f32_s32(vmull_s16(v, v));
++	};
++	/* The square root from an estimate, much faster than vsqrtq_f32() */
++	auto root = [](float32x4_t v) {
++		v = vminq_f32(vmaxq_f32(v, vdupq_n_f32(0.01f)), vdupq_n_f32(255 * 255));
++		float32x4_t e = vrsqrteq_f32(v);
++		e = vmulq_f32(e, vrsqrtsq_f32(vmulq_f32(v, e), e));
++		return vmovn_s32(vcvtnq_s32_f32(vmulq_f32(v, e)));
++	};
++	auto lumaOfMean = [](int16x8_t b, int16x8_t g, int16x8_t r) {
++		uint16x8_t l = vmulq_n_u16(vreinterpretq_u16_s16(b), 29);
++		l = vmlaq_n_u16(l, vreinterpretq_u16_s16(g), 150);
++		l = vmlaq_n_u16(l, vreinterpretq_u16_s16(r), 77);
++		return vreinterpretq_s16_u16(vrshrq_n_u16(l, 8));
++	};
++
+ 	for (; x + 16 <= width; x += 16) {
+ 		const uint8x16x3_t l0 = vld3q_u8(p0 + x * 3);
+ 		const uint8x16x3_t l1 = vld3q_u8(p1 + x * 3);
+ 
+-		vst1q_u8(y0 + x, luma(l0));
+-		vst1q_u8(y1 + x, luma(l1));
++		uint8x16_t luma0 = luma(l0), luma1 = luma(l1);
++		int16x8_t b = mean(l0.val[0], l1.val[0]);
++		int16x8_t g = mean(l0.val[1], l1.val[1]);
++		int16x8_t r = mean(l0.val[2], l1.val[2]);
++
++		if (useCcm) {
++			const float32x4_t linear[3][2] = {
++				{ square(vget_low_s16(b)), square(vget_high_s16(b)) },
++				{ square(vget_low_s16(g)), square(vget_high_s16(g)) },
++				{ square(vget_low_s16(r)), square(vget_high_s16(r)) },
++			};
++			const int16x8_t before = lumaOfMean(b, g, r);
++			auto row = [&](const std::array<float, 3> &m) {
++				int16x4_t half[2];
++				for (unsigned int i = 0; i < 2; i++) {
++					float32x4_t v = vmulq_n_f32(linear[0][i], m[0]);
++					v = vfmaq_n_f32(v, linear[1][i], m[1]);
++					v = vfmaq_n_f32(v, linear[2][i], m[2]);
++					half[i] = root(v);
++				}
++				return vcombine_s16(half[0], half[1]);
++			};
++			b = row(ccm[0]);
++			g = row(ccm[1]);
++			r = row(ccm[2]);
++
++			/* Each block's change, for 2 pixels of both lines */
++			const int16x8_t d = vsubq_s16(lumaOfMean(b, g, r), before);
++			const int16x8_t lo = vzip1q_s16(d, d), hi = vzip2q_s16(d, d);
++			auto add = [&](uint8x16_t l) {
++				const uint8x8_t a0 = vqmovun_s16(vreinterpretq_s16_u16(
++					vaddw_u8(vreinterpretq_u16_s16(lo), vget_low_u8(l))));
++				const uint8x8_t a1 = vqmovun_s16(vreinterpretq_s16_u16(
++					vaddw_u8(vreinterpretq_u16_s16(hi), vget_high_u8(l))));
++				return vcombine_u8(a0, a1);
++			};
++			luma0 = add(luma0);
++			luma1 = add(luma1);
++		}
++
++		vst1q_u8(y0 + x, luma0);
++		vst1q_u8(y1 + x, luma1);
+ 
+-		const int16x8_t b = mean(l0.val[0], l1.val[0]);
+-		const int16x8_t g = mean(l0.val[1], l1.val[1]);
+-		const int16x8_t r = mean(l0.val[2], l1.val[2]);
+ 		int16x8_t u = vshlq_n_s16(b, 7);
+ 		u = vmlsq_n_s16(u, g, 85);
+ 		u = vmlsq_n_s16(u, r, 43);
+@@ -1045,12 +1114,26 @@ static void rgbToNV12(const uint8_t *p0, const uint8_t *p1, uint8_t *y0, uint8_t
+ 			return (a[c] + a[c + 3] + b[c] + b[c + 3] + 2) >> 2;
+ 		};
+ 
+-		y0[x] = lumaOf(a);
+-		y0[x + 1] = lumaOf(a + 3);
+-		y1[x] = lumaOf(b);
+-		y1[x + 1] = lumaOf(b + 3);
++		int blue = meanOf(0), green = meanOf(1), red = meanOf(2);
++		int change = 0;
++		if (useCcm) {
++			const float b2 = blue * blue, g2 = green * green, r2 = red * red;
++			auto row = [&](const std::array<float, 3> &m) {
++				const float v = m[0] * b2 + m[1] * g2 + m[2] * r2;
++				return static_cast<int>(std::sqrt(std::clamp(v, 0.0f, 65025.0f)) + 0.5f);
++			};
++			change = -((29 * blue + 150 * green + 77 * red + 128) >> 8);
++			blue = row(ccm[0]);
++			green = row(ccm[1]);
++			red = row(ccm[2]);
++			change += (29 * blue + 150 * green + 77 * red + 128) >> 8;
++		}
++
++		y0[x] = std::clamp(lumaOf(a) + change, 0, 255);
++		y0[x + 1] = std::clamp(lumaOf(a + 3) + change, 0, 255);
++		y1[x] = std::clamp(lumaOf(b) + change, 0, 255);
++		y1[x + 1] = std::clamp(lumaOf(b + 3) + change, 0, 255);
+ 
+-		const int blue = meanOf(0), green = meanOf(1), red = meanOf(2);
+ 		const int u = ((128 * blue - 85 * green - 43 * red + 128) >> 8) + 128;
+ 		const int v = ((128 * red - 107 * green - 21 * blue + 128) >> 8) + 128;
+ 
+@@ -1083,9 +1166,8 @@ void DebayerCpuThread::debayerLinePair(uint8_t *dst, unsigned int y,
+ 		memcpyNextLine(linePointers);
+ 	debayer_->debayer1(rgbLines_[1].data(), linePointers);
+ 
+-	rgbToNV12(rgbLines_[0].data(), rgbLines_[1].data(), dst, dst + outputStride,
+-		  debayer_->uvPlane_ + (y / 2) * debayer_->uvStride_, width,
+-		  debayer_->swapUV_);
++	rgbToNV12(dst, dst + outputStride,
++		  debayer_->uvPlane_ + (y / 2) * debayer_->uvStride_, width);
+ }
+ 
+ /*
+@@ -1175,10 +1257,8 @@ void DebayerCpuThread::processHalf(uint32_t frame, const uint8_t *src, uint8_t *
+ 		binLines(rgbLines_[y & 1].data(), lines[1], lines[2]);
+ 
+ 		if (y & 1)
+-			rgbToNV12(rgbLines_[0].data(), rgbLines_[1].data(),
+-				  dst + (y - 1) * stride, dst + y * stride,
+-				  debayer_->uvPlane_ + (y / 2) * stride, width,
+-				  debayer_->swapUV_);
++			rgbToNV12(dst + (y - 1) * stride, dst + y * stride,
++				  debayer_->uvPlane_ + (y / 2) * stride, width);
+ 	}
+ }
+ 
+@@ -1268,6 +1348,11 @@ void DebayerCpu::updateLookupTables(const DebayerParams &params)
+ 	};
+ 	const unsigned int gammaTableSize = gammaTable_.size();
+ 
++	if (blockCcmEnabled_)
++		for (unsigned int i = 0; i < 3; i++)
++			for (unsigned int j = 0; j < 3; j++)
++				blockCcm_[i][j] = params.combinedMatrix[2 - i][2 - j];
++
+ 	const RGB<double> blackIndex = params.blackLevel * kRGBLookupSize;
+ 	const RGB<double> gains = params.gains;
+ 	const RGB<double> div = (RGB<double>(kRGBLookupSize) - blackIndex).max(1.0);
+diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+index aa9ff35..744f59a 100644
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -147,6 +147,13 @@ private:
+ 	std::array<double, kGammaLookupSize> gammaTable_;
+ 	LookupTable gammaLut_;
+ 	bool ccmEnabled_;
++
++	/*
++	 * For NV12 and NV21 the colour matrix is applied once per 2x2 block, see
++	 * rgbToNV12(). Rows and columns in the order B, G, R.
++	 */
++	std::array<std::array<float, 3>, 3> blockCcm_;
++	bool blockCcmEnabled_ = false;
+ 	DebayerParams params_;
+ 
+ 	debayerFn debayer0_;
+-- 
+2.53.0
+

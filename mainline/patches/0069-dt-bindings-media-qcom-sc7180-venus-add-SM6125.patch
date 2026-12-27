@@ -10,7 +10,7 @@ with the same clocks and domains; SM6125 does the same. The qcm2290
 (AR50_LITE) entry would not fit: wrong VPU and its min_fw 6.0.55
 rejects the 5.4 firmware.
 
-Link: Forgejo christiaan/doha_android#223
+Forgejo: christiaan/doha_android#223
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  Documentation/devicetree/bindings/media/qcom,sc7180-venus.yaml | 1 +

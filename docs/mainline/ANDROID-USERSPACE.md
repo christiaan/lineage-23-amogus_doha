@@ -64,7 +64,7 @@ device config, and a kernel.
 
 ## 3. Strategy decisions
 
-1. **Not GKI.** Mainline here is `v7.4-rc5` (STATUS and #87), with doha
+1. **Not GKI.** Mainline here is `v7.4` (STATUS and #87), with doha
    patches. Android 17 requires GKI only for devices launching with it; a
    community port on a 2019 device is outside that, and the vendor-module and
    KMI machinery would add cost for no gain (**guess**: no CTS/GMS
@@ -200,13 +200,13 @@ SurfaceFlinger (HWC3 AIDL client)
 | **Wi-Fi** | `android.hardware.wifi` AIDL (`hardware/interfaces/wifi`) with the generic wifi legacy HAL on **ath10k snoc** (WCN3990) + wpa_supplicant/hostapd from AOSP, via `nl80211` | ath10k_snoc node, `board-2.bin`, `wlan_msa_mem`; **needs modem remoteproc running** (STATUS) | medium once the modem boots | The `wifi.vendor.*` Qualcomm vendor HAL is dropped; ath10k's `cfg80211` is stock. Firmware `wlanmdsp`-style files come from the vendor partition |
 | **Bluetooth** | `android.hardware.bluetooth` AIDL default HAL using the HCI user channel (`/dev/hci0`) with the kernel `hci_qca` + serdev | serdev UART node with 4 supplies (done, `BLUETOOTH.md`) | low | WCN3950 firmware `cmnv12.bin`, `cmbtfw12.tlv` in `/vendor/firmware/qca`; the BD address has to be set from `ro.boot.btmacaddr` before use (unconfigured controller). The Qualcomm `btproperty`/`bt_adv` userspace is not needed |
 | **Power / thermal** | `PRODUCT_USES_PIXEL_POWER_HAL` is already used; keep it (it writes cpufreq/sysfs hints, not Qualcomm-specific; paths must be re-pointed). Thermal: `android.hardware.thermal` AIDL default HAL with `thermal_info_config` mapping mainline `thermal_zone*` | tsens + thermal zones (STATUS: ours, 15 zones read on hardware), cpufreq (STATUS: ours, scales; #232) | low-medium | Power HAL `power.stats` can start empty |
-| **Health / battery** | **Default health AIDL** (`android.hardware.health-service.example` style) reading `/sys/class/power_supply` | A `power_supply` for the battery. The PMI632 driver (#153) is built into the Android kernel since #302, report only, with a capacity estimated from the voltage. **No QG (fuel gauge) driver**, so no current, charge counter or cycle count (`PMI632-CHARGER.md`) | medium (level: built, not run yet; charging: open) | aospm used exactly this over the SMB2 driver. For early milestones set `ro.charger.disable_init_blank`, report a static battery via a `dummy` power_supply (kernel `test_power`), then replace |
+| **Health / battery** | **Default health AIDL** (`android.hardware.health-service.example` style) reading `/sys/class/power_supply` | A `power_supply` for the battery. The PMI632 driver (#153) is built into the Android kernel since #302, report only, with a capacity estimated from the voltage. **No QG (fuel gauge) driver**, so no current, charge counter or cycle count (`PMI632-CHARGER.md`) | medium (see the Charger and fuel gauge row in SM6125-STATUS.md; charging: open) | aospm used exactly this over the SMB2 driver. For early milestones set `ro.charger.disable_init_blank`, report a static battery via a `dummy` power_supply (kernel `test_power`), then replace |
 | **Camera** | None (as the task says). Provide only `android.hardware.camera.provider` absent; remove camera features from the manifest and `PRODUCT_COPY_FILES` feature XML | none | trivial | Apps that need a camera will see none. STATUS puts CAMSS far away |
 | **Codecs** | Software `c2.android.*` only at first. Later Codec2 V4L2 (`android.hardware.media.c2` with `libcodec2_v4l2`, in `external/v4l2_codec2` if present, **guess**) on the **Venus** driver | Venus on SM6125: **missing** (STATUS) | low now, high later | Not needed for first usable phone; video playback runs in software |
-| **Vibrator** | AIDL vibrator HAL using forcefeedback input (like aospm's `vibrator-ff`) | AW8695 driver (STATUS: missing; `aw86927` is a different chip) | medium | Or `qcom,qpnp-vibrator-ldo` on PMI632 if the on-board LRA path is used instead |
+| **Vibrator** | AIDL vibrator HAL using forcefeedback input (like aospm's `vibrator-ff`) | AW8695 driver is in our kernel and probes; the motor has vibrated, but no person has felt it yet (see SM6125-STATUS.md; `aw86927` is a different chip) | medium | Or `qcom,qpnp-vibrator-ldo` on PMI632 if the on-board LRA path is used instead |
 | **Lights** | AIDL lights HAL writing `/sys/class/backlight` and `leds` (aospm lights HAL as example) | Backlight is panel/DSI based; check panel drivers expose `backlight` | low | |
 | **USB** | `android.hardware.usb` + `usb.gadget` AIDL default (ConfigFS). Mainline gadget needs `usb_gadget` configfs functions `ffs.adb`, `mtp`, `ptp`, `rndis`, `midi` | dwc3 peripheral, PMI632 typec (STATUS) | low | This is how adb works at M0 |
-| **NFC** | Keep AOSP NFC stack with the NXP HAL (NQ-NCI): closed `nfc_nci.nqx` vs mainline `nxp-nci` ioctl-less driver | STATUS: partial | low-medium (later) | |
+| **NFC** | Keep AOSP NFC stack with the NXP HAL (NQ-NCI): closed `nfc_nci.nqx` vs mainline `nxp-nci` ioctl-less driver | Kernel `nxp-nci` powers up and answers NCI (p235a, p1222c); the Android NFC HAL is not built yet (see SM6125-STATUS.md) | low-medium (later) | |
 | **Gatekeeper / Keymint** | See section 6 | | | |
 
 ## 6. What stays closed, and how it plugs in
@@ -249,13 +249,15 @@ SurfaceFlinger (HWC3 AIDL client)
   QMI; IMS registration needs the IMS data-channel `rmnet`, the MBN
   carrier configs (`mbn_fallback` in our device tree) and carrier
   provisioning. On mainline this is the highest-risk item: no known
-  open path. Put calls on CS fallback / 3G if the carrier still allows it
-  (**NL carriers have shut down 2G/3G, so likely not**; the owner's
-  carriers are Dutch). Plan to ship with SMS and data and **voice only
-  if IMS works**; treat voice as stretch.
+  open path. **Current plan (owner, 2026-12-15, #240): calls are level A,
+  CS calls over 2G** (3G is off in NL; one operator's 2G runs until 2027-12-01). The
+  modem-side voice path works (#266, #268). **VoLTE/IMS is parked.** Turning
+  it on would mean selecting a carrier MBN through PDC, which writes the
+  modem's persistent config, and that needs the owner's explicit OK first.
+  Nothing in our images or tools turns IMS on or writes EFS/NV.
 - **Data path.** `netmgrd`'s clean-room version needs `rmnet`
   (mainline `rmnet` + IPA in the kernel, **not** downstream `rmnet_data`).
-  STATUS: the IPA node is a modem-milestone item.
+  The IPA node probes and the modem handshake is done (#197); no data session tested yet (see SM6125-STATUS.md).
 - **Voice audio** needs the modem-to-ADSP path mainline lacks (STATUS).
 
 ### Fingerprint (#130, Route A)
@@ -274,7 +276,9 @@ SurfaceFlinger (HWC3 AIDL client)
   reset and the finger IRQ (TrustZone owns the SPI bus; Linux never talks
   to the sensor, `fingerprint-fpc.md` section B), and
   `keymaster64` load (Class 3 requires it, see `fingerprint-keymaster.md`).
-  Fallback: weak/convenience unlock on software KeyMint.
+  A weak/convenience unlock on software KeyMint is no fallback: enrolment
+  needs a token signed in TrustZone (`fingerprint-mainline.md`,
+  "Authentication tokens", 2026-12-26).
 - TA protocol traced with a finger on 2026-12-05 (owner session):
   authenticate, enroll, remove, `setActiveGroup`, cancel, template file
   and TA status are in `fingerprint-fpc.md` section D and "Owner session
@@ -299,6 +303,119 @@ SurfaceFlinger (HWC3 AIDL client)
   3. **Trusty** is not available on this SoC.
 - With `AVB` on and test keys, rollback-protected keys require RPMB; software
   KeyMint stores a fake rollback counter (**fine** for a community build).
+- **Feature files (#293)**: the image ships
+  `android.hardware.hardware_keystore` (version 500, from the AOSP
+  `prebuilt_etc` module `android.hardware.hardware_keystore.xml`, which tracks
+  the latest KeyMint; the Rust nonsecure service declares KeyMint V5 in its
+  VINTF fragment; Cuttlefish does the same) so `FEATURE_HARDWARE_KEYSTORE`
+  is true. **Checked against the Android 17 tree (2026-12-22)**: value 500
+  is correct. `PackageManager.java:4795-4823` defines 500 as "hardware ML-DSA
+  signature generation" (400 module hash, 300 second IMEI, 200 Curve 25519,
+  100 ECDH/attest keys), the feature file
+  `hardware/interfaces/security/keymint/aidl/default/android.hardware.hardware_keystore.xml`
+  says `version="500"`, the nonsecure service's fragment
+  (`.../default/android.hardware.security.keymint-service.xml`) declares
+  `IKeyMintDevice` version 5, `compatibility_matrix.202704.xml` accepts
+  keymint `1-5`, and the Rust HAL builds with `hal_v5` plus
+  `system/keymint/boringssl/src/mldsa.rs`. Our manifest's target-level is
+  202604 (`manifest.xml:7`), whose matrix also accepts the service. The
+  feature version is a claim about the software KeyMint, so 500 holds as
+  long as the tree ships KeyMint V5 with ML-DSA. It must **not** ship `android.hardware.strongbox_keystore` (no
+  secure element). `android.hardware.keystore.app_attest_key` is left out
+  on purpose: it promises hardware-backed attest keys, and our
+  attestation chain is signed by a public AOSP test key with all-zero root
+  keys, so apps would trust something that proves nothing (Cuttlefish
+  declares it for testing only). Seen on the phone (checked
+  2026-12-23 from existing logs): `check.sh` step 12b
+  (`pm has-feature android.hardware.hardware_keystore 500`) prints
+  `PASS hardware_keystore: android.hardware.hardware_keystore >= 500
+  present` in `~/doha/mainline/logs/p1223d-1/check.tsv` (first image with
+  that check) and in every later run (p1223f-1, p1223i-1, p1223m-1, ...);
+  `p1223f-1/logcat-r1.txt:4195` shows `SystemConfig` reading
+  `/vendor/etc/permissions/android.hardware.hardware_keystore.xml`. Still
+  not shown by any log: that `strongbox_keystore` is absent. The keystore2
+  lines `No StrongBox Keymint available` (`p1223d-1/logcat.txt:1252`) and
+  `failed for StrongBox as it is not available` (`:1438`, also in p1223f-1
+  and p1223b) suggest StrongBox is absent, but that is not proof.
+  `check.sh` prints it from the next image: item `strongbox_keystore`
+  (`pm has-feature android.hardware.strongbox_keystore`), PASS when false
+  (expected), WARN (not FAIL) when true or unreadable. P1222E-PLAN.md step 5
+  still says to check `pm list features | grep -i keystore` by hand.
+
+#### KeyMint VTS on p1220c: the 27 failures classified (#230)
+
+Run 2026-12-17 on image p1220c (software KeyMint, unlocked bootloader), log
+`~/doha/mainline/logs/p1220c-kmusb/km-vts.txt`: 270 passed, 27 failed, 34
+skipped (StrongBox and RKP tests among them, as there is no secure element).
+Test sources are in `hardware/interfaces/security/keymint/aidl/vts/functional/`
+(`KeyMintAidlTestBase.cpp` = base, `KeyMintTest.cpp`, ...). Result: **26
+expected, 1 unexpected**.
+
+Why 22 of them fail the same way: `verify_root_of_trust()`
+(`KeyMintAidlTestBase.cpp:2171-2232`) compares the attested root of trust
+with the boot properties. The phone has `ro.boot.vbmeta.device_state=locked`
+and `ro.boot.verifiedbootstate=green` (`getprop.txt`) but no
+`ro.boot.vbmeta.digest`, and software KeyMint attests an all-zero verified
+boot key and hash (there is no bootloader to hand it a root of trust). So the
+check at :2173-2175 (digest property empty, wanted 64 hex characters equal to
+the attested hash) and :2225 (green wants a non-zero key) both fail. Every
+test that builds an attestation certificate runs it, hence one cause for many
+tests. The other five (three `BootloaderStateTest`, `DeviceIdAttestationDisabled`,
+`AidlVersionInFeature`) fail on their own assertions.
+
+| Class | Test | Failing assertion |
+|---|---|---|
+| Attestation / verified boot (RoT zero, props green+locked) | `SecureElementProvisioningTest.TeeOnly` | :2173-2175, :2225 via the RoT check on `getRootOfTrust()` (called in `SecureElementProvisioningTest.cpp:183`) |
+| same | `AttestKeyTest.AllRsaSizes` | :2173-2175 digest property "" vs 64 hex; :2225 key all zero but state green (`AttestKeyTest.cpp`) |
+| same | `AttestKeyTest.RsaAttestedAttestKeys` | same four |
+| same | `AttestKeyTest.RsaAttestKeyChaining` | same four |
+| same | `AttestKeyTest.EcAttestKeyChaining` | same four |
+| same | `AttestKeyTest.AlternateAttestKeyChaining` | same four |
+| same | `AttestKeyTest.AllEcCurves` | same four |
+| same | `AttestKeyTest.EcdsaAttestationID` | same four (serial tag set; the ID itself was accepted) |
+| same | `NewKeyGenerationTest.RsaWithAttestation` | same four (`KeyMintTest.cpp:1049`) |
+| same | `NewKeyGenerationTest.RsaEncryptionWithAttestation` | same four |
+| same | `NewKeyGenerationTest.LimitedUsageRsaWithAttestation` | same four |
+| same | `NewKeyGenerationTest.EcdsaAttestation` | same four |
+| same | `NewKeyGenerationTest.EcdsaAttestationCurve25519` | same four |
+| same | `NewKeyGenerationTest.EcdsaAttestationTags` | same four |
+| Device-ID attestation (plus RoT) | `NewKeyGenerationTest.EcdsaAttestationIdTags` | same four (`KeyMintTest.cpp:1982`, tag `ATTESTATION_ID_SERIAL`) |
+| Device-ID attestation (plus RoT) | `NewKeyGenerationTest.EcdsaAttestationIdAllTags` | same four |
+| Attestation / verified boot | `NewKeyGenerationTest.EcdsaAttestationUniqueIdLargeDates` | same four |
+| same | `NewKeyGenerationTest.EcdsaAttestationUniqueId` | same four |
+| same | `NewKeyGenerationTest.EcdsaAttestationTagNoApplicationId` | same four |
+| same | `NewKeyGenerationTest.AttestationApplicationIDLengthProperlyEncoded` | same four (`KeyMintTest.cpp:2444`) |
+| same | `MlDsaTest.GenerateWithAttestation` | same four (`MlDsaTest.cpp:382`) |
+| same | `MlDsaTest.AttestToEcdsaKey` | same four (`MlDsaTest.cpp:740`) |
+| Bootloader unlocked | `BootloaderStateTest.BootloaderIsUnlocked` | `BootloaderStateTest.cpp:81`: attested bootloader locked is `true`, wanted `false` (software KeyMint defaults to locked) |
+| Verified-boot state | `BootloaderStateTest.VbStateIsUnverified` | :88: attested state `VERIFIED` (0), wanted `UNVERIFIED` (2); the next line also wants `ro.boot.verifiedbootstate=orange`, we have `green` |
+| Verified-boot state | `BootloaderStateTest.VbmetaDigest` | :159: attested digest is 32 zero bytes, wanted the SHA-256/512 of the vbmeta partitions (the log shows the host-side digest, vbmeta_b has `VERIFICATION_DISABLED` set) |
+| Device-ID attestation, software KeyMint | `NewKeyGenerationTest.DeviceIdAttestationDisabled` | `KeyMintTest.cpp:2143`: with `android.hardware.device_id_attestation` not declared the HAL must return `CANNOT_ATTEST_IDS`, but software KeyMint returned OK for every ID tag tried (BRAND, DEVICE, PRODUCT, ...); it reads the IDs from props and never looks at the feature flag |
+| **Unexpected** | `InstanceTest.AidlVersionInFeature` | `KeyMintTest.cpp:9206`: `tee_feature_version.has_value()` is false |
+
+Classes: 26 expected = 22 attestation/verified-boot (the RoT check; two of
+them also set a device-ID tag), 3 bootloader-state, 1 device-ID. 1
+unexpected. No RKP or StrongBox test failed: they are skipped (no TEE
+`IRemotelyProvisionedComponent` test target, no StrongBox instance).
+
+Unexpected, with a suggested cause:
+
+- `InstanceTest.AidlVersionInFeature`: the test reads the
+  `android.hardware.hardware_keystore` feature version from the package
+  manager (`keymint_feature_value()`, `KeyMintAidlTestBase.cpp:2763`) and wants
+  it to equal the HAL's AIDL version x 100. p1220c shipped no such feature
+  file, so there is no value. The feature file added for #293 (version 500)
+  should fix it. Re-run after the next build, and check the version matches
+  the HAL's (V5 -> 500).
+
+Could the attestation failures go away rather than be waived? with honest properties (`ro.boot.verifiedbootstate=orange`,
+`ro.boot.vbmeta.device_state=unlocked`, `ro.boot.vbmeta.digest` real) the
+zero key would pass the orange branch (`:2230-2233`), but software KeyMint
+still attests `locked` and `VERIFIED` unless it is given a root of trust, so
+the three `BootloaderStateTest` tests and the digest comparison would keep
+failing. Where `green`/`locked` come from on a phone with an unlocked
+bootloader is not checked here; it is worth a look, because userspace is
+told the device is verified when it is not.
 
 ### GNSS
 
@@ -391,13 +508,13 @@ days, M ~ 1 week, L several weeks, XL months. Risk is for the step itself.
 | M2 | Android userspace up, no display (**reached**, #172, section 14: stable system_server, boot_completed) | `zygote`, `system_server` up, `adb logcat` clean-ish, software keymint, no health, fake battery | M1 + `CONFIG_*` Android base (binder, eBPF, f2fs/erofs, zram, memcg) | M | medium (kernel config mismatches surface here) |
 | M3 | **SurfaceFlinger on drm_hwcomposer** | MDSS/DPU/DSI + panel driver, hwc3 drm service, minigbm, software GLES; boot animation on the panel | Display (STATUS step 2), both panel drivers | L | **high** (DPU property handling, vsync/present fences, UBWC off) |
 | M4 | Input: touch + buttons (**reached**, #176, section 15: owner tapped, swiped, pressed the keys on 2026-12-05) | FocalTech then Himax SPI drivers, gpio keys, pwrkey; enforce SELinux begins | Touch drivers (STATUS step 3; hand-off item 1) | M | medium |
-| M5 | GPU: Mesa freedreno GLES (**reached**, #180, section 16: SurfaceFlinger and HWUI on the A610) | Mesa meson build for Android, prebuilts, `ro.hardware.egl=mesa`; Vulkan optional | GPU node, SMMU, ZAP firmware, interconnect (STATUS step 4; hand-off items 2-3) | L | **high** (A610 gen1 untested in this tree; ZAP; interconnect) |
-| M6 | Charging and battery | Health HAL on a real battery | PMI632 driver reports the battery since #302 (not run yet); charging from Android is off and untested; QG fuel gauge driver missing (STATUS step 7; item 4) | L-XL (kernel) | high |
+| M5 | GPU: Mesa freedreno GLES (**reached**, #180, section 16: SurfaceFlinger and HWUI on the A610) | Mesa meson build for Android, prebuilts, `ro.hardware.egl=mesa`; Vulkan optional | GPU node, SMMU, ZAP firmware, interconnect (STATUS step 4; hand-off items 2-3) | L | **high** (A610 renders under Mesa, see the GPU row in SM6125-STATUS.md) |
+| M6 | Charging and battery | Health HAL on a real battery | PMI632 driver reports the battery since #302 (cable-in passed on p302w; see SM6125-STATUS.md); charging from Android is off and untested; QG fuel gauge driver missing (STATUS step 7; item 4) | L-XL (kernel) | high |
 | M7 | Connectivity: Bluetooth, Wi-Fi | hci_qca BT, ath10k Wi-Fi, wpa_supplicant, `rmtfs`/`tqftpserv`/`qrtr-ns`, modem firmware | Modem remoteproc, smp2p/glink (STATUS step 5; item 2) | L | high (Wi-Fi depends on modem boot) |
 | M8 | Audio (M8a **reached**, #189, section 20: framework playback to the speaker amp, framework capture path; mics, earpiece, headset in M8b) | AIDL audio HAL with tinyalsa, speaker, headset, then mic | ADSP + q6 + cs48l32/cs35l41 machine driver (STATUS step 6) | XL | **very high** (no machine driver; Motorola DSP firmware) |
 | M9 | Mobile data and SMS | Clean-room RIL (QMI NAS/WDS/UIM/WMS) from `~/qcom-open-daemons`, IPA/rmnet, `radio` AIDL | IPA, modem (M7) | XL | very high |
-| M10 | Fingerprint (Route A) and hardware KeyMint | Out-of-tree `qseecom` driver + dma-heap, fingerprint AIDL HAL, keymaster64 over Route A | `qseecom` patch, SPI fpc node, TZ app-load (#130) | L | high (Class 3 needs keymaster; weak unlock fallback) |
-| M11 | Calls, IMS, GNSS, polish | Voice/IMS, LOC/GNSS HAL, NFC, vibrator, lights, cpufreq/thermal, suspend | voice audio path, tsens, cpufreq, idle states | XL | very high (voice/IMS has no known open route) |
+| M10 | Fingerprint (Route A) and hardware KeyMint | Out-of-tree `qseecom` driver + dma-heap, fingerprint AIDL HAL, keymaster64 over Route A | `qseecom` patch, SPI fpc node, TZ app-load (#130) | L | high (enrolment needs the TrustZone Gatekeeper and its RPMB writes; no weak-unlock fallback) |
+| M11 | Calls, IMS, GNSS, polish | Voice/IMS, LOC/GNSS HAL, NFC, vibrator, lights, cpufreq/thermal, suspend | voice audio path, tsens, cpufreq, idle states | XL | very high (2G CS calls work, #266/#268; VoLTE/IMS parked, no known open route) |
 | M12 | Camera, video codecs | Out of scope for now | CAMSS, Venus (STATUS "Later") | XL | n/a |
 
 Ordering notes:
@@ -412,21 +529,23 @@ Ordering notes:
 
 ## 10. Biggest risks
 
-1. **Mainline kernel does not boot yet** (boot 1 untested; ABL, TZ-protected
-   GPIO ranges). Everything after M1 is hostage to it.
+1. **Mainline kernel boots** (7.4 final, p74a; see SM6125-STATUS.md). The ABL and
+   TZ-protected GPIO ranges were guesses at boot 1, so recheck them on a new kernel base.
 2. **Modem/IMS/voice**: Qualcomm userspace assumes `AF_MSM_IPC`; our own RIL is
-   a large piece of work; Dutch carriers need VoLTE; no verified open IMS.
+   a large piece of work; Dutch carriers will need VoLTE once 2G ends (one operator:
+   2027-12-01), but VoLTE/IMS is parked (owner, 2026-12-15, #240); no verified open IMS.
 3. **Audio**: no machine driver for cs48l32 + cs35l41 + ADSP APR, no call
    audio path in mainline.
-4. **A610 graphics**: gen1 Mesa entry marked untested, ZAP firmware, missing
-   interconnect, no Soong Mesa recipe (out-of-tree build to maintain).
+4. **A610 graphics**: SurfaceFlinger and HWUI run on the A610 under Mesa freedreno (M5,
+   section 16; open items in SM6125-STATUS.md). The Mesa build is out-of-tree
+   (`mainline/android/mesa/`), so it is one more thing to maintain.
 5. **Battery**: level from the voltage only (#302), no QG driver. Mainline
    doesn't charge, also with the cable in: the battery only goes down
    (`PMI632-CHARGER.md`, "State after #302").
 6. **Hardware variants** (CLAUDE.md: the ROM must work for every G8 Plus): two
    touch panels, two fingerprint sensors, SIM variants; each milestone needs a
    statement about what was tested on which variant.
-7. **Maintenance cost**: a mainline product tracks `v7.4-rc5` plus out-of-tree
+7. **Maintenance cost**: a mainline product tracks `v7.4` plus out-of-tree
    Mesa and RIL; Android 17 monthly merges of AOSP/LineageOS interact with the
    hand-built vendor pieces. Keep it a separate manifest branch; never mix
    with the shipping 4.14 build.
@@ -435,13 +554,48 @@ Ordering notes:
 
 - Where are the accel/gyro/ALS sensors (I2C or ADSP sensor hub)? Check the
   downstream DT and `#132` notes on sensor HAL registry.
+  - **Answered (2026-12-22, desk, from docs):** the ADSP sensor hub. The
+    SSC lists the physical sensors on mainline through `hexagonrpcd`,
+    the lsm6dso among them; samples are streamed in #225 (S2).
+    See SENSORS.md section 0 (#156) and "ssc-stream and the S2 test (#225)".
 - Does ABL accept boot header v3/v4 + `vendor_boot` (see FIRST-BOOT.md)?
+  - **Partly answered (2026-12-22, desk):** ABL boots header v2 with the
+    ramdisk in `boot` and the dtb section filled (FIRST-BOOT.md, "Boot
+    image"); every booted image so far is v2, and no image used
+    `vendor_boot`. Nothing in docs/mainline tests v3/v4 or `vendor_boot`,
+    so that part is **still open**.
 - 64-bit only or keep the 32-bit second arch? **Decided in M0: 64-bit
   only** (section 12).
 - Does `~/android/doha-24.0/kernel/configs` hold the Android 17 requirements
   fragments for a non-GKI kernel?
+  - **Answered (2026-12-22, desk, from docs):** yes for the 6.6 set. The
+    24.0 tree has `kernel/configs/v/android-6.6/android-base.config`, the
+    newest non-empty one (the 6.12/6.18 files are empty there). Section 12
+    "What M1 needs next", item 1, checks it against the mainline `.config`
+    (147 lines not set). Whether Android 17 wants more than that file is
+    not checked here.
 - Is the `qrild`/`libqril` licence compatible with reuse, or do we only read it?
+  - **Answered (2026-12-22, desk): Apache-2.0 (Linaro), per-file
+    headers.** A shallow clone of `github.com/aospm/qrild` (28a46d8,
+    2022-10-06) and `github.com/aospm/libqril` (74b00df, 2022-10-06) has no
+    top-level LICENSE file, but the source files carry
+    "Copyright (C) 2022, Linaro Ltd. / Licensed under the Apache License,
+    Version 2.0" headers (21 files). Exceptions in libqril: `q_log.c` and
+    `lib/q_log.h` are "Copyright (c) 2020 rxi" (rxi's log.c, MIT upstream;
+    check the header text before reuse), `timespec.c`/`timespec.h` carry a
+    public-domain (Unlicense-style) notice, and ten headers plus
+    `qmi_tlv.c` have no licence line at all (treat those as unlicensed:
+    design reference only). So reuse of the Apache-2.0 files is possible
+    with attribution and the NOTICE rules of Apache-2.0; nothing has been
+    copied so far. (An earlier check of the GitHub page listings missed
+    the per-file headers.)
 - Do we ship software rendering if A610 Mesa is not ready?
+  - **Answered (2026-12-22, desk, from docs):** no. Mesa freedreno on the
+    A610 reached the M5 gate on 2026-12-05 (section 16, "Verified
+    (unattended, m5-180b)"). Software EGL (SwiftShader, llvmpipe) was only
+    the fallback if A610 GLES failed (section 4, Mesa freedreno / turnip for
+    A610) and the M0-M2 stand-in. GPU-ISP.md is about the camera software
+    ISP, not rendering, so it does not answer this question.
 
 ## 12. M0: the product skeleton (#158)
 
@@ -466,12 +620,26 @@ new product with AOSP generic HALs only.
   milestone needs a changed or extra project (Mesa prebuilts in M5,
   `rmtfs`/`tqftpserv` in M7).
 - **Build:** `mainline/android/build.sh [tree|sync|build|all]`.
+  **Guards (#87, `mainline/android/build-guards.sh`):** `tree`, `sync` and
+  `build` refuse (exit 2, nothing started or killed) when `docker ps` fails
+  (daemon down), any `*-build` container runs, or a host `soong_ui`, `repo sync` or `ninja` process exists.
+  `build` and `tree` also refuse
+  below `DOHA_MIN_FREE_GB` (default 30) free on the filesystem of `OUTDIR`
+  and `TREE` (a finished image dir is ~1.4G; the build's `out/` growth is
+  what needs the room). Images are written to `$OUTDIR/.$NAME.partial` and
+  renamed to `$NAME` only after the build and `SHA256SUMS` succeeded; a
+  failed or Ctrl-C'd run removes its own `.partial`, a `kill -9` leaves it
+  and the next run of that NAME refuses until it is removed by hand. Selftest
+  with fake docker, pgrep and df: `mainline/android/container-build-selftest.sh`.
   `sync` copies the device tree into the source tree with `rsync --delete`
   and writes `device/motorola/amogus_doha_mainline-kernel/`: `Image.gz-dtb`
   and `dtbs/sm6125-motorola-doha.dtb` from `$KOUT` (the output of
   `mainline/build.sh config kernel`; since M1 with `ANDROID=1`, default `~/android/doha-mainline-kernel-out-m1`), and `kernel.mk` with the command line
   from `mainline/cmdline-doha.txt` plus `CMDLINE_EXTRA`, the kernel release
-  and the `Image.gz` hash. `build` runs `breakfast amogus_doha_mainline
+  and the `Image.gz` hash. It also runs the Rust unit tests of
+  `qcom-open-daemons` at its pinned commit (#358), with cargo and the
+  `libc` crate of the source tree, and stops if one fails (log
+  `$LOGDIR/$NAME-cargo-test.log`). `build` runs `breakfast amogus_doha_mainline
   userdebug; m bootimage target-files-package` in the container
   `doha-mainline-build` (same image as `test-build.sh`, ccache shared with
   the 4.14 build in `~/android/ccache/doha`, whose size setting it leaves
@@ -500,7 +668,7 @@ new product with AOSP generic HALs only.
   a 4 GB phone and space in `system`; Google Play has required 64-bit
   code in apps since 2019 and Android itself ships 64-bit-only devices
   (Pixel 7 and later). Cost: apps with 32-bit-only native code won't
-  install (rare, mostly old games). The CPUs (Kryo 260, Cortex-A73/A53)
+  install (rare, mostly old games). The CPUs (Kryo 260, semi-custom Cortex-A73/A53: Qualcomm's SDM665 page and WikiChip, see CAMERA.md section 6)
   can still run AArch32, so going back is a BoardConfig change plus a
   32-bit Mesa build, not a dead end.
 - **Retrofit dynamic partitions, no new partition table.** doha has no
@@ -802,9 +970,24 @@ LineageOS for the failed ones). Everything before the reboot is in
   `-m1` output). Boot: `mainline/android/test-boot.sh run
   ~/doha/mainline/android/<name>-adbkey <run> [super]` (erases userdata,
   flashes slot B with `super`, `fastboot boot`s, then saves adb output
-  if the mainline product answers, or pstore from LineageOS if not);
+  if the mainline product answers, or pstore from LineageOS if not;
+  then it exits 5, so a failed mainline boot never counts as passed).
+  Before touching the phone `run`, `restart` and `boot-fresh` refuse a
+  boot.img without `androidboot.slot_suffix=_b` (or with another
+  slot_suffix), a missing super image, a run name outside
+  `[A-Za-z0-9._-]+`, and an image without the bring-up timer
+  `androidboot.doha.timeout=` unless `--attended` is given (only when
+  the owner watches the phone, #232). After the erase, a failure or
+  Ctrl-C prints "PHONE WIPED" with the recovery step;
   back to LineageOS: `mainline/android/test-boot.sh back`, then the
-  CLAUDE.md mobile-data steps. `adb reboot bootloader` from the mainline product
+  CLAUDE.md mobile-data steps.
+  **Data encryption policy after a return**: once a run went back to
+  LineageOS (`back`, or `doha_return.sh`, which wipes userdata), LineageOS
+  boots and sets its own `/data` encryption policy, and a later `fastboot
+  boot` of the mainline image on that `/data` lands in recovery. Do
+  `fastboot erase userdata` first: `test-boot.sh boot-fresh <imagedir>`
+  does that and then boots. `test-boot.sh restart <imagedir>` keeps `/data`
+  and is only for restarts inside one mainline run (not after a return). `adb reboot bootloader` from the mainline product
   ended in LineageOS before #176 (no reboot mode without the qcom-pon
   module), so the script went through LineageOS to reach fastboot; since
   #176 it reaches fastboot directly (section 15).
@@ -841,6 +1024,131 @@ Guards: nothing earlier than `ro.vendor.build.date.utc` is saved or restored; if
 the RTC count went backwards (PMIC lost power) the saved wall time is
 used instead of the offset. Mainline product only. Untested on hardware
 until the r201b run (needs a plain `fastboot boot`, which keeps /data).
+
+### Plain `timeout N` without `-k` in `mainline/android/*.sh` (#256, backlog 940)
+
+Toybox `timeout` supports `-k DURATION` (KILL if the child still runs that
+long after the first signal; `external/toybox/toys/other/timeout.c`, read
+2026-12-24, no phone used), so `timeout -k 2 N cmd` works on the phone and
+the host alike. Plain `timeout N cmd` sends only TERM: a child that ignores
+it (adb has been seen to) keeps the script blocked. Classification of the
+calls left on origin/master (2026-12-24; p1223e-check.sh 316/1067 are PR 905):
+
+| Where | Side | Wraps | TERM-ignoring child can hang it? | Verdict |
+|---|---|---|---|---|
+| p1223e-check.sh 358-367, 434, 435, 455, 456, 484, 488, 504; sleep-check.sh 875, 879, 957, 958, 984, 1009, 1019, 1025, 1033, 1035, 1036 | host | `adb` client (shell, pull, connect, tcpip, wait-for-device) | yes, a hung adb ignoring TERM blocks the run | `-k 2` added (21 calls) |
+| p1223e-check.sh 340 | host | `ping -c1` | no, ping dies on TERM and has `-W3` | left |
+| emergency-check.sh 171, discharge-run.sh 368, test-boot.sh 857, test/simswap-251.sh 109/216, tests/doha-usb-bind-selftest.sh 52, tests/doha-wifi-hal-selftest.sh 41, wifi-selftest.sh 103/286/336/364/405/407/412/471 | host | a script under selftest with fake adb, in a temp dir | only if the script under test traps TERM; none does except wifi-selftest 286, which traps INT and HUP only | left |
+| rootdir/test/doha_return.sh 412 | phone | `sh "$0"`, a log copy of 5 s | a child stuck in D state survives KILL as well, so `-k` gains nothing | left |
+| thermal-load-check.sh 82 | phone | `taskset ... sh -c 'while :; do :; done'` | no, a busy loop dies on TERM | left |
+
+Counts: 21 adb calls (changed), 1 ping, 14 host selftest wrappers, 2 phone
+side (left). The other grep hits (`gnss-fix-check.sh` 440, `--timeout`
+options, echo and comment text) are not `timeout(1)` calls.
+
+### Shell arithmetic on the phone is 32-bit (#256)
+
+Checked 2026-12-24 on the test unit (LineageOS, read-only adb):
+`/system/bin/sh` and `/vendor/bin/sh` (mksh) do 32-bit signed
+arithmetic. `echo $((3155760000))` prints -1139207296,
+`$((1766000000+3155760000))` prints 626792704, and `[ 3000000000 -gt 1 ]`
+is false (`test -gt` is 32-bit too). String compare `[ a \> b ]` works.
+Host dash, bash and busybox ash are 64-bit, so a host selftest passes
+while the phone wraps (found in review of PR 823).
+
+Rules for phone-side scripts: keep every operand and intermediate within
++-2147483647. Milliseconds since boot wrap after ~24.8 days,
+microseconds after ~35 min, epoch plus an offset after 2038. Before any
+arithmetic or `test -gt/-lt`, validate the digit count and string-compare
+10-digit values against `2147483647` (pattern: `isnum` in
+`rootdir/doha_rtc.sh`). A selftest can add a static check that no literal
+exceeds 2147483647 (`doha-rtc-selftest.sh`).
+
+More phone facts, measured 2026-12-24 (read-only): `$((0xffffffffffffffff))`
+is -1, `$((0x80000000))` is -2147483648, and wide hex keeps only the low 32
+bits, so a 16-digit hex word such as `SigIgn` is wrong in `$(( ))` (compare it
+as a string). A number with a leading zero is read as octal (`08` is an
+arithmetic error): refuse `0?*`. The standard bound for a number that comes
+from an argument, env or the phone: 1 to 8 digits (1..99999999), no leading
+zero. The init timer rule is stricter: `androidboot.doha.timeout` is taken only
+as 60..99999999 without a leading zero, else 1800 s, and a script that checks
+the timer must apply the same rule.
+
+Lint (PR 840, `mainline/tests/android-syntax.sh`, run by `run-host-tests.sh`):
+in phone-side scripts (shebang `/system/bin/sh`, `/vendor/bin/sh`, `/bin/sh`
+or none) it flags, inside `$(( ))` or on a `test` line, a decimal literal over
+2147483647, `0x` with more than 8 significant digits, a `*1000` product, and
+`date +%s%N` anywhere. A line with `# mksh32-ok: reason` is skipped; give the
+reason. Bash files are host-side and not scanned, except the quoted heredocs
+that become phone scripts: PR 845 lists them in `PHONE_HEREDOCS`
+(`file:DELIM:N`, the N-th `<<'DELIM'` of the file) and lints their bodies with
+the same rules. A listed heredoc that no longer exists fails the lint, so the
+list cannot rot; add every new phone heredoc to it. Phone scripts built any
+other way (`bts_phone_script`, `printf`) are not scanned.
+
+Scripts fixed for this rule (selftests gained boundary cases):
+- PR 823 `doha_rtc.sh`: `isnum` (at most 10 digits, 10-digit values string-compared with 2147483647) before any arithmetic; saved numbers bounded.
+- PR 827 `doha_battery.sh` (`isint32` on every RTC operand), `doha_spk_prot.sh` (CAL_* readback compared as hex strings).
+- PR 835 `doha-adbwifi.sh`: IPv6 groups 1-4 hex digits, `DOHA_ADBWIFI_IDLE` over 5 digits or text falls back to 60.
+- PR 836 `audio-check.sh`, `audio-init-check.sh`: gain and volume through `isnum`.
+- PR 837 `doha_cycles.sh`, `doha_timeout.sh`, `doha_return.sh`: numbers bounded to 8 digits, MIN/DEFAULT overrides fall back, counter dirs bounded.
+- PR 838 `discharge-phone.sh`: init's timer rule; 10+ digit sensor values stop the run.
+- PR 839 `bt-s2idle-check.sh` phone half, `c620`: arguments 1..8 digits, init's timer rule.
+- PR 840 `wifi-key-check.sh` `ms()`: counts from script start, not from boot.
+- PR 842 `thermal-throttle-check.sh`, `wifi-check.sh`, `doha-sensors-run`: 10+ digit values fail closed.
+- PR 843 `usb-unbind-check.sh`, `usb-host-check.sh`, `simswap-251.sh`: 1..99999999 (hold 0 allowed), no leading zero.
+- PR 846 `wifi-key-check.sh`: cycles 1..999, else rc 2 before any Wi-Fi toggle.
+- PR 847 `sleep-check.sh` phone script: minutes at most 6 digits, timer by init's rule.
+- PR 850 `doze-check.sh`, `pwrkey-wake-check.sh`, `thermal-load-check.sh`: `DZ_*` seconds 1..99999, timer by init's rule, `THL_*` at most 8 digits.
+- PR 860 `thermal-load-check.sh`, `doze-check.sh`: `THL_CPU` 0..30 and the phone-side watchdog fails closed (thermal-load-check.sh); `DZ_LEAD`, `DZ_GRACE`, `DZ_UNPLUG`, `DZ_CI_WAIT` refuse 0 (doze-check.sh).
+- PR 864 `bt-profile-check.sh` (`RESTT`), `camera-phone.sh` (capture 1..99), `call-audio.sh` (`TMO`): bounded or default.
+- PR 866 `ssr-check.sh` (`SSR_GUARD_S` greater than `SSR_TIMEOUT`, at most 3600), `call-audio.sh` `start` 1..3600, at most 8 digits.
+
+### Regression check (#362)
+
+After every new image, run one command on the booted product to see
+whether anything that worked has stopped working, and compare it with
+the last good run:
+
+```
+mainline/android/test-boot.sh check <run>          # on the running mainline image
+mainline/android/test-boot.sh compare <run-a> <run-b> [-v]
+```
+
+`check` (script `mainline/android/check.sh`) prints `PASS|FAIL|SKIP item:
+detail` per item and saves `check.txt` and `check.tsv` (item, result,
+detail) to `~/doha/mainline/logs/<run>/`; exit status 1 on any FAIL. It refuses
+to overwrite an existing run (`check.sh run <run> -f` to force; `compare`
+refuses a missing or empty file). It runs `adb root`, which restarts adbd
+(a few seconds; the script waits and stops with an error if adbd doesn't
+return). Every adb call has a timeout. `system_server` counts only
+logcat lines since the check started, `avc_denials` reports dmesg and
+logcat counts separately, `no_mobile_data` checks `ni{MOBILE ... CONNECTED}`
+and addresses on `rmnet_data*`, and the Bluetooth cycle is undone on
+INT/TERM/failure (back to the state it started in).
+`check` waits up to 180 s for `sys.boot_completed=1` (FAIL only if it never comes); `test-boot.sh run` waits the same before printing "up" (follow-up to #362).
+Items: `boot_completed`, `dmesg_clean` (no oops/BUG/panic/GPU hang),
+`display`, `touch`, `gles` (freedreno), `wifi` (SKIP without a configured
+network), `bluetooth_toggle`, `modem_fw`, `modem_sim` (SKIP without a SIM),
+`no_mobile_data`, `audio_card`, `sensors`, `cameras` (1, or 2 when `persist.vendor.doha.camera.rear` is 1), `selinux_mode`,
+`avc_denials` (fails only while enforcing), `system_server` (same pid
+after 30 s, no restart in logcat; takes about a minute in all). It only
+reads, apart from one Bluetooth off/on: no reboot, screen input, sound,
+mobile data or RTC alarm, so it is safe on a timer image. `compare` lists
+the items whose result changed (`-v` adds changed details, e.g. counts).
+First phone run (`p236e-check`): all PASS or SKIP except two script
+bugs, fixed afterwards: `cameras` expected 2, but the rear camera is
+only exposed with `persist.vendor.doha.camera.rear=1` (default off,
+#347), so the image showed 1 (front); the script now expects 1 + rear.
+And the `boot_completed` uptime used `cut` options the toybox `cut`
+rejects; it is now parsed with shell `read`. The `wifi` and `modem_sim`
+SKIPs depend on the unit having no network/SIM.
+
+Showing a deliberate FAIL without changing the phone: set
+`CHECK_EXPECT_CAMERAS=3` (any count the phone doesn't have), e.g.
+`CHECK_EXPECT_CAMERAS=3 mainline/android/test-boot.sh check <run>`:
+`cameras` reports `FAIL ... expected 3`, the exit status is 1, and
+`compare <good-run> <run>` lists `cameras PASS -> FAIL`.
 
 ## 14. M2: userspace up without display (#172)
 
@@ -898,10 +1206,170 @@ Also in this ticket:
   hang so hard the timer can't run. Untested on hardware until t215a.
   Calling it from a plain `adb shell` (uid 2000) fails (p1215c, #254):
   no wake lock, no write to /dev/kmsg, no read of the block device.
-  test-boot.sh doesn't call it (it has no helper for the return), so
-  nothing there needs changing. Use `adb shell setprop debug.doha.return
+  **Since #232 `test-boot.sh return <run>` is the end of a run when the
+  host is attached:** it runs `doha_return.sh <run> -tobootloader` (needs
+  root; `adb root` is done first; on another image it refuses at once
+  with exit 4, adb not answering is exit 5), waits for fastboot (5 min,
+  else "stuck, owner needed", exit 3; also when `doha_return.sh` ended
+  and the phone is still in Android a minute later), checks that slot A
+  is active, then the HOST does `fastboot erase userdata` and
+  `fastboot reboot`, waits for LineageOS adb and prints data_verdict plus
+  the mobile-data reminder (selftest `tests/return-host-selftest.sh`).
+  Reason: the 7.4 kernel writes f2fs superblocks back during a plain
+  reboot, so the wipe inside `doha_return.sh` does not survive it
+  (#232, p1223j/k). **The unattended return (timer, plain
+  `doha_return.sh`, `debug.doha.return=1`) goes through LineageOS
+  recovery since #232 option A** (owner, comment 16632; PR
+  `return-bcb-232`, **untested on the phone**): see "Return through
+  recovery (misc BCB, #232 A)" below. Without a host, use `adb shell setprop debug.doha.return
   1` (init starts the root service; works unrooted), or `adb root`
   first and then `adb shell /vendor/bin/doha_return.sh reason`.
+  **p1223i-1 "return hang" was not a hang in `doha_return` (verdict
+  2026-12-22, backlog 557, #87/#232):** most likely a finished wipe plus
+  reset into LineageOS stuck on its boot animation, as in p1223g-1 (see
+  SLEEP.md "Recovery after a lost phone", "p1223i-1 verdict"). Evidence:
+  the host saw `USB disconnect` 9 s after the start of the return (19:25:21
+  to 19:25:30), the time a normal reboot takes, and no re-enumeration
+  until the owner forced fastboot at 19:40:35 (host dmesg, not ~19:50); a
+  mainline kernel hung in `sync()` keeps its USB gadget up. After
+  `fastboot erase userdata` (0.2 s) LineageOS came up on USB at 19:41:12.
+  Not proven: pstore was gone and nobody saw the screen.
+  **Slow return in p1223f-1 (2026-12-22, #87):** the return took ~5
+  minutes instead of ~1. The wipe and its readback were fine (no
+  "did not stick" line), but init's `sync() before umount` (315.65 s)
+  never returned; the 300 s reboot monitor ran Emergency Sync every 30 s
+  and then forced a crash-reset at 613 s (pstore `p1223f-1/pstore-end.txt`;
+  no stack, llkd sets `khungtask.enable=0`). Every earlier return
+  (p1221l-fix, p1222c, p1223b) did the same sync in 24-63 ms; p1223f-1 was
+  the first with the buffered readback of 84f69a7, which does `echo 3 >
+  drop_caches` twice after the wipe. `umount /data` fails on every run
+  (apps, vold's bind mounts, test loggers under `/data/local/tmp`), so
+  f2fs was still live: dropping the caches evicted its clean NAT/SIT
+  pages, and the writes of the 146 services init kills before its sync
+  then needed them back from the zeroed first 64 MiB, where writeback
+  got stuck. Fix: when the umount fails, `f2fs_io shutdown 2 /data`
+  (F2FS_IOC_SHUTDOWN, nosync; `f2fs_io` is now in device-test.mk) before
+  the wipe. A shut-down f2fs writes nothing more, so the sync has no
+  `/data` work and no checkpoint can bring a superblock back. If
+  `f2fs_io` is missing or the ioctl fails, the page cache is left alone
+  (only the O_DIRECT readback, whose failure now logs "wipe not
+  verified" instead of "did not stick") and the script resets with
+  sysrq `b` right after the wipe, with no sync (everything else was
+  synced before; pstore survives as after the timer's sysrq reset). The
+  timer's 180 s sysrq fallback is unchanged. Check on the next return:
+  pstore shows "shut /data down (f2fs nosync)", then `sync() before
+  umount took` a few ms, and LineageOS boots about a minute after the
+  return starts.
+  **Whole-area check, superblocks last (backlog 556, 2026-12-22):**
+  p1223g-1's `/data` came back with a valid superblock over zeroed
+  checkpoint packs, which LineageOS won't format (`partition_wiped()`
+  only looks at block 0) and the old blocks 0-1 readback can't see
+  (SLEEP.md, "Recovery after a lost phone"). Now the script waits 1 s
+  and syncs after the f2fs shutdown (its stop-reason superblock write
+  comes from a workqueue), zeroes blocks 2-16383 and then blocks 0-1,
+  each with `conv=fsync`, and reads every block back. Look in pstore
+  for `doha_return: verify: non-zero bytes left in blocks 0-1,
+  2-16383: 0 0`; anything else is followed by `WIPE MISMATCH`, one more
+  wipe and a `verify after retry` line, and by a `-nowipe` reason in the log and
+  a reboot to the bootloader (`fastboot erase userdata`) if it still isn't zero. Each check reads the 64 MiB twice (data and
+  length), about 1-2 s on the eMMC by estimate.
+  **Read-only lock (p1223j-1, #232):** that was not enough: the
+  shutdown's superblock write landed during the reboot, after the final
+  check. Now the script runs `blockdev --setro` on userdata right after
+  the wipe (f2fs then can't write a superblock or checkpoint), waits 1 s
+  and reads back; look for `doha_return: locked: set read-only
+  (BLKROSET) ...`. Without it (`lock: ...`) the script zeroes blocks 0-1
+  again and resets through sysrq. SLEEP.md, "p1223j-1".
+- **Return through recovery (misc BCB, #232 A).** Default of
+  `doha_return.sh [reason]` and so of the timer and `debug.doha.return=1`.
+  After the slot-B check and the log copy to `/metadata/doha`, the script
+  checks misc (`/dev/block/by-name/misc`, else the bootdevice link; a block
+  device of exactly 1 MiB whose sysfs `PARTNAME` is `misc`; doha's GPT has
+  misc = mmcblk0p57, 1048576 bytes, backup 2026-11-10), reads its first
+  2 KiB from disk (`iflag=direct`; if that fails, `drop_caches` and a
+  buffered read, and a failed `drop_caches` write counts as a failed read),
+  logs them to kmsg (`bcb: misc
+  before: ...`, `od` with zero runs folded) and copies them to
+  `/metadata/doha/misc-before.bin`, then writes bytes 0-831 of AOSP's
+  `bootloader_message`: `command` = `boot-recovery`, `status` = zero,
+  `recovery` = `recovery\n--wipe_data\n--reason=<reason>\n` (reason limited
+  to `[A-Za-z0-9_.,-]`, 64 chars; recovery only prints it), each padded
+  with zeroes, as one aligned 2048-byte write (the new 832 bytes plus the
+  old bytes 832-2047, rewritten unchanged). It reads 2 KiB back from disk and compares bytes 0-831 with
+  what it wrote and 832-2047 with the old copy (`bcb: wrote ... read back
+  ok`), then `reboot,recovery`. No wipe in this mode: the 7.4 kernel writes
+  the superblocks back during the reboot (comment 16146), and the old wipe's
+  sysrq resets would lose the `recovery` reason. LineageOS recovery
+  (recovery.cpp `--wipe_data` -> `WipeData`, no prompt) formats `/data` and
+  `/metadata` (both `formattable` in its recovery.fstab), clears the BCB and
+  reboots into LineageOS. Motorola keeps its own data at 32 KiB of misc
+  (virtual A/B header and more): never touched.
+  Refusals (no misc, wrong size or name, failed write, read-back differs):
+  the old 2 KiB are written back and read back, then the old wipe runs and the phone
+  ends in the bootloader with reason `<reason>-nobcb` (fastboot is a safe
+  state; a plain reboot after the wipe hangs LineageOS). If the restore
+  itself can't be verified, kmsg says `doha_return: MISC RESTORE FAILED,
+  misc may hold a partial BCB`; the script then does no further write (no
+  wipe) and reboots to the bootloader: clear misc by hand (below).
+  Other modes: `-tobootloader` (option B, `test-boot.sh return`) is
+  unchanged and never touches misc. `-nobcb`, or `setprop
+  debug.doha.return_mode wipe` (also for the timer), forces the old wipe
+  plus plain reboot, for debugging only (it hangs LineageOS, p1223g-l).
+  SELinux: the services run in `su`, permissive on userdebug; misc is
+  labelled `misc_block_device` in `sepolicy/vendor/file_contexts`, so no rule
+  was needed (comment in `doha_helpers.te`). Selftest:
+  `tests/doha-return-selftest.sh` (BCB bytes at 0/32/64, nothing from byte
+  832 on changed, refusals, restore, `-tobootloader` and `-nobcb`).
+  **Unproven, for the first attended test:** that 7.4's `reboot,recovery`
+  (qcom-pon reboot mode, #176) reaches Motorola's bootloader as recovery
+  (and, after a sysrq reset, that the bootloader reads the BCB as Qualcomm's
+  abl does); that LineageOS recovery wipes from the BCB with no prompt on
+  this unit. Lost under A: the mainline boot's pstore (recovery boots
+  in between) and the `/metadata/doha` log copies (recovery formats
+  `/metadata`); pull logs before the return, or use `test-boot.sh return`.
+  **Attended test (host attached, image built from `return-bcb-232`):**
+  1. `test-boot.sh run <imagedir> <run> super` as usual (timer armed); then
+     `adb root`, and `adb shell dmesg -w > <logs>/<run>/dmesg-return.txt &`.
+  2. Trigger A: `adb shell /vendor/bin/doha_return.sh <run>-a` (or wait for
+     the timer). The kmsg must show `mode bcb`, `misc before`, `read back
+     ok`, `rebooting to recovery`.
+  3. Watch the host: `adb devices` should show the phone in `recovery`
+     (LineageOS recovery, our key on test builds), then disappear and come
+     back as `device` on LineageOS 24.0, slot A. While in recovery, `adb
+     shell cat /tmp/recovery.log > <logs>/<run>/recovery.log` if it is
+     quick enough; it must show `Boot command: boot-recovery`, `reason is
+     [<run>-a]`, `-- Wiping data` and `Data wipe complete.`
+  4. On LineageOS (`sys.boot_completed=1`, setup wizard = a fresh `/data`):
+     the mobile-data check `test-boot.sh return` ends with (CLAUDE.md
+     steps: `settings put global device_provisioning_mobile_data 0; svc data
+     disable`, no `MOBILE ... CONNECTED` in `dumpsys connectivity`, no
+     non-link-local address on `rmnet_data*`); record it as `data_verdict
+     OK` (or FAIL) in the run's notes. Then `adb shell dd if=/dev/block/by-name/misc
+     bs=2048 count=1 | od -A x -t x1` (as root) must show zeroes in 0-831
+     (recovery cleared the BCB).
+  Fallbacks: phone in fastboot (`-nobcb` or the bootloader ignored the
+  reason) -> `fastboot erase userdata && fastboot reboot`; LineageOS stuck
+  on its boot animation -> owner's power key + volume down to fastboot, then
+  the same; for a run that can't risk it, `test-boot.sh return <run>` (B).
+  **Clearing a BCB by hand** (fastboot can't: `fastboot erase misc` would
+  also drop Motorola's data at 32 KiB, so don't). From recovery's adb root
+  shell or LineageOS with root:
+  `dd if=/dev/zero of=/dev/block/by-name/misc bs=832 count=1
+  conv=notrunc,fsync` (or put back the saved copy:
+  `dd if=/metadata/doha/misc-before.bin of=/dev/block/by-name/misc bs=2048
+  count=1 conv=notrunc,fsync`). Any completed action in recovery's menu
+  also clears it. Two stale-BCB cases:
+  - Recovery dies before it clears the BCB (crash, power loss during the
+    wipe, or `/metadata` unusable): every boot of slot A goes to recovery
+    and wipes `/data` again. Get into recovery's adb (its root shell), run
+    the `dd` above, `adb reboot`.
+  - The bootloader ignores the BCB (the phone stops in fastboot or boots
+    LineageOS normally after `reboot,recovery`): the `--wipe_data` stays in
+    misc and fires on the next manual recovery entry (volume keys, `adb
+    reboot recovery`), wiping a `/data` that may hold something. Clear it
+    right away with the same `dd` (read it first: `dd
+    if=/dev/block/by-name/misc bs=2048 count=1 | od -A x -t x1`, bytes 0-31
+    reading `boot-recovery` means it is still armed).
 - Test builds (`ADB_KEY`) write `/data/adbroot/enabled` on post-fs-data,
   so `adb root` works on the erased `/data` (verified: uid 0, `su`).
 - `mainline/android/test-boot.sh watch <run> [minutes]` samples the pids
@@ -997,7 +1465,7 @@ keep runs to the bring-up timer and charge in LineageOS between them.
 - **Runs `u195a-run2` / `u195b-run1` (2026-12-13), with the #212 timer**
   (super of `t212a` on slot B; the u195 boot images carry the same
   ramdisk, `androidboot.doha.timeout=900`). Phone-side cycle script
-  `~/doha/mainline/logs/u195-tools/u195-cycles.sh` (local): arms
+  `mainline/android/tools/u195-cycles.sh` (RETIRED, backlog 646: refuses to run; use `doha_cycles.sh`): arms
   `wakealarm +N`, releases the wakelocks, busy-waits with shell
   builtins for `suspend_stats/success` to rise, re-takes its wakelock,
   logs, optional reboot at the end. The PM6125 RTC alarm wakes s2idle
@@ -1072,7 +1540,7 @@ keep runs to the bring-up timer and charge in LineageOS between them.
     If `GENERAL_CFG` keeps bit 0 across suspend, the cause is
     elsewhere (next: QUSB2 PHY init at resume, `PWR_EVNT` L2 state).
 - **Runs `u195c-run1` / `u195d-run1` (2026-12-13)**, 10 RTC-wake cycles
-  each (`u195-cycles.sh 10 30 reboot`), logs in
+  each (then run with the since-retired `u195-cycles.sh 10 30 reboot`; use `doha_cycles.sh` now), logs in
   `~/doha/mainline/logs/u195c-run1` and `u195d-run1`.
   - `u195c` (GDSC retention): **adb survived 10/10 cycles**, `fail 0`,
     the script finished and rebooted to LineageOS. `GENERAL_CFG`
@@ -1404,6 +1872,12 @@ true` and `KEYCODE_WAKEUP` first). For the frame-time numbers the
 wizard was skipped (`device_provisioned=1`, `user_setup_complete=1`,
 `pm disable-user org.lineageos.setupwizard`).
 
+An output dir built before the markers existed (e.g. the old
+`~/android/doha-mesa-out`) is adopted once, without a rebuild:
+`mainline/android/mesa/build-mesa.sh adopt` (checks `lib64/SHA256SUMS`,
+then writes `.doha-mesa-out` and `lib64/.complete` with `adopted=1`;
+`build.sh` accepts it and notes the libs were not built from the pin).
+
 How to repeat: `mainline/android/mesa/build-mesa.sh`, then `build.sh
 sync` and `build` as before (sync now needs `$MESA_OUT` and the modem
 image for the zap shader), `test-boot.sh run <imagedir> <run> super`,
@@ -1421,6 +1895,60 @@ booted the same way (`m5-180c-run1`): `sys.boot_completed=1` by 129 s,
 After the runs the phone went back to LineageOS on slot A
 (`test-boot.sh back`); `system_b`/`vendor_b` hold `m5-180c`'s super
 images, `boot_b` is untouched.
+
+### Why Turnip is Vulkan 1.0 on the A610 (backlog 1047, desk only)
+
+**It is a Mesa gate on one hardware feature (multiview), not a missing
+flag we could set, and not a general hardware limit.** Read in the
+tree's `external/mesa3d` (26.1.0-devel, `875160ed32c`):
+
+- `freedreno_devices.py`: the A610/605/608/612 entry uses `a6xx_gen1_low`,
+  which sets `has_hw_multiview = False` (`a6xx_base` has it `True`; the
+  A615+ templates inherit that). Same template also lacks
+  `has_gmem_fast_clear`, `has_sampler_minmax` and `has_astc_hdr`.
+- `tu_device.cc:146-155`: `tu_has_multiview()` is
+  `has_hw_multiview || TU_DEBUG(NOCONFORM)`, and `tu_is_vk_1_1()` is just
+  that. `apiVersion` (line 1230) is 1.3 when multiview is on and
+  **1.0 when it is off**, so turnip also drops `KHR_multiview`,
+  `multiViewport` and `shader_viewport_index_layer` on A610. The only other
+  chip hit is the A702 (comment: "generally VK 1.1 except A702").
+- History: Mesa commit `9ed32b386aa` made multiview per-generation. Mesa MR
+  !20991 ("turnip: Add debug option to allow non-conforming features",
+  [commit mail](https://www.mail-archive.com/mesa-commit@lists.freedesktop.org/msg152337.html))
+  says the A610 "has everything required except multiview", and adds
+  `TU_DEBUG=noconform` to advertise it anyway. Khronos lists an Adreno 610
+  Turnip submission (CTS 1.4.6.1, Android 16;
+  [conformant products](https://www.khronos.org/conformance/adopters/conformant-products/vulkan));
+  I could not read which Vulkan version it covers, so 1.0 for A610 in
+  conformance terms is unverified. Collabora says Turnip is Vulkan 1.3 on
+  the A6xx family ([blog](https://www.collabora.com/news-and-blog/news-and-events/mesa-on-android-how-we-brought-turnip,-skiavk,-and-cuttlefish-to-ci.html)),
+  and Mesa #9453 is the Android A610 Vulkan 1.0.255 report quoted in
+  section 4.
+- So: without HW multiview the driver stays at 1.0; `noconform` would
+  report 1.3 on the A610 but with multiview rendering that the driver does
+  not do correctly in hardware (untested here). Not a feature we can enable
+  with a build flag short of a Mesa change, which is out of scope.
+
+**Does anything on Android 17 need Vulkan 1.1?** Not on this image.
+SurfaceFlinger RenderEngine (`skiaglthreaded`) and HWUI
+(`ro.hwui.use_vulkan=false`) use GL; EGL is Mesa, not ANGLE
+(`ro.hardware.egl=mesa`), so ANGLE-over-Vulkan is not in play. The CDD
+asks handheld devices that include Vulkan for 1.1 or higher
+([Android 17 CDD](https://source.android.com/docs/compatibility/17/android-17-cdd?hl=en),
+[Implement Vulkan](https://source.android.com/docs/core/graphics/implement-vulkan)),
+and AOSP's `android.hardware.vulkan.version-1_1.xml` etc. are the feature
+files declaring it. The product declares no `android.hardware.vulkan.*`
+feature (`device.mk`), so there is no claim to break; CTS/VTS Vulkan
+modules apply only when the feature is declared. Apps that need Vulkan 1.1
+see the 1.0 driver and no feature flag and stay on GL or refuse to run.
+
+**What to change later, only if wanted:** nothing now. If an app or SkiaVK
+ever matters: try `TU_DEBUG=noconform` (`debug.vulkan` is not a Mesa
+switch; set it in the environment of the app via a wrapper or a Mesa
+patch making it the default for `a610`), run `dEQP-VK.multiview.*` and
+`vkcube` on the phone, and only then declare
+`android.hardware.vulkan.version-1_1.xml` and flip `TARGET_USES_VULKAN`.
+Non-conformant 1.1 would fail CTS, which a community build does not run.
 
 ### Not done / next
 
@@ -1713,8 +2241,12 @@ wired in by `DEVICE_PACKAGE_OVERLAYS` in `device.mk`. Verified in image
 
 ## 23. USB modes: MTP, PTP, tethering, charging only (#254)
 
-**Written, not built, not run.** Everything below comes from reading AOSP
-and the kernel Kconfig; no image has been built and no phone was involved.
+**Written, not built, not run when it was written (2026-12-14).** Everything
+below comes from reading AOSP and the kernel Kconfig. Since then it has been
+built and run: MTP, PTP and NCM switching passed on `p1215e-adbkey` and, with
+SELinux enforcing, on `p1221a-*` (see `USB.md` for the table and the
+sections "p1215e results" and "Phone runs of p1221a" below). Still not run:
+NCM tethering with a host (#254, `USB.md`). Dated 2026-12-23 (#87).
 
 Why the USB notification did nothing: the framework's `UsbDeviceManager`
 calls the gadget HAL's `setCurrentUsbFunctions(bitmask)` and does not set
@@ -1776,9 +2308,14 @@ Known gaps and guesses:
 - The HAL answers `SUCCESS` as soon as the property is set; for `ffs*`
   modes the bind happens later. If the framework times the call out,
   look at `UsbDeviceManager` logs.
-- The tethering NCM regex (`config_tether_ncm_regexs`) is empty, so NCM
-  would not be offered by the tethering UI; `rndis` matches `usb\d`
-  already. Left for after the first test (ticket step E).
+- NCM tethering (#254): `DohaTetheringOverlay` (RRO of the Tethering
+  module, `overlay-tethering/`) sets `config_tether_ncm_regexs` to
+  `ncm\d`, and init.doha.rc names the gadget's ncm function `ncm%d` (first netdev `ncm0`; plain `ncm0` is EINVAL, see p1222d)
+  (default `usb0` would match `usb\d` in `config_tether_usb_regexs` first
+  and be typed as plain USB). Ran on p1222e (#254 c13611, PR 433, `P1222E-PLAN.md`): `ncm0`,
+  tethered with 10.17.76.24/24, host DHCP lease 10.17.76.2, 5/5 pings 0% loss
+  (`~/doha/mainline/logs/p1222e-usb1/`, `p1222e-run/tether/`); p1223m2-2 saw `ncm%d` as the
+  template with nothing tethered (c16591, PR 656, `p1223m2-2-usb/`).
 - `-Werror` C++ build of the patched HAL and the sepolicy build were not
   run. The patch applies cleanly to the 24.0 base (`git apply --check`).
 - Unchecked: that `no_disable_ep` is not needed (left out on purpose),
@@ -1810,6 +2347,120 @@ Known gaps and guesses:
 Risk: bind before the descriptors (the reason for `doha_usb_bind.sh`),
 and suspend with MTP active (untested).
 
+### Host-side tethering test (`mainline/android/usb-tether/run-tether.sh`, #254)
+
+`run-tether.sh selftest` (no phone needed) checks the host tools (docker, ip),
+the image or its Dockerfile, the helper's syntax, argument parsing and the
+NetworkManager refusal on a fake iface name; exit 0/1, touches no real
+interface. Run it before the first `up`.
+
+Written and checked on the host only (script syntax, image build, `wait`
+timing out cleanly, the address-only udhcpc script on a dummy interface,
+host routes unchanged); since run against the phone on p1222e (`up`, `test`: lease 10.17.76.2, 5/5 pings,
+`~/doha/mainline/logs/p1222e-run/tether/{up,test}.txt`). It needs no sudo:
+the tools run in a `--net=host` container with NET_ADMIN (same pattern as
+`wifi-ap/run-ap.sh`), so the host interface `enx...` is visible to it.
+
+Phone side (adb on):
+1. `adb shell svc usb setFunctions rndis` (host ids `18d1:4ee4`, adb
+   stays) or `ncm` (`18d1:4eeb`). Both are in the gadget HAL's mapping
+   (`GadgetFunction::RNDIS` -> `rndis`, `NCM` -> `ncm`). `svc usb
+   setFunctions` takes UsbManager's names (`rndis`, `ncm`, `mtp`, `ptp`,
+   `midi`, `none`). `adb` is not a settable function: a list containing it
+   (`svc usb setFunctions mtp,adb`) makes `svc` crash itself
+   (IllegalArgumentException in `UsbService.setCurrentFunctions`; the
+   app_process crash handler then SIGKILLs the process, rc 137; #254
+   comment 20696). Pass a single function, or none/blank for the default:
+   the framework adds adb itself.
+2. The tethering stack must then serve the interface. There is no shell
+   command for it: Connectivity has no `cmd tethering`/`cmd connectivity
+   tether` in the 24.0 tree (only Thread has a ShellCommand). Turn it on in
+   Settings > Network > Hotspot & tethering > USB tethering
+   (`adb shell am start -a android.settings.TETHER_SETTINGS`); that makes
+   UsbManager set RNDIS by itself. `config_tether_usb_regexs` matches
+   `usb\d`/`rndis\d` (RNDIS); `DohaTetheringOverlay` makes
+   `config_tether_ncm_regexs` `ncm\d` and the ncm function is `ncm0`, so
+   the stack serves NCM too (local-only after `svc usb setFunctions ncm`;
+   ran on p1222e, see the NCM tethering note above). Check with `dumpsys connectivity | grep -i tether`
+   and `adb shell ip addr` (the stack uses 192.168.42.129/24 on `usb0`
+   normally, but p1215e saw `10.120.188.142/24`: read the real address).
+3. Only for RNDIS/NCM with no tethering stack (raw gadget test, or a build
+   without `DohaTetheringOverlay`): set the phone side by hand, `adb shell ip
+   addr add 192.168.42.129/24 dev ncm0; ip link set ncm0 up` (`usb0` for
+   RNDIS; check with `ip link`), and use `STATIC=` below. With the overlay,
+   NCM gets the framework's DHCP, so plain `$R up` should do.
+4. Back to adb: tethering off in Settings, then `adb shell svc usb
+   setFunctions none` (`adb` alone is a no-op while rndis is active, p1215e);
+   host id returns to `18d1:4ee7`. Turn mobile data off again if it was on
+   (the data-plan SIM only, never the other one).
+
+Host side, with the phone plugged in:
+```
+R=mainline/android/usb-tether/run-tether.sh
+$R wait          # prints the interface (matched by sysfs USB ancestry:
+                 # vendor 18d1, USB_SERIAL=<serial> optional), exit 1 on timeout
+$R up            # container, link up, DHCP lease (address only)
+$R test          # ping the gateway, tcpdump to /tmp/doha-tether/tether.pcap
+STATIC=192.168.42.10/24 GW=192.168.42.129 $R up   # instead of DHCP
+IPERF_SERVER=<ip> $R test    # optional iperf3; UPSTREAM=1 also pings 1.1.1.1
+$R down          # release, flush, link down, remove container
+```
+The interface is found through `/sys/class/net/*/device` up to the USB
+device's `idVendor`/`serial`, so the host's own NICs and other USB NICs are
+never touched (adb's interface is not a network device). udhcpc runs
+`udhcpc-addr-only.sh`, which only sets the address: no default route, no
+`resolv.conf`; the shared namespace keeps the host's own connection.
+
+### p1222d USB tethering: diagnosis and fix (#254, desk analysis 2026-12-22)
+
+Logs: `~/doha/mainline/logs/p1222d/` (`tether.txt`, `tether2.txt`, `logcat-a-full2.txt`).
+
+1. **`ifname ncm0` was rejected.** logcat: `write .../ncm.gs6/ifname ncm0 ...
+   failed: Invalid argument` (init.doha.rc:92 on that image). Kernel v7.4
+   `gether_set_ifname()` (u_ether.c) requires a valid name with exactly one
+   `%d` ("so binding will not fail with EEXIST"); `ncm0` has none, so EINVAL.
+   (EBUSY would only come after the function is bound: `ifname_store` needs
+   `opts->refcnt == 0`; at `on init` that holds.) The function therefore kept
+   the default `usb%d`, hence `usb0`. Fix: write `ncm%d`; the first netdev is
+   then `ncm0`.
+2. **`usb0` does not tell which function ran.** RNDIS (`f_rndis`) also names
+   its netdev `usb%d`, and the stack's own USB tethering (Settings toggle)
+   picks RNDIS: `config_tether_usb_functions` defaults to 0 (RNDIS) and
+   `DohaTetheringOverlay` leaves it. `config_tether_ncm_regexs` only matters
+   for local-only NCM (`TETHERING_NCM`), or when `config_tether_usb_functions`
+   is 1. RNDIS on `usb0` is served by the stock `usb\d` regex (p1215e).
+3. **Why no DHCP and no ping.** The p1222d tether logs have no phone-side
+   capture (logcat ends 08:23, the tether runs are 08:44-08:45), so this is
+   an inference: the function was set by hand (`svc usb setFunctions
+   rndis|ncm`) without the tethering stack serving it. Then the phone's
+   `usb0` is down with no address and no DHCP server, and the host's
+   udhcpc gets nothing; the static test used `192.168.42.129`, a guess (the
+   stack gave `10.120.188.142` in p1215e), so even a running phone would not
+   answer on that address. The host side was fine (`enx...` UP, 192.168.42.1/24).
+   `run-tether.sh` must be given the phone's real address.
+
+Test plan for the next image (phone plugged in, adb on, no SIM needed):
+1. `adb shell cat /config/usb_gadget/g1/functions/ncm.gs6/ifname` must print
+   `ncm%d` (`(unnamed net_device)` means the write was rejected); `adb logcat -d -b all | grep
+   "ifname"` has no init failure.
+2. RNDIS via the stack (stock path): `adb shell am start -a
+   android.settings.TETHER_SETTINGS`, toggle USB tethering on. Then
+   `adb shell ip -br addr` (read the address on `usb0`), `adb shell dumpsys
+   connectivity | grep -i tether`, host `run-tether.sh wait; up; test` (DHCP,
+   no STATIC). Save as `tether-rndis.txt`. Toggle off, `svc usb setFunctions none`.
+3. NCM: `adb shell svc usb setFunctions ncm`, then `adb shell ip -br link`
+   must list `ncm0` (not `usb0`). The stack serves it local-only: `dumpsys
+   connectivity | grep -i tetherableNcm` shows `ncm\d`, the DHCP server runs
+   on `ncm0`. Host: `run-tether.sh wait; up; test`. If `ncm0` stays down
+   with no address, the stack is not serving it: capture `logcat -d | grep
+   -i "Tethering\|IpServer"` and `dumpsys connectivity` (tether section).
+4. If DHCP fails, set the phone side by hand and use the real address on
+   both sides: `adb shell ip addr add 192.168.42.129/24 dev ncm0; ip link set
+   ncm0 up`, `STATIC=192.168.42.10/24 GW=192.168.42.129 run-tether.sh up`.
+   Record `adb shell ip -br addr` next to every host-side result; a ping with
+   no phone-side address proves nothing.
+5. Back: tethering off, `svc usb setFunctions none`.
+
 ### p1215b: host port wedged after boot (desk analysis 2026-12-15)
 
 Full analysis: `~/doha/mainline/m5-orchestration/research/usb-254-p1215b.md`.
@@ -1833,7 +2484,15 @@ the host was enumerating. Changes made for it:
 Left for later (fix 3 of the analysis): a clean unbind. AOSP's `write UDC
 "none"` fails with EBUSY on mainline (only an empty string unbinds,
 `configfs.c`); try `write /config/usb_gadget/g1/UDC "\n"`, or unbind in
-the HAL's `tearDownGadget` (needs a sepolicy rule). Untested.
+the HAL's `tearDownGadget` (needs a sepolicy rule). Untested: checked 2026-12-23, master's
+`hal_usb_gadget_default.te` has no such rule and the HAL patch has no unbind; the doha_usb_bind.sh route below is what exists.
+PR 721 is on master: `doha_usb_bind.sh unbind` exists, but no rc trigger calls it yet and `tearDownGadget` doesn't either.
+Backlog 710: the unbind is drafted as `doha_usb_bind.sh unbind` (writes a
+bare newline, reads the UDC back, logs "unbound" or "UDC unbind FAILED",
+exit 0/1; `configfs.c` verified: an empty name unregisters, "none" is taken
+as a controller name and gives EBUSY while bound). Host selftest cases
+added; no `init.doha.rc` trigger calls it yet, drafted in this PR,
+untested on the phone.
 
 Test order (each step one image, the 25-min doha_return timer is the net;
 if the host port wedges: `doha83-usb-port reset` or replug, read pstore
@@ -1853,9 +2512,9 @@ may be a dwc3 bug: separate kernel ticket.
 
 ## 24. SELinux policy for enforcing (#231)
 
-The image boots permissive by default (`androidboot.selinux=permissive`);
-`SELINUX=enforcing` builds one that enforces, see "Building an enforcing
-image" below. The policy in `sepolicy/vendor` and `sepolicy/system_ext/private` was written
+The image boots enforcing by default; `SELINUX=permissive` builds one with
+`androidboot.selinux=permissive` (opt-out, honoured on the userdebug variant
+only), see "Building an enforcing image" below. The policy in `sepolicy/vendor` and `sepolicy/system_ext/private` was written
 from the denials of image p1217a and checked without the phone: it
 compiles with the tree's tools, passes the platform's neverallows (user
 variant) and `sepolicy_tests`, and allows the recorded denials except
@@ -1865,20 +2524,25 @@ First image with it: `p1218a-adbkey` (2026-12-16, branch combo-1218), still
 permissive. The build's neverallow check passed and only `su` and Lineage's
 `backuptool` are permissive domains. It booted permissive and then ran with
 `setenforce 1`. What that found is fixed in the policy, compiled and replayed
-offline, **not yet in an image**:
+offline. Fixed in the policy by 2026-12-16 commits and in image `p1219c`
+(first enforcing boot, 2026-12-16; modem, Wi-Fi, hotspot, hardware video up, 0
+denials of ours: #231 comment 10963, `~/doha/mainline/logs/p1219c/`); later
+images ran enforcing with 0 domain denials (#231 c15008 p1223f, c16573
+p1223m2). Rules by commit:
 
 - An enforcing boot would have had no modem and no Wi-Fi: `doha-partition-ro`
   and `doha-rmtfs-prep` may not use the read-only ioctls (BLKROSET,
   BLKROGET), and `rmtfs` may not bind QRTR port 14, which needs
-  CAP_NET_ADMIN. `setenforce` after boot can't show either.
+  CAP_NET_ADMIN. `setenforce` after boot can't show either. (`aeace1b`)
 - The hardware decoder may not map the message queues of apps (memfd), so
   video stalled. The platform has that rule for its software codecs only.
-- `iw` may not look up `wlan0`, so there would be no `wlan1` (hotspot).
+  (`af59513`)
+- `iw` may not look up `wlan0`, so there would be no `wlan1` (hotspot). (`9cb9469`)
 - Smaller: KeyMint reads the serial number, the USB HAL looks for a power
-  supply, SurfaceFlinger reads `vendor.display.vds_allow_hwc`, installd asks
+  supply, SurfaceFlinger reads `vendor.display.vds_allow_hwc`, installd asks (the `vds_allow_hwc` property label: `b737a80`)
   fsg for quotas (silenced).
 - Found by reading, never seen: the radio HAL may not open the rtnetlink
-  socket that makes the `rmnet_data*` links of mobile data.
+  socket that makes the `rmnet_data*` links of mobile data. (`1e32788`)
 
 The boot log has every audit number from the first on, so it holds all
 denials of that boot (which formatted and checked `/data`), except a few lost
@@ -1905,10 +2569,39 @@ Order of tests: (1) boot this build permissive with the timer, check
 doesn't cover what happens early in boot: labels of userdata, misc and
 metadata, the boot HAL, KeyMint, the allocator, SurfaceFlinger.
 
+### Enforcing is the default (#231)
+
+`build.sh` builds enforcing unless `SELINUX=permissive` is given (for sync
+and build alike; the name then ends in `-permissive`). That is the opt-out
+for debugging: denials are only logged. `check.sh` item 13 reports the mode
+and counts the avc denials in dmesg and logcat; any denial fails it while
+enforcing. The enforcing build still needs `ADB_KEY` and the timer (below);
+a build without them stops with `SELINUX_NO_RETURN=1` as the escape.
+
+Open before #231 can close (each run enforcing, `check.sh` clean after it):
+
+- [ ] Suspend with the cable out: `sleep-check.sh --wifi <run>` (needs the
+  owner to unplug the cable when asked; `collect` prints the mode and the
+  denial count).
+- [ ] Call wake lock during a real call: `prox-screenoff-test.sh b` (branch
+  `prox-test-268`; needs the owner in a call, never dials, never 112).
+- [ ] GNSS fix (needs sky view, so the owner takes the phone outside):
+  `mainline/android/gnss-fix-check.sh run --app <gps-app-package>` (or `start`,
+  walk, `collect`). It enables location, launches the app (Android 17's
+  `cmd location` can't request updates and the image has no app that does),
+  polls the HAL log (`first fix N ms after start`, satellite count) and
+  `dumpsys location` (accuracy and age only, never a coordinate), counts
+  GNSS-domain denials and prints PASS/FAIL (needs Enforcing). Never touches
+  mobile data. `gnss-fix-check.sh selftest` checks the parsers on synthetic
+  output. Written at the desk, not yet run on the phone.
+
+Already covered while enforcing: p1221a (owner's round: SIM, calls, texts,
+mobile data) and p1221c (unattended, 0 denials outside the shell).
+
 ### Building an enforcing image
 
 `SELINUX=enforcing mainline/android/build.sh sync`, then `build` with the
-same variables. `sync` writes the mode to `kernel.mk`, `BoardConfig.mk` puts it
+same variables (enforcing is the default, so the variable can be left out). `sync` writes the mode to `kernel.mk`, `BoardConfig.mk` puts it
 on the kernel command line, and the output name gets `-enforcing`. `build`
 refuses a tree that was synced in the other mode, and `container-build.sh`
 checks the command line in `boot.img`.
@@ -1998,6 +2691,34 @@ adb, setting the clock from a saved offset (p1220b only saved one), and,
 while enforcing, the first boot that formats `/data`, suspend, SIM, calls,
 mobile data, GNSS and an OTA update.
 
+### Denials left after p1222e (2026-12-22, backlog 233)
+
+All `p1222e*` runs (enforcing, image with e390cdc), run through
+`avc-triage.py`; counts are per run on the run that shows the most (the NTFS
+microSD card tests p1222e-p302 / -long2 / -nfc-tag). Commits `f69f702` and
+`d68efa9` already cover `system_suspend -> sysfs:file read` (195 lines over
+all runs, 10 on a plain boot; the image still had the old `inputN` labels).
+Not fixed, by design: `shell` denials (the test harness under userdebug:
+`syslog_read`, `/vendor/bin/*` execution probes, `net_data_file`) and the
+triage selftest fixtures (`hal_foo`, `untrusted_app -> kmsg_device`).
+
+| Source | Target:class | Perms | Count | Fix (storage.te unless noted) | neverallow check by hand |
+|---|---|---|---|---|---|
+| mediaprovider_app | fuseblk:lnk_file | getattr | 492 (p302) | `allow mediaprovider_app fuseblk:lnk_file getattr` in `sepolicy/system_ext/private/mediaprovider_app.te` (private type; the vendor policy can't name it). ntfs-3g shows junctions as symlinks | None: `isolated_app_all` bars `sdcard_type lnk_file` for isolated apps only; `app_neverallows` has nothing on fuseblk. AOSP itself gives this domain fuseblk dir/file. |
+| fsck_untrusted | fuse_device:chr_file | getattr | 8 | `dontaudit` (fsck.ntfs stats /dev/fuse; the mount works without) | dontaudit is outside neverallow. |
+| fsck_untrusted | vold_device:blk_file | ioctl (0x40081271 BLKBSZSET) | 2 | `allowxperm fsck_untrusted vold_device:blk_file ioctl { BLKBSZSET }` | `fsck_untrusted.te` neverallow lists only boot, frp, metadata, recovery, root, swap, system, userdata, cache, dm devices; vold_device isn't one. `neverallowxperm` in domain.te only bars `ioctl { 0 }`. AOSP already has BLKPBSZGET here. |
+| vold | vold_device:blk_file | ioctl (0x125e BLKROGET, 0x40081271 BLKBSZSET) | 2 | `allowxperm vold vold_device:blk_file ioctl { BLKROGET BLKBSZSET }` | vold.te's neverallowxperm rules cover FS encryption ioctls on dirs only; AOSP already grants BLKDISCARD BLKGETSIZE on vold_device. |
+| vold | modem_efs_block_device:blk_file | getattr | 1 | `dontaudit` (mount.ntfs stats mmcblk0p45 probing; never grant vold modem EFS) | dontaudit is outside neverallow; doha_modem.te's own neverallow (write on efs) is untouched. |
+| system_suspend | sysfs:file | read | 10 plain boot | covered by f69f702 | n/a |
+
+Counts: 5 groups fixed here (4 allow/dontaudit lines in vendor, 1 in
+system_ext), 1 group already fixed on master, 0 deferred; the `shell` and
+fixture lines (about 120 lines over all runs) are left as harness noise.
+**Untested**: nothing was compiled here (no secilc on the host) and no image
+has these lines; the next image must show none of the five groups, and the NTFS
+card must still mount and scan. The ioctl numbers are from the logs
+(`BLKBSZSET` is `0x40081271` in `ioctl_defines`).
+
 ### Test-only helpers
 
 Some helpers exist only to run tests on the phone. They are in a test
@@ -2009,10 +2730,15 @@ name ends in `-adbkey`) contain:
 - `doha_return` (`debug.doha.return=1`, or `/vendor/bin/doha_return.sh`): the
   wipe and reboot back to LineageOS on slot A.
   Since p1221w it stops zygote, tries `umount /data`, wipes, then re-reads
-  blocks 0-1 with O_DIRECT and logs/reboots `-nowipe` if they are not zero.
+  the area and logs `-nowipe` and reboots to the bootloader if it is not zero (since backlog 556
+  all 64 MiB, with the superblocks written last).
 - `doha_adbwifi`: adb over Wi-Fi that wakes the phone.
 - `doha_stayon`: keeps the phone awake while a cable is plugged in.
 - `doha_usb_dmesg`: copies the early USB log lines to the kernel log.
+- `doha_bootlog`: once per boot, copies the previous boot's pstore console and
+  dmesg to `/data/local/tmp/bootlogs/<start>-<reason>/` (newest 10) and posts a
+  notification saying whether the phone restarted by itself (#87, #998). Runs
+  as uid shell, not root: notifications from root are dropped without an error.
 
 Why they are not in every image: `debug.doha.return` lets any shell user
 wipe the phone, and all of them run as `u:r:su:s0`, a domain that only
@@ -2030,7 +2756,7 @@ adds `device-test.mk` to the product exactly when `ADB_KEY` is given, in the
 same generated file that installs the adb key and sets
 `ro.vendor.doha.adbkey_build=1`. `build.sh sync` also deletes the old
 copies of these files from `out/`, which a plain build would keep.
-`container-build.sh` then checks the image: the five files must exist in a
+`container-build.sh` then checks the image: the helper files must exist in a
 keyed build and be absent in an unkeyed one, and an unkeyed build must have
 no `debug.doha.return`, `doha_timeout` or `u:r:su:s0` in `/vendor/etc/init`.
 
@@ -2039,12 +2765,16 @@ prints 1 and the build number starts with `adbkey.`; `ls
 /vendor/etc/init/doha-test.rc` exists; `-adbkey` is in the image folder's
 name. Never publish or hand out a keyed image.
 
-Two helpers a release does need have their own domains
+The helpers a release does need have their own domains
 (`sepolicy/vendor/doha_helpers.te`):
 
 - `doha_rtc` (`doha_rtc.sh`): the wall clock across reboots (#201). It may
   set the time (CAP_SYS_TIME), read the RTC's sysfs files and use its own
   directory `/data/vendor/doha` (label `doha_rtc_data_file`), nothing else.
+- `doha_battery` (`doha_battery.sh`): the battery level across reboots
+  (#302, `PMI632-CHARGER.md`). It may read and write the charger's `cc_saved`
+  (label `sysfs_doha_cc`), read the battery and RTC sysfs files and use its
+  own directory `/data/vendor/doha_battery`, nothing else.
 - `doha_usb_bind` (`doha_usb_bind.sh`): binds the USB gadget for MTP and PTP
   (#254). It may use the gadget's configfs and the FunctionFS endpoints.
   Only init may set `sys.usb.state` (platform neverallow), so the script
@@ -2072,7 +2802,7 @@ command-line property does nothing there.
 The health HAL (`android.hardware.health-service.example`) needs no setup: it
 takes the first supply of type Battery, `pmi632-battery`. What it reports,
 what the driver may and may not write, and how to switch charging on:
-`PMI632-CHARGER.md`, "State after #302". Built 2026-12-17, not run yet.
+`PMI632-CHARGER.md`, "State after #302". Built 2026-12-17; run on battery as p302u (2026-12-21, no jump at unplug or re-plug, #302 comment 12469), later runs in `PMI632-CHARGER.md`.
 
 - SELinux: `genfs_contexts` labels the charger's `power_supply` folder
   `sysfs_batteryinfo` and the wakeup sources of both supplies `sysfs_wakeup`.
@@ -2087,215 +2817,463 @@ what the driver may and may not write, and how to switch charging on:
 
 ## 26. Mobile data: the switch in Settings (#229)
 
-Mobile data works (p1221a, 2026-12-17, IPv4 on LTE), but until now only after
-setting a property of the radio service by hand at every boot, because data
-costs money on some SIMs. Now the switch in Settings decides, and a freshly
-wiped image uses no mobile data until someone turns it on. Written at the
+Mobile data works (p1221a, 2026-12-17, IPv4 on LTE). **Owner's decision,
+2026-12-18: mobile data simply follows Android's switch, as on stock Android
+and LineageOS. The product asks for no consent per SIM**: no ROM does, and
+every attempt (the "on, off, on with this SIM in" rule of #229, the approval
+properties and the dialog of #306) cost more complexity than it was worth.
+That code is removed: the radio service no longer stores or publishes anything
+about the SIM (`persist.vendor.radio.open.data_sim`,
+`vendor.radio.open.approve_sim` / `approval_needed` and the `setup_finished`
+copy are gone; sepolicy, `property_contexts` and the .rc went with them). The
+#306 dialog branch (`sim-dialog-306`) is dropped, not merged. Written at the
 desk; **not run on the phone yet**.
 
-Android's side (paths under `frameworks/opt/telephony/.../telephony/`):
+What decides now (qcom-open-daemons `daemons/radio-hal`, README "Mobile
+data"): the radio service makes a data call only if
 
-| What | Where | Our image |
-|---|---|---|
-| The switch, when never touched | `data/DataSettingsManager.java` `isUserDataEnabled`, and `DatabaseHelper.java` at the first boot: `ro.com.android.mobiledata` (unset: on) | `false` (vendor/lineage, repeated in `device.mk`) |
-| Before setup is finished (`device_provisioned=0`) | `isProvisioningDataEnabled`: `device_provisioning_mobile_data`, else `ro.com.android.prov_mobiledata` (unset: off); the switch is ignored | `false` in `device.mk`. LineageOS' setup wizard doesn't touch data |
-| A new SIM | `GlobalSettingsHelper.java`: one slot means **one switch for all SIMs**, so a new SIM inherits "on" | the radio service refuses it |
-| With the switch off | `data/DataNetworkController.java` `evaluateNetworkRequest` still allows emergency APNs, SUPL in an emergency call, restricted requests, types the carrier doesn't meter (IMS, XCAP, CBS, FOTA, ...), and MMS with "MMS messages" on | the radio service refuses all of them |
+1. `persist.vendor.radio.open.data` is `1` (`device.mk`): the kill switch.
+   `adb root`, `setprop persist.vendor.radio.open.data 0` keeps data off, also
+   across reboots. Unset or unreadable is off.
+2. Android reported its switch as on (`setUserDataEnabled`).
+3. A SIM is in and its ICCID is read, and the modem confirmed card events
+   (these two checks stay from the SIM-swap work; any SIM is fine, nothing
+   is remembered about it). Calls end on any SIM change (card removed, or
+   another ICCID seen, also without a removal; host test
+   `swap_without_a_removal_seen_closes_the_gate`), whatever the gate says:
+   Android sets one up again if its switch is on. Still to check on the
+   phone.
 
-`container-build.sh` checks both properties in the built image. Mobile data
-on the 4.14 builds after a wipe came from data before setup being on there
-(`DSMGR` logs `getDataEnabled during provisioning retVal=true`); the mainline
-logs show the property as `false`.
+With the switch off the service still refuses every request, also those
+Android lets through (IMS, MMS, emergency APNs), see the README; IMS (VoLTE)
+would need an exception.
 
-The radio service (qcom-open-daemons `daemons/radio-hal`, README "Mobile
-data") makes a data call only if all of these hold:
+Defaults in the image (`device.mk`, checked in the built image by
+`container-build.sh`): `ro.com.android.mobiledata=false` (the switch is off
+until someone turns it on, also after a wipe) and
+`ro.com.android.prov_mobiledata=false` (no data before setup is finished).
+LineageOS' setup wizard doesn't touch data. A new SIM inherits "on" from the
+switch (one slot, one switch for all SIMs; `GlobalSettingsHelper`): that is
+Android's behaviour on every ROM.
 
-1. `persist.vendor.radio.open.data` is `1` (`device.mk`). To force data off,
-   also across reboots: `adb root`, then
-   `setprop persist.vendor.radio.open.data 0`. Unset or unreadable is off.
-   The old `vendor.radio.open.data` does nothing any more.
-2. Android reported the switch as on (`setUserDataEnabled`).
-3. It was turned on with this SIM in (a short hash of the ICCID in
-   `persist.vendor.radio.open.data_sim`). For a new SIM the service must see
-   the switch **on, off and on**, all with that SIM in. If it shows on, turn it
-   off and on. If it was off, also after a wipe, turning it on isn't enough:
-   turn it off and on once more. If it was already on when setup ended, that
-   on may have been reported too early to count: then it takes off, on, off,
-   on. A SIM allowed before needs nothing. Only
-   what Android reports after setup is finished counts
-   (`vendor.radio.open.setup_finished`, which `radio-hal-open.rc` copies from
-   system_server's `persist.sys.device_provisioned`: a platform neverallow
-   keeps vendor services from reading that one).
+**Test unit only (not in any image):** `mainline/android/test-boot.sh`
+runs `sim_guard` after every boot that brings Android up (`run`, `restart`,
+`boot-fresh`) and before `watch`, the EFS check and the Wi-Fi check. It waits
+up to 60 s for the SIM to load, runs `svc data disable`, and returns success
+only when no costly data can happen:
 
-   Why not off then on: Android reports that without anyone touching the switch
-   (next table), and the report doesn't say who changed it. Refusing too often
-   costs a tap, allowing too often costs money on some SIMs.
+- no SIM (every slot `ABSENT`): fine;
+- `getprop gsm.sim.operator.alpha` is `DataSIM` (this copy's placeholder: put your operator's name in the scripts): fine, nothing is written;
+- any other SIM (another operator, unknown name): it sets
+  `persist.vendor.radio.open.data 0` over adb root and reads it back.
 
-   **Before sharing a bug report, remove the value of
-   `persist.vendor.radio.open.data_sim`** (it is in the `getprop` output). The
-   hash isn't a secret: ICCIDs have few unknown digits once the issuer is known,
-   so trying them all leaves a short list, and equal values show the same SIM.
+If adb is not root (it tries `adb root` first) and the SIM is not confirmed
+the data-plan SIM or absent, or the SIM never loads, or the property can't be set, the
+guard fails and the subcommand stops (`watch`, `modem`, `wifi`, `restart`,
+`boot-fresh`: exit 1; `run`: exit 6 after saving its logs). Its output always
+prints the current `persist.vendor.radio.open.data`.
 
-| Android reports the switch (`setUserDataEnabled`) | What it sends, one slot | Counts as a choice |
-|---|---|---|
-| Boot, phone process start: `onInitialize`, `onDataServiceBound`, then SIM_LOADED | the setting each time (before setup is finished: the provisioning value, off) | no |
-| SIM insert or swap, modem or radio service restart: SIM_LOADED | the setting, once | no |
-| Setup finished (`EVENT_PROVISIONED_CHANGED`) | off before, then the setting: **off, on** if an earlier SIM left it on | no |
-| `svc data enable` before setup is finished | on (the new setting), off at the next report (the provisioning value, e.g. at SIM_LOADED), on when setup ends: **on, off, on** | no: what comes before the end of setup is ignored |
-| More than one slot: one setting per SIM | the default or the old SIM's value until the subscription is known, then the new one: can be **off, on** | no |
-| Someone changes the switch (`setUserDataEnabled`) | the new value, once | at on, off, on |
+It never writes `1`. The property is persistent, so after one boot with another SIM
+it stays `0`: a data test sets it to `1` explicitly
+(`adb root; adb shell setprop persist.vendor.radio.open.data 1`, then check
+the SIM is the data-plan one first, CLAUDE.md) and sets it back to `0` afterwards, with
+`svc data disable`. Anyone who turns data on by hand (`svc data enable`)
+does the same check first.
 
-   The service forgets what it saw when the SIM is removed, replaced,
-   unreadable or loaded again, at a modem restart, and when the phone process or
-   the service itself restarts. It can't tell a person from `svc data`, an app
-   that may set the switch, or from `device_provisioned` and
-   `device_provisioning_mobile_data` being changed back and forth over adb
-   after setup was finished once. An earlier version of this section said that
-   Android never makes on, off, on by itself; before setup is finished it does
-   (table).
+The guard runs once per boot. **After a SIM swap while the phone is up, the
+operator must re-run it**: `mainline/android/test-boot.sh sim-guard` (it sets
+`device_provisioning_mobile_data 0`, runs `svc data disable`, the guard and
+the data check), and only then switch anything on. By hand the same is:
+`adb root; adb shell 'settings put global device_provisioning_mobile_data 0;
+svc data disable'; adb shell getprop gsm.sim.operator.alpha`, and if that
+isn't the data-plan SIM's, `adb shell setprop persist.vendor.radio.open.data 0`.
 
-   SELinux lets the service write only `data_sim`; the gate `data` it can read.
-4. The modem confirmed that it reports card events, and the card status was
-   read after that. If not (refused, timeout, smaller mask), data stays off and
-   the service asks again after 1, 2, 4, 8, 16 and then every 30 s, ten times,
-   and then every 10 minutes. A card status indication then starts the quick
-   retries again.
+Phone checks for the next image, first without a SIM, on wiped userdata:
 
-The service reads the ICCID at every card status and again at the start of
-each data call; while a read is under way no network is started. If the
-ICCID can't be read, data goes off (also a call that is up) and the read is
-repeated at the same intervals, ten times, then at the next card status and once
-at each data call request that lacks only the ICCID. An allowed SIM comes back by itself. These waits don't wake the phone.
-
-It logs `setupDataCall refused: <reason>` (tag `radio-hal-open`) and answers
-with a failure Android retries, so the APN isn't marked as permanently failed
-any more.
-
-Consequences: no MMS while the switch is off, even if Settings allows it, and
-IMS (VoLTE) would need an exception. Still possible with the switch off: the
-modem's own LTE attach and signalling, which carry none of Android's
-traffic. The switch can be turned on without Settings by the quick settings
-tile, `svc data enable`, a LineageOS profile with a mobile data action, or
-enterprise enrolment. Roaming is on by default once the switch is on
-(`ro.com.android.dataroaming=true`).
-
-Phone checks, first without a SIM, on wiped userdata and before any
-`svc data` or `settings put`:
-
-1. `getprop` (as root) shows `ro.com.android.mobiledata` and
+1. `getprop` (as root): `ro.com.android.mobiledata` and
    `ro.com.android.prov_mobiledata` `false`, `persist.vendor.radio.open.data`
-   `1`, `persist.vendor.radio.open.data_sim` empty.
-2. `settings get global mobile_data` is 0, `device_provisioning_mobile_data`
-   null, also after finishing the setup wizard.
-3. Labels: `getprop -Z persist.vendor.radio.open.data` and
-   `vendor.radio.open.setup_finished` are `vendor_radio_open_prop`,
-   `..._sim` is `vendor_radio_open_sim_prop`. `setup_finished` is empty before
-   setup is finished, `1` after it and after each later boot.
-4. Radio log: `SET_USER_DATA_ENABLED enabled=false` without an error;
-   `radio-hal-open`: `mobile data switch: off`. No denial for
-   `hal_radio_open`, and no `UIM Register Events:` warning.
-5. `svc data enable`, `disable`, `enable`: the log shows the switch on, off and
-   on, and never `mobile data switched on for this SIM`; `data_sim` stays empty
-   without a SIM. `svc data disable` again.
+   `1`; none of the removed properties exist. `settings get global
+   mobile_data` is 0.
+2. Radio log: `mobile data switch: off`, no denial for `hal_radio_open`.
+3. With the data-plan SIM, switch off, Wi-Fi off, five minutes: no
+   `rmnet_data*` address. Switch on **once**: address and ping within
+   seconds (no off, on needed). Off: gone within 5 s. On, reboot: it comes
+   back. `setprop persist.vendor.radio.open.data 0`: gone within 5 s, `1`:
+   back within about 15 s. Before this, `setprop
+   persist.vendor.radio.open.data 1` (it may be `0` from an earlier
+   boot with another SIM, see above); back to `0` after.
+4. With a SIM where data costs money in, `device_provisioned=0` (right
+   after a wipe) and Android's switch off: no `rmnet_data*` address (`adb shell
+   ip addr`, IPv6 too: the internet PDN can be IPv6-only) and no
+   `ni{MOBILE` ... `CONNECTED` in `dumpsys connectivity`, after the boot and
+   after a SIM swap with `test-boot.sh sim-guard`. `device_provisioning_mobile_data 0`
+   stays set (the guard's callers do it).
 
-Then with a SIM on which data is allowed, switch still off, setup finished,
-Wi-Fi off: for five minutes no `rmnet_data*` in `ip addr` and no
-`ni{MOBILE ... CONNECTED` in `dumpsys connectivity`. Switch on: address and
-ping within seconds (a new SIM: on, off, on, with setup finished:
-`setup_finished` is `1`), `data_sim` is 8 hex digits. Switch off: gone within 5 s.
-On, reboot: data comes back by itself. `setprop persist.vendor.radio.open.data
-0`: gone within 5 s, log says why, APN not "permanently failed"; `1`: back
-within about 15 s without touching the switch. Restart the radio service
-with data on: data comes back. Another SIM can be simulated with this one:
-switch on, `setprop persist.vendor.radio.open.data_sim 00000000`, restart the
-radio service: no data, the log asks to turn the switch off and on, and doing
-that (twice, if Android hasn't reported it on since) brings data back.
+## 27. DRM: ClearKey only (#368)
 
-### Friendlier approval of a new SIM (#306, desk only)
+Shipped: `android.hardware.drm-service.clearkey` (AOSP, Apache-2.0) in
+`device.mk`. It is a vendor binary in `/vendor/bin/hw/` that serves the
+AIDL `IDrmFactory/clearkey` and `ICryptoFactory/clearkey`; the module
+brings its own `.rc` and VINTF fragment, and AOSP's sepolicy already
+covers it (`hal_drm_clearkey`), so `manifest.xml` and `sepolicy/` are
+unchanged. Cuttlefish uses the APEX alias
+`android.hardware.drm@latest-service.clearkey`; the plain binary avoids a
+vendor APEX. A lazy variant (`...drm-service-lazy.clearkey`) exists but
+nothing needs it. ClearKey decrypts in software, so it needs no secure
+decoder.
 
-Owner, 2026-12-17: off, on, off, on for a new SIM is not wanted in the long
-run (low priority), but a SIM that costs money must not get data without a
-person's action. Design:
+Not shipped: Widevine. It is closed source from Google, only for
+licensed OEMs, and L1 needs Qualcomm's TrustZone, which the mainline
+image doesn't have. Apps that need Widevine (Netflix, Disney+, Prime)
+will not play; DRM-free and ClearKey content does.
 
-- Android has no signal "a person approved this SIM"; `setUserDataEnabled`
-  can't say who changed the switch (table above). So the approval is a
-  separate, explicit channel to the radio service, which stays the only
-  gate. qcom-open-daemons branch `sim-approve-306b` (pinned in
-  `mainline/userspace/pins.txt`): the service publishes
-  `vendor.radio.open.approval_needed` = id of the SIM that waits (set when a
-  setup is refused as "other SIM", empty otherwise), and takes
-  `vendor.radio.open.approve_sim` = that id.
-- Safety kept: the approval counts only if setup is finished, the value is
-  the id of the SIM that is in, and Android's switch is on (it never turns
-  data on, default off stays). It is cleared when it counts and at every SIM
-  change or removal, so no old approval allows a SIM later (A, B, A needs a
-  new approval). Nothing approves by itself; the service has no rule to
-  write it, and the property type has no writer but the service's clear and
-  root over adb. The toggle route still works.
-- Review fixes (306b): (a) the result of clearing `approve_sim` is checked:
-  if the clear fails the approval is refused, and no approval counts until a
-  clear works. (b) An approval written while the switch is off or setup
-  unfinished is void: the service clears `approve_sim` whenever Android
-  reports the switch off or turning on (and when setup is unfinished at the
-  time it looks), so only a write made while the switch is already on
-  counts. This is why the writer procedure changed (below).
-- `sim_id` is a 32-bit hash of the ICCID: an approval proves the same hash;
-  a collision between two SIMs is negligible.
-- It is looked at at `setUserDataEnabled` and `setupDataCall`. Android gets
-  no retry time for "other SIM", so the writer procedure is: (1) switch
-  on (`svc data enable`): data stays refused and `approval_needed` is
-  published; (2) re-read `approval_needed` (the first ICCID read after a SIM
-  change clears an approval written earlier, so don't reuse an old value)
-  and write it to `approve_sim`; (3) make Android try again WITHOUT turning
-  the switch off: a second `svc data enable` (a dialog:
-  `TelephonyManager.setDataEnabled(true)`), which should make Android repeat
-  its report and retry. Switching off after the write voids the approval.
-  Whether Android repeats the report for an enable while already on is to
-  be checked on the phone (check 4); if not, a person's off, on, off, on
-  still works.
-- Not done: the dialog itself. Plan: a small platform-signed system app
-  that on SIM_STATE_CHANGED/LOADED reads `approval_needed`, shows a
-  notification "Allow mobile data for <carrier>? This may cost money",
-  and on "Allow" turns the switch on, writes `approve_sim` and re-requests. It
-  needs sepolicy (read `approval_needed`, set `approve_sim`; check the
-  neverallows for platform domains on vendor-internal properties, a
-  `vendor_public_prop` type may be needed) and an image build, so it's a
-  separate step. Until then the approver is root over adb.
-- Host tests (`cargo test` in `daemons/radio-hal`, 6 new): approval allows
-  the new SIM without off/on; does not count for another SIM, garbage, empty,
-  switch off (and is void then), setup not finished, data property 0,
-  no SIM; doesn't survive a SIM change; written while the switch is off (or
-  setup unfinished) it is void when switched on later; the writer procedure
-  works; a failed clear refuses the approval and none survives a SIM swap.
+Phone test (passed in combined image p1222c, ticket comment 12866):
+1. `adb shell service list | grep -i drm` shows
+   `android.hardware.drm.IDrmFactory/clearkey` and `ICryptoFactory/clearkey`;
+   `adb shell ps -A | grep clearkey` shows the process (user `media`).
+2. `adb shell dumpsys media.drm` lists the ClearKey plugin
+   (`e2719d58-a985-b3c9-781a-b030af78d30e`). Record whether it also lists the
+   legacy in-process plugin from `base_vendor.mk` and whether that
+   conflicts.
+3. `adb shell logcat -d | grep -i 'avc.*clearkey'` shows no denials.
+4. Playback: a ClearKey DASH sample in the ExoPlayer demo app (needs an
+   APK; no `cmd media.drm` tool exists in AOSP). The Widevine UUID
+   `edef8ba9-79d6-4ace-a3c8-27dcd51d21ed` must report unsupported.
+5. Optional: `VtsHalDrmTargetTest` if tradefed is available.
 
-Phone checks for the next image (no SIM, or a SIM with a data plan only; never
-a SIM where data costs money; `adb root`; turn data off after each check):
+## 28. Who sets verifiedbootstate=green and device_state=locked (#230, desk only)
 
-1. `ls -Z`/`getprop -Z vendor.radio.open.approve_sim` and
-   `approval_needed` are `vendor_radio_open_approval_prop`; no denial for
-   `hal_radio_open` in the log; setting both props as root works.
-2. SIM with a data plan, wiped image, setup finished, switch off: both props empty.
-   Switch on (`svc data enable`): `approval_needed` becomes the SIM id after
-   the first refused setup, `data_sim` stays empty, no `rmnet_data*`.
-3. A wrong id in `approve_sim` (`00000000`), then `svc data disable; enable`:
-   still no data, the log has no `approved`.
-4. With the switch on and `approval_needed` set: `setprop
-   vendor.radio.open.approve_sim <approval_needed value>`, then a second
-   `svc data enable` (no off): log `mobile data approved for this SIM`, data
-   within seconds, `data_sim` set, `approval_needed` and `approve_sim` empty.
-   If Android doesn't retry, note it. `svc data disable` afterwards.
-5. Switch off, write the approval, check data stays off and `approve_sim`
-   is empty (void); switch on: still no data, the value stays empty. Also:
-   write with the switch on, then `svc data disable`: `approve_sim` empty.
-   Reboot after a good approval: data comes back (same as before).
-6. SIM removed (if a tray swap is possible) with a pending approval written:
-   `approve_sim` is empty after the card event.
-Result of image p1221w (2026-12-18, tested the earlier version, before
-the 306b fixes; test unit, no SIM; logs
-`~/doha/mainline/logs/p1221w/phone/C-props*.txt`): check 1 passes. Both props
-carry `vendor_radio_open_approval_prop`, they stay empty without a SIM, and
-there are no `hal_radio_open` denials. Checks 2 to 6 need a SIM with a data plan and
-are still to do.
+The phone's bootloader is unlocked, and ABL says so: the kernel command line of every mainline boot
+carries `androidboot.verifiedbootstate=orange` (and `androidboot.bl_state=2`;
+`logs/hw/boot6-157a-console-ramoops.txt:73`, and the `doha5: cmdline:` lines there). The `green` and
+`locked` values do not come from ABL, from our boot header or from `mainline/`: a grep of
+`mainline/` and this doc for `verifiedbootstate`, `vbmeta.device_state` finds no setter. The setter is
+LineageOS's own patch to Android init, `SetSafetyNetProps()` in
+`system/core/init/property_service.cpp:1409-1426` (24.0 tree; the mainline tree `doha-24.0-mainline` has the same
+file): it runs in `PropertyInit()` (line
+1447, any non-recovery boot) before `ProcessKernelCmdline()`, and sets `ro.boot.flash.locked=1`,
+`ro.boot.verifiedbootstate=green`, `ro.boot.vbmeta.device_state=locked`, `ro.boot.veritymode=enforcing`
+and the `vendor.boot.*` twins. `ro.*` properties are write-once, so the cmdline's `orange` loses:
+`init: Init cannot set 'ro.boot.verifiedbootstate' to 'orange': Read-only property was already set`
+(`logs/hw/pre-boot1-console.txt:124`). First-stage AVB is not involved (our boot is not AVB-verified; there is
+nothing to set it from). `init.cpp:676` derives `ro.boot.flash.locked` from the (already green) state.
+So the lie is in the image's init, identical on LineageOS builds, and no cmdline word can override it.
+For KeyMint (#230): our software KeyMint takes its whole root of trust from these `ro.boot.*`
+properties (section 28a), so it reports green/locked too, a false but "strong" claim. An honest
+`orange`/unlocked needs a change to `SetSafetyNetProps()` (init patch, not vbmeta, not the boot
+header); 28a lists which VTS tests would then pass. Not changed here: owner decides.
+
+Confirmed on the phone (p1223b, #230 c14076, `logs/p1223b/getprop.txt:294,312,313` and the cmdline in
+`logs/p1223b/pstore-recovery-reboot.txt:76-77`, orange at :76, bl_state at :77): props `flash.locked=1`, `vbmeta.device_state=locked`,
+`verifiedbootstate=green`, while the cmdline has `androidboot.verifiedbootstate=orange` and
+`androidboot.bl_state=2`. Tests affected (table in "KeyMint VTS on p1220c", rows `BootloaderIsUnlocked`
+and `VbStateIsUnverified`): both fail because the HAL attests what the properties say, not what ABL
+passed. Source line check of 2026-12-23 (24.0 tree `system/core/init`): `SetSafetyNetProps()`
+`property_service.cpp:1409`, its call at `:1447` (before `ProcessKernelCmdline()` at `:1454`),
+`export_oem_lock_status()` `init.cpp:671`. Nothing under `mainline/android` sets these properties.
+
+Duplicated `androidboot.slot_suffix`: the cmdline has two, `_b` (first, `pstore-recovery-reboot.txt:76`, the
+one our boot test images carry) and `_a` (later, `:77`). Init takes the first: `ro.boot.slot_suffix` is `_b` (`getprop.txt:309`) and the
+second is refused with `init: Init cannot set 'ro.boot.slot_suffix' to '_a': Read-only property was already
+set` (`pstore-recovery-reboot.txt:531`).
+
+Decided 2026-12-24 (orchestrator, engineering choice; the "owner" label on these two questions was the
+orchestrator's own): (1) the regular mainline image keeps reporting green/locked. That matches the LineageOS
+builds, and the property is only a claim: KeyMint attests whatever the HAL reads at service start. Play
+Integrity needs a green verified boot state, and users report that spoofing orange to green is what lets
+custom ROMs pass Device Integrity (web search 2026-12-25, XDA "Play Integrity Fix" thread, e.g.
+https://xdaforums.com/t/module-play-integrity-fix.4607985/page-471; forum posts, not Google documentation;
+the same posts say orange/yellow cannot pass STRONG_INTEGRITY and that the TEE can still reveal the real
+state, which does not apply to our nonsecure KeyMint). (2) `BootloaderIsUnlocked` and `VbStateIsUnverified`
+stay expected failures
+(`mainline/android/tests/fixtures/km-vts-expect/expected-p1220c.txt:27-28`). A truthful mainline-only variant
+(section 28a) stays a future item for when somebody wants attestation without Play Integrity spoofing.
+
+### 28a. Where the nonsecure KeyMint takes its root of trust (#230, backlog 253, desk only)
+
+Section 28 left open whether the KeyMint TA reads `green`/`locked`. It does: ours is the software
+KeyMint (`hardware/interfaces/security/keymint/aidl/default`, service `vendor.keymint-default`), and
+its root of trust is **only** system properties read by the HAL service wrapper, never a bootloader
+value (24.0 tree). `main.rs:61` calls `send_boot_info_and_attestation_id_info()` once at service
+start (before the binder services are registered), which sends `get_boot_info()`
+(`default/hal/lib.rs:127-187`, its own comment: "only suitable for ... an emulator") to the in-process
+TA (`SetBootInfo`). The TA accepts it once and only while `in_early_boot` (`system/keymint/ta/src/lib.rs:596-615`),
+so a later change of a property does not reach it before the next service start. `early_boot_ended`
+(`system/keymint/hal/src/lib.rs:365`) is not called by the wrapper; keystore2 forwards
+`earlyBootEnded` to the HAL after boot, and that only closes the `SetBootInfo` window
+(`ta/src/lib.rs:1053`).
+
+| Field | Source (file:line) | Value now on mainline (p1220c `getprop.txt`) | Value if `SetSafetyNetProps()` were removed |
+|---|---|---|---|
+| verifiedBootState | `ro.boot.verifiedbootstate`: green 0, yellow 1, orange 2, red 3, anything else 2 (`default/hal/lib.rs:156-169`) | `green` (:407) -> 0 VERIFIED | cmdline `orange` (ABL) -> 2 UNVERIFIED |
+| deviceLocked | `ro.boot.vbmeta.device_state`: `locked` true, anything else (also absent) false (`lib.rs:133-143`) | `locked` (:406) -> true | property absent: init sets it only from first-stage AVB, our boot has none, and the cmdline has no `vbmeta.device_state` -> logged as unknown, false (unlocked) |
+| verifiedBootKey | `ro.boot.vbmeta.public_key_digest` hex, but only if locked; else 32 zero bytes (`lib.rs:144-155`) | property not set -> 32 zero bytes (locked path, decode of the all-zero default) | 32 zero bytes (unlocked path) |
+| verifiedBootHash | `ro.boot.vbmeta.digest` hex, default 32 zero bytes (`lib.rs:128-132`) | property not set -> 32 zero bytes | 32 zero bytes (same, nothing sets it) |
+| boot patch level | `ro.vendor.boot_security_patch`, fallback `ro.build.version.security_patch`, fallback 1970-09-19 (`lib.rs:172-178`) | `2026-11-01` (:716) | same |
+| OS version, OS patch level | `ro.build.version.release`, `ro.build.version.security_patch` (`system/keymint/hal/src/env.rs:21,26,118-120`), via `send_hal_info` (`main.rs:64`) | from the build | same |
+| vendor patch level | `ro.vendor.build.security_patch` (`env.rs:27,122`) | `2026-11-01` (:722) | same |
+
+Not zeros by design: only key and hash are, because nothing on this boot path (ABL, no AVB
+verification of boot) supplies a digest or key. `ro.debuggable` is 0 (:575); the VTS only looks at it
+inside the AVB branch described next.
+
+Effect on the 22 attestation failures of PR #450 (table in "KeyMint VTS on p1220c"). Two facts decide:
+`verify_root_of_trust()` runs its whole AVB block (digest at :2173-2175, device_state, `ro.debuggable`)
+only if `ro.boot.vbmeta.device_state` is non-empty (`avb_verification_enabled()`,
+`KeyMintAidlTestBase.cpp:179`); and the state branch at :2215-2231 wants, for `orange`, state
+UNVERIFIED and an all-zero key.
+- **All 22 would pass.** Without `SetSafetyNetProps()` the property is absent, so the digest check
+  (:2173-2175) is skipped, and `orange` + UNVERIFIED + zero key (:2227-2229) match what the HAL
+  attests. The two causes named in #450 (digest property empty vs 64 hex, green with a zero key) both
+  disappear. Setting only `device_state=unlocked` plus `orange` but leaving the digest absent would
+  instead fail :2173 again, so the properties must be removed, not "fixed".
+- **Two of the three `BootloaderStateTest` rows would also pass**: `BootloaderIsUnlocked` (attested
+  locked false) and `VbStateIsUnverified` (attested UNVERIFIED, and its property check wants `orange`).
+  This corrects #450's remark that software KeyMint "defaults to locked": it follows the property.
+- **Unchanged**: `BootloaderStateTest.VbmetaDigest` (attested hash is zeros, the test wants the vbmeta
+  digest; needs a real `ro.boot.vbmeta.digest`, which nothing on our boot produces),
+  `NewKeyGenerationTest.DeviceIdAttestationDisabled` and `InstanceTest.AidlVersionInFeature`.
+- Not run: this is read from the source and the p1220c logs, not from a boot without the patch.
+  Whether the tests really pass needs a build with `SetSafetyNetProps()` disabled (a LineageOS init
+  patch, so it changes the regular ROM's behaviour; decided 2026-12-24 not to, see section 28). Side effect to
+  expect: `ro.boot.flash.locked` becomes 0 (`init.cpp:676`) and Play Integrity / SafetyNet
+  spoofing is lost; a mainline-only init variant avoids touching the LineageOS build.
+
+## 29. prng_seeder hangs on every boot: no hwrng (#87, desk only)
+
+Seen in every p1223f boot (`logs/p1223f-1/dmesg-b1.txt`, also r1-r3):
+`prng_seeder: Hanging forever because setup failed: Timed out initializing
+conditioner ... HWRNG read failed ... No such device (os error 19)`, ~0.1 s
+after the service starts (~9.44 s uptime).
+
+**Cause.** AOSP's `prng_seeder` (`system/security/prng_seeder/src/main.rs`)
+reads `/dev/hw_random` (`--source`, default) and retries until its
+`timeout_ms`. The node exists (misc device from the always-built hwrng core)
+but has no current source, so read fails with ENODEV. The Qualcomm driver is
+the only candidate: the DT node `rng@1b53000` (`qcom,prng-ee`, clock
+`GCC_PRNG_AHB_CLK`) matches `qcom-rng.c`'s of_match table, so the compatible
+is right. But `CONFIG_HW_RANDOM_QCOM=m` (defconfig; `config-doha.fragment`
+doesn't touch it) and our init loads no modules (see the `=y` notes in the
+fragment for RMTFS and FastRPC), so `qcom-rng.ko` is never built into the
+image or loaded: the node never probes. Matching evidence: the p1223f
+`.config` has `HW_RANDOM_QCOM=m`, no `qcom-rng.ko` is in any module list,
+and dmesg shows `gcc-sm6125 ...: sync_state() pending due to 1b53000.rng`
+(the clock controller waits for a consumer that never binds). The other
+hwrngs in the config (`ARM_SMCCC_TRNG`, `OPTEE`, `ATMEL`, `VIRTIO`) are =y but
+have no device on this phone.
+
+**CRNG.** The kernel CRNG is not affected: logcat has `random: crng init
+done` at ~5.3 s uptime, before prng_seeder starts (9.4 s), so it was seeded
+without the hwrng (CPU jitter entropy; a guess, no `random:` line says which
+source). `/dev/urandom` consumers are fine.
+
+**Consequence.** Only BoringSSL's Android `passive.cc` uses the socket
+`/dev/socket/prng_seeder`, and only from `RAND_need_entropy` (the FIPS module
+asking for extra seed). It falls back to `CRYPTO_sysrand` (the kernel CRNG)
+if the connect or read fails. Caveat: init creates and listens on the socket,
+so a client's connect succeeds even though the daemon is parked and never
+accepts, and its read then blocks (no timeout). So a FIPS-module entropy
+request would hang instead of falling back. Nothing in the p1223f logcat
+shows a stuck process, so this has not been seen to bite, and a non-FIPS
+libcrypto never calls it. keystore2 does not use the daemon. No software
+fallback in prng_seeder: never weaken the RNG.
+
+**Proposed fix (kernel config, not applied: no kernel build, no phone).**
+Build the driver in, like RMTFS and FastRPC:
+
+```
+--- a/mainline/config-doha.fragment
++++ b/mainline/config-doha.fragment
+@@ Modem (#150) ... CONFIG_QCOM_FASTRPC=y
++# hwrng for Android's prng_seeder (#87 section 29 of ANDROID-USERSPACE.md):
++# =m in defconfig and the init loads no modules, so /dev/hw_random had no source.
++CONFIG_HW_RANDOM_QCOM=y
+```
+
+Then `/dev/hw_random` has a current source, `prng_seeder` initialises and the
+daemon's `sync_state` hold on `gcc-sm6125` clears. Check after a boot:
+`cat /sys/class/misc/hw_random/rng_current` is `qcom_hwrng`, dmesg has no
+"Hanging forever", `1b53000.rng` is gone from the sync_state line.
+Risk to check on the phone: the PRNG block is read directly (`prng-ee`, no
+SCM). If TrustZone protects it, the first read faults, and as a built-in
+driver that would be an oops at boot rather than a failed module load; the
+upstream SM6115/SM8250 DTs use the same compatible, which is the reason to
+expect it works. If it faults, fall back to disabling the service on
+mainline (`.rc` override with `disabled`), which is only acceptable because
+the CRNG is seeded without it and nothing else needs the daemon.
+
+Candidate change on branch hwrng-qcom-87 (PR #558), untested on the phone.
+
+**p1223i-1 result (PR #558 alone was not enough).** p1223i had
+`CONFIG_HW_RANDOM_QCOM=y` (its `.config`, `qcom_rng_probe` in `System.map`)
+and dmesg no longer lists `1b53000.rng` in a `gcc-sm6125` sync_state line,
+so the driver bound. Still `rng_current` = `none`, `/dev/hw_random` read
+ENODEV, prng_seeder "Hanging forever" at 9.99 s. Cause: v7.4's
+`drivers/char/hw_random/qcom-rng.c` (the crypto_rng interface is gone)
+registers a hwrng only for `qcom,trng`. For `qcom,prng-ee` the match data has
+`hwrng_support = false`, so probe prints "TRNG support not detected" and
+returns 0 with nothing registered. No avc for prng_seeder: open succeeded,
+read failed with ENODEV from the empty hwrng core.
+
+**Fix (branch hwrng-fix-558, needs an image test).** Patch 0236 sets
+`hwrng_support = true` for `qcom,prng-ee`. The hwrng path only enables
+`GCC_PRNG_AHB_CLK` and reads `PRNG_STATUS`/`PRNG_DATA_OUT`; it never writes
+the config registers TrustZone owns. The vendor msm-4.14 kernel does the same
+on this phone (`trinket.dtsi` `qrng@1b53000`, `qcom,msm-rng`,
+`qcom,no-qrng-config`, msm_rng `hwrng_register`), so the block is readable
+from Linux. Upstream only vouches for the newer `qcom,trng` entropy source,
+so `cmdline-doha.txt` adds `rng_core.default_quality=0`: the kernel mixes the
+PRNG output into its pool but credits no entropy for it (no faked entropy;
+the CRNG is still seeded as before). Check: `rng_current` = `qcom_hwrng`,
+`rng_quality` = `0`, no "Hanging forever", `head -c 64 /dev/hw_random | xxd`
+from adb root gives data, no SError/oops near `1b53000`.
+
+## 30. cgroup EACCES and the missing schedtune (#87, p1223f, desk only)
+
+p1223f boot logs: 246 `libprocessgroup: AddTidToCgroup failed ... path=
+foreground|background|""; process: Permission denied` from system_server
+(pid 954, one thread), plus in init/dmesg `failed to open
+/dev/stune/{foreground,background,top-app}/cgroup.procs`, `Failed to apply
+HighPerformance/MaxPerformance process profile`, `failed to set task
+profiles` x12 and `Failed to mount optional controller schedtune`. 0 avc.
+
+- **schedtune** (stune): first API level 28 makes libprocessgroup load
+  `task_profiles_28.json`, whose HighEnergySaving ... MaxPerformance
+  profiles join `schedtune` groups. The 7.x kernel has no schedtune (Android
+  4.x only), the vendor `cgroups.json` makes it Optional (section above), so
+  `/dev/stune` is an empty tmpfs dir and those joins fail with ENOENT.
+  Harmless noise: the same names map to cpu/cpuset groups in the newer
+  profile files, and with schedtune gone nothing is lost but the legacy
+  boost. A cleaner fix is a vendor `task_profiles.json` override; not done
+  (needs an image test of which names it must redefine).
+- **EACCES** is the kernel's v1 attach check, not DAC or SELinux: the
+  `cpu` (/dev/cpuctl) and `cpuset` (/dev/cpuset) hierarchies are cgroup v1,
+  and `__cgroup1_procs_write()` in this tree allows only root or a writer
+  whose euid/suid equals the task's uid. system_server (uid 1000) moving an
+  app (uid 10xxx) fails, after `open()` succeeded (the file is system
+  0664 from init.rc). Android's kernels also accept CAP_SYS_NICE. The
+  freezer and memory run on the v2 tree (`/sys/fs/cgroup`) and are not
+  affected; no errors are logged for them.
+- **Consequence**: apps never leave the root cpu/cpuset group, so
+  background apps get no reduced cpu.shares/uclamp or little-core cpuset and
+  top-app gets no boost: worse responsiveness under load and more battery
+  use from background work. Nothing crashes. Init-side writes (uid 0)
+  work, so system daemons are placed correctly.
+- **Fix**: kernel patch 0227 adds `file_ns_capable(..., CAP_SYS_NICE)` to
+  that check (no config option or product file can change it). Needs an
+  image test: expect no `AddTidToCgroup` errors and apps' pids in
+  `/dev/cpuctl/background/cgroup.procs` after leaving the foreground.
+  The other init errors (`/dev/blkio/blkio.weight`,
+  `cpu.uclamp.latency_sensitive`) are legacy files this kernel lacks.
+
+## 31. Three BPF programs fail to load: no kernel BTF, no fuse-bpf (#87, p1223f, desk only)
+
+Every p1223f boot (`logs/p1223f-1/dmesg-b1.txt` line 1240-1242, 25.08 s; same on r1-r3) has three
+`BpfLoader-rs` errors. The tethering `netbpfload` and the other bpfloader files load fine (`btf:1` on
+their maps), so BPF itself works; these three need more.
+
+| Program | Error | Cause | Fixable by config? |
+|---|---|---|---|
+| `cputimeinstate/timeInState.bpf` | `No such process (os error 3)` | ESRCH is libbpf's "not found in kernel BTF" (`libbpf.c:8113`, plus CO-RE relocation). The program uses `bpf_core_read.h`, so it needs `/sys/kernel/btf/vmlinux`. Our `.config` has no `CONFIG_DEBUG_INFO_BTF`. The `tracepoint/sched/sched_switch`, `power/cpu_frequency` and `raw_tp/sched_process_free` hooks themselves exist (`TRACEPOINTS`, `BPF_EVENTS`, `PERF_EVENTS` are on). | Yes (BTF) |
+| `dmabuf/dmabufIter.bpf` | `No such process (os error 3)` | `iter/dmabuf` is a BPF iterator. The kernel has it (`kernel/bpf/dmabuf_iter.c`, upstream since 6.16, built with `BPF_SYSCALL`), but attaching to the iterator target resolves `bpf_iter__dmabuf` through vmlinux BTF: same ESRCH. | Yes (BTF) |
+| `fuseMedia.bpf` | `Failed to read fuse prog type: No such file or directory` | `bpfloader.rs:419` reads `/sys/fs/fuse/bpf_prog_type_fuse`. That file and `BPF_PROG_TYPE_FUSE` exist only in the Android common kernel's fuse-bpf patches (the source says "Remove this code when fuse-bpf is upstreamed"). `git grep bpf_prog_type_fuse p1223f` finds nothing. `FUSE_PASSTHROUGH=y` is upstream's different mechanism. | No: not in mainline (porting the ACK fuse-bpf series to 7.4 is a large out-of-tree job) |
+
+Consequences (none visible at boot):
+- timeInState: no per-UID CPU time-in-state / concurrent-time data (`/proc/uid_time_in_state` replacement
+  used by `KernelCpuUidBpfMapReader`): batterystats' per-app CPU power attribution falls back to zero or
+  the proc files, which this kernel lacks. Battery stats per app are wrong or empty; nothing breaks.
+- dmabufIter: `dumpsys meminfo` / `dmabuf_dump` cannot list dma-buf owners by iterating the kernel
+  (they fall back to `/sys/kernel/dmabuf/buffers` when `CONFIG_DMABUF_SYSFS_STATS` is on). Debug only.
+- fuseMedia: MediaProvider's FUSE fast path (the BPF that lets the kernel answer lookups/getattr for
+  `/storage/emulated` without a trip to userspace) is off. The FUSE daemon still works, only slower.
+  Without it nothing fails; LineageOS on the 4.14 kernel does not have it either.
+
+Fix for the first two: `CONFIG_DEBUG_INFO_BTF=y`. Its Kconfig needs `!DEBUG_INFO_REDUCED`
+(set to `y` in the p1223f `.config`, `.config` line 10182), `!DEBUG_INFO_SPLIT`, `BPF_SYSCALL` (on)
+and `PAHOLE_VERSION >= 122`. The host has `/usr/bin/pahole` v1.31 and the `.config` already has
+`CONFIG_PAHOLE_VERSION=131`, so Kconfig sees it. Added to `config-android.fragment`:
+
+```
+CONFIG_DEBUG_INFO_REDUCED=n
+CONFIG_DEBUG_INFO_BTF=y
+```
+
+Costs: DWARF is no longer "reduced", so the vmlinux (already 507 MB) and the link/pahole step grow
+(minutes of build time; with LTO the pahole pass runs on the final vmlinux). The BTF blob (about
+4-6 MB for an arm64 defconfig-sized kernel, guess) is embedded in vmlinux and so in `Image` (48 MB now);
+the boot cost is a bigger image to decompress and read, no runtime cost. `MODVERSIONS=n` is already
+set here, so there is no clash with `GENDWARFKSYMS`. **Needs an image test:** build, boot, check
+`/sys/kernel/btf/vmlinux` exists, that the `BpfLoader-rs` errors for timeInState and dmabufIter are gone,
+and that `/sys/fs/bpf/prog_timeInState_*` appear. Not built or booted on the phone. Rust
+(`CONFIG_RUST=y`) and BTF together may need `RUST_DEBUG_INFO`-related care if pahole chokes on the
+rust DWARF: if the build fails there, the BTF pass is the first suspect.
+
+## 32. Logcat error census of p1223f-1, non-cgroup tags (#87, desk only)
+
+Census of the `E` lines of `logs/p1223f-1/logcat-b1.txt` (first boot after a
+wipe, 2798 `E` lines) and `logcat-r1.txt` (restart of the same userspace).
+Line types are grouped with pids and numbers stripped. Baseline for "also on
+stock": `logs/boot24-live-0654/logcat.txt`, a plain boot of LineageOS 24 on this
+phone (slot A, downstream kernel). The cgroup tags (`libprocessgroup`, `init:
+failed to set task profiles`: 497+12 in b1, 373+12 in r1) are covered by PR 560
+and left out. Classes: (1) AOSP/LineageOS noise, also in the baseline;
+(2) mainline-specific but harmless; (3) a defect worth a ticket (all minor).
+Desk work: no phone was used. Baseline counts are from one log, so "base 0"
+means "not seen there", not "impossible".
+
+| tag | type | b1 / r1 | class | note |
+|---|---|---|---|---|
+| SystemServiceRegistry | `No service published for: jobscheduler` (+ `dropbox`, `ethernet`, `fingerprint`, `face`, `personal_context`), 21 stack traces + `Manager wrapper not available` | 431 / 584 | 1 | see "jobscheduler" below. Baseline has 397 lines of the same kind |
+| ActivityThread | `Failed to find provider info for com.google.android.setupwizard.partner` | 420 / 418 | 1 | one process (`org.lineageos.setupwizard`, pid 2368), 419 times in under 2 minutes: the setupcompat `PartnerConfigHelper` queries a Google partner provider on every layout and logs when it is absent. Baseline 1-3 only because that phone's wizard was finished. Not a defect on LineageOS without GMS |
+| SupplicantStaIfaceHalAidlBase | one `ISupplicant is null` before the HAL is up (also in baseline), then `ISupplicantStaIface.setBtCoexistenceScanModeEnabled` 5, `setSuspendModeEnabled` 4, `stopRxFilter` 2, `setCountryCode` 1, `getMacAddress` 1 `failed with service specific exception (code 1)`, rest are stack lines | 275 / 275 | 2 | 13 real failures x ~20 stack lines. Baseline: none. These calls end in wpa_supplicant driver-private commands that the mainline Wi-Fi stack rejects. Wi-Fi works (`wifi-check.txt`: wlan0 up, HAL, regulatory domain NL). Effect: no Wi-Fi suspend-mode or RX-filter tuning (some standby battery cost); worth a low-priority look, not a ticket yet |
+| FileLog | launcher3 `Error writing logs to file`: `/data/user/0/com.android.launcher3/files/log-0` ENOENT | 114 / 76 | 2 | 6 events x ~19 lines (4 in r1). Launcher writes before its `files/` dir exists, right after the wipe. Only a debug log |
+| SmsApplication | `com.android.messaging lost android:receive_wap_push (fixing)` 54 and `read_cell_broadcasts (fixing)` 54, plus 3 `does not have OP_WRITE_SMS (fixing)` | 108 / 16 | 1 | see "wap_push" below |
+| ConnectivitySettingsManager | `IllegalStateException: Carrier config loader is not available` / `Failed to get config from carrier config` | 71 / 71 | 1 | SystemUI/Settings ask for carrier config before the phone process has it. Baseline 90 |
+| NxpTml | `NFCC - Error in Read` (after `Read Timeout`) 64, `Write errno : 6` (ENXIO) with `Error in Write - Retry` 24/18 | 68 / 62 | 3 (low) | baseline 0. NFC is on and `nfc-check` passes (service up, IRQ quiet, no nq-nci dmesg errors), so it is not broken, but the HAL's first writes fail and its reader times out repeatedly with no tag. Needs a tag read to say whether it matters: part of the NFC card/tag test, no separate ticket |
+| system_server | `No package ID f found for resource ID 0x..f..` 28, `Failed to query component interface for required system resources` 6 | 46 / 24 | 1 | same lines in baseline (15 and 9) |
+| init | `Could not find 'aidl/activity' for ctl.interface_start` 8 / 7; fs_mgr `Could not set up logical partition` 2 and the first-boot format of `/data` ("wiped and formattable. Format it") in b1; `Init cannot set ro.boot.verifiedbootstate / slot_suffix`, `Failed to read vbmeta partitions`, `Failed to copy /avb into /metadata/gsi/dsu` in r1 | 40 (28 non-cgroup) / 31 (19) | 2 | our boot has no vbmeta, one slot's super partition entries and no stock DSU data, so these are expected (see sections 28 and 29). `aidl/activity` is servicemanager asking init to start a lazy interface that no `.rc` provides; baseline 0, no visible effect (activity is registered by system_server) |
+| AppWidgetManager | `User 0 must be unlocked for widgets to be available` | 35 / 42 | 1 | baseline 3 per event (it prints a stack); user unlock comes seconds later |
+| NfcEventLog | `Failed to create directory for /data/nfc/event_log.binpb.new` | 32 / 32 | 2 | `/data/nfc` does not exist and nothing creates it (stock: baseline 0, creator not identified). Only the NFC event log is lost. Candidate for a one-line `mkdir` in our init rc, with the NFC work |
+| UsbDeviceManager | `/sys/class/android_usb/android0/state` ENOENT, `could not open /dev/usb_accessory` | 25 / 25 | 2 | legacy gadget paths of the downstream kernel; mainline uses configfs. ADB and MTP work (`usb.out`). Accessory (AOA) mode is not available: an app-visible loss, already implied by the USB gadget notes |
+| IptablesRestoreController | `Extension quota2 is not supported, missing kernel module?` | 24 / 24 | 2 | 6 events x 4 lines; needs `xt_quota2` (an Android-only module). netd falls back, see the quota2 notes above (line 753, #159). Baseline 0 |
+| DisplayManager.PersistentDataStore | `/data/system/display-manager-state.xml` ENOENT | 24 / 0 | 1 | first boot after a wipe only; the file does not exist yet |
+| SatelliteController | `mSatelliteSessionController is not initialized yet`, `mSatellitePhone is null` | 22 / 20 | 1 | baseline 48; Telephony starts before its satellite session |
+| APM_AudioPolicyManager | `invalid volume index range in the curve` + dump table | 0 / 33 | 1 | baseline 12; printed by the dump after a restart |
+| KernelCpuThreadReader | `/proc/self/time_in_state` missing, `Failed to initialize KernelCpuThreadReader` | 0 (1 line) / 22 | 2 | downstream-only procfs file; the reader is a stats collector (no app effect). Baseline 0 |
+| JniUtils | `libjni_latinimegoogle.so not found` | 0 / 21 | 1 | LatinIME without the Google library, identical in baseline |
+
+Class counts (lines, the tags above only, cgroup tags excluded): b1 class 1 =
+1157, class 2 = 466, class 3 = 100; r1 class 1 = 1229, class 2 = 441, class 3 =
+94. The other ~600 `E` lines of b1 are a long tail of 1-20 line tags.
+
+**jobscheduler.** Not a failed service. The first `No service published for:
+jobscheduler` (b1 line 4849, 17:34:42.476) comes from `SettingsProvider.
+scheduleWriteFallbackFilesJob` (called from its settings write handler, thread
+1161 in system_server) while `SystemServer` has not reached `StartJobScheduler`
+(17:34:42.726; `Starting com.android.server.job.JobSchedulerService`, then boot
+phases 480, 500, 520 all run). Three earlier occurrences (b1 lines 3830-3848,
+before the clock was set) are the same race, plus the `dropbox` ones before
+`StartDropBoxManager`. Stock LineageOS 24 shows the identical error (baseline:
+`No service published for: jobscheduler` x9, one `Starting ...JobSchedulerService`). The
+cost is that the Settings fallback-file job is not scheduled that one time; it
+is scheduled again on the next settings write. No background work is lost. After
+the service is up no further `jobscheduler` error appears in b1 or r1.
+
+**wap_push.** Not a permission loop that needs a fix. `SmsApplication.
+updateIfNeeded` runs on every `getDefaultSmsApplication` call from the phone
+process (pid 1730) and rewrites `receive_wap_push` / `read_cell_broadcasts` when
+the app-op mode is not `allowed`. The baseline log prints the same pair 7 times
+on a plain boot, so the "fix" not sticking in the log is AOSP behaviour (the mode
+read back stays the default one). b1 has 54 because that boot also runs the
+setup wizard and the first Telephony start (28 events in the first
+17:34 minute, 22 in 17:35, 4 in 17:36); r1 has 8, the same as stock. No
+messaging functionality was tested on p1223f-1; SMS itself is covered by the
+telephony tickets.
+
+**Outcome.** No class 3 defect that blocks anything. Two small follow-ups, both
+folded into existing work and not filed: create `/data/nfc` (NfcEventLog) and
+check Wi-Fi suspend-mode / RX-filter commands (Supplicant) once battery
+standby is measured. NxpTml needs a tag read to rate.
 
 ## Sources
 
@@ -2414,3 +3392,263 @@ waiting for 4ee2 after `setFunctions mtp` avoids it.
    two reads can make it skip a teardown it needed. The window is
    microseconds and the HAL calls come from one framework thread; a
    proper fix needs a single property that carries both.
+
+#### km-vts-expect.py (usage)
+
+`mainline/android/km-vts-expect.py`: compares a saved KeyMint VTS (gtest)
+log with a list of expected failures and prints NEW FAIL / FIXED / EXPECTED
+per test plus a summary. Exit 0 if there is no NEW FAIL, 1 otherwise, 2 on
+usage errors. Host-only: reads the log, changes nothing on the phone. The
+default expected list is `tests/fixtures/km-vts-expect/expected-p1220c.txt`
+(under `mainline/android/`).
+Command: `python3 -I mainline/android/km-vts-expect.py [--expected FILE] LOG`
+Selftest: `python3 -I mainline/android/km-vts-expect.py --selftest`
+
+## 33. USB configfs init failures on every boot: AOSP noise, harmless (#87, #254, desk only)
+
+Source: `~/doha/mainline/logs/p1223f-1/dmesg-b1.txt` (p1223f-1), no phone.
+Every boot logs `symlink ... ffs.adb ... f1 failed: File exists` (x5),
+`write .../UDC ${sys.usb.controller} ... Device or resource busy` (x4) and
+`write .../UDC none ... Device or resource busy` (x1), from AOSP's
+`init.usb.configfs.rc` lines 22, 23 and 2. **None is our rc or
+`doha_usb_bind.sh`**: for `sys.usb.config=adb` alone AOSP's own actions
+own the symlink and the UDC write; `doha_usb_bind` runs only for
+ffsmtp/ffsptp (its `verify` mode only for ncm), and it never started
+during boot (first `doha_usb_bind` start is the later mode switch).
+
+Time order (dmesg seconds):
+
+1. 26.3 gadget HAL up; 27.02 `sys.usb.config=adb` (persist/default), AOSP
+   starts adbd (27.09, pid 740).
+2. 32.43 `ffs.ready=1 && config=adb` action runs once and **succeeds**
+   (f1 linked, UDC bound; init logs only failures). `usbd` (32.25) had
+   called `ctl.start adbd` ("already running").
+3. 32.46 to 32.60 the same action runs three more times (init queues a
+   property trigger again for each property change it matches, while
+   adbd and the HAL churn related properties). f1 exists and the UDC is
+   bound, so symlink says EEXIST and the UDC write EBUSY: the first two
+   of the x5/x4 pairs plus one more. They change nothing.
+4. 32.62 the HAL (system_server/usbd side) writes `vendor.usb.config=none`;
+   init.doha.rc copies it to `sys.usb.config=none`. 33.08 AOSP's `none`
+   action: `UDC none` fails EBUSY (dwc3 logs "request ... not queued to
+   ep0out": adbd still has ep0 open), then `stop adbd` (77 ms) and the
+   `rm f1` succeed (`rm f2`/`f3`/`rmdir rndis.gs4` ENOENT is normal).
+5. 33.42 `vendor.usb.config=adb`, adbd restarts (33.51, pid 1125), its
+   ffs.ready action at 33.58 runs **without any failure**: UDC was free,
+   so the bind took. adb works from here (usb-host.txt).
+6. 57.05 adbd reopens ffs (host connect / adb reconnect): the action
+   fires again, symlink EEXIST only (the UDC write did not fail).
+
+Harmful? No function is left unbound and no mode switch is half done:
+the failures are repeats of work already done, or an unbind that
+completes through `stop adbd` right after. The later mtp/ptp(,adb)
+switches in `logcat-b1b.txt` bind cleanly ("bound ffsmtp,adb after 0 x
+100 ms", "bound ffsptp,adb"). rndis/ncm INCONCLUSIVE in `usb-host.txt`
+is unrelated: lsusb saw 18d1:4ee4 / 18d1:4eeb (the gadget enumerated);
+the check only found no host-side IPv4 address because nothing on the
+desk host configures the new `enx*` interface.
+
+Decision: no product change. Silencing them would mean overriding
+AOSP's `init.usb.configfs.rc` actions in our rc, a change to the one
+path that keeps adb alive, for log cosmetics. If ever wanted, the
+smallest safe change would be nothing in `init.doha.rc`; the doubled
+runs and the first-boot `none` are AOSP's, so filter them out in
+`census`/`logcat-census` as known noise (`init.usb.configfs.rc:2`,
+`:22`, `:23`) instead. Not tested on other doha variants (USB path is
+SoC side, not panel/SIM dependent).
+
+## 34. Boot-time init, vold and servicemanager failures in dmesg (#87, desk only)
+
+Census of the `init:`, `vold:`, `servicemanager:` and related failure lines of
+`logs/p1223f-1/dmesg-b1.txt` (first boot after a wipe, 2428 lines) that
+sections 29-33 and `SLOT-SWITCH-252.md` do not cover. Left out: prng_seeder
+(29), the cgroup attach EACCES, the schedtune/stune `failed to set task
+profiles` lines and `cgroup.kill` (30, PR 560), BPF, the logcat census (32),
+USB configfs (33), and the `bootcontrolhal` / `DM_DEV_STATUS` /
+`IsSlotMarkedSuccessful` lines (`SLOT-SWITCH-252.md`). Baseline:
+`logs/boot24-live-0654/logcat.txt` (stock LineageOS 24 on this phone, downstream
+kernel; its kernel log is in the logcat, so init lines can be compared, but one
+boot only: "base 0" means "not seen"). Classes as in section 32: (1) AOSP noise,
+also on stock; (2) mainline-specific but harmless; (3) defect. Kernel claims
+checked against `git show p1223f:...` of `~/android/doha-mainline-kernel` and the
+p1223f `.config`.
+
+| line (dmesg-b1) | n | t (s) | class | cause (evidence) | effect |
+|---|---|---|---|---|---|
+| `copy /proc/bootconfig /dev/urandom` (364, init.rc:121) | 1 | 9.9 | 1 | `CONFIG_BOOT_CONFIG` not set. Same line on stock (base logcat 1047) | none; it only feeds the entropy pool |
+| `write /dev/cpuctl/nnapi-hal/cpu.uclamp.latency_sensitive 1` (365) | 1 | 9.9 | 1 | file is Android-only and the downstream 4.14 lacks it too (base 1049); mainline `cpu` cgroup has `uclamp.min/max` only (`kernel/sched/core.c:10336`) | none for apps; NNAPI group lacks the latency hint, no NNAPI HAL here |
+| `write /dev/blkio/blkio.weight 1000`, `.../background/blkio.weight 200`, `blkio.group_idle` x2, `background/blkio.prio.class restrict-to-be` (366-370, init.rc:267-272) | 5 | 10.0 | 2 | **not the section 30 cause.** Those are attach EACCES from the v1 procs check; these are root's `open()` of a file that does not exist. init's `write` opens with `O_WRONLY\|O_CREAT` (`system/core/init/util.cpp:209`), and cgroupfs refuses to create a file with EACCES, so "Permission denied" means "no such file" (no avc). Mainline BFQ/blk-cgroup has no v1 `blkio.weight` or `group_idle` (the v1 name is `bfq.weight`, `CFTYPE_NOT_ON_ROOT`; `blkcg_legacy_files` holds only `reset_stats`), and `blkio.prio.class` needs `CONFIG_BLK_CGROUP_IOPRIO`, which is not set. The sixth write, `background/blkio.bfq.weight 10`, succeeds. Stock has none of these 5 (CFQ-era names exist on the downstream kernel) | background I/O still gets BFQ weight 10 vs the default 100 (if the BFQ scheduler is the active one) but no idle class. Candidate (needs image test): `CONFIG_BLK_CGROUP_IOPRIO=y` for the `prio.class` write, the other four lines stay harmless noise |
+| `chown system cache /cache`, `chmod 0770 /cache` (476, 478; init.rc:620-621) | 2 | 11.2 | 1 | `fstab.doha` has no `/cache` entry (A/B device, none needed), so `/cache` is a directory on the read-only system root and the write fails with EROFS. Any A/B AOSP build without a cache partition logs this; the stock phone's log does not show it only because its fstab mounts one (base 0) | none; nothing in our product uses `/cache` (OTA staging goes to `/data`). Candidate: none, keep |
+| `chmod 0444 /sys/fs/selinux/policy` EPERM (480, init.rc:655) | 1 | 11.2 | 1 | selinuxfs policy file mode is fixed by the kernel; harmless AOSP line | none |
+| `Thread Pool max thread count is 0. Cannot cache binder` (7: vold x6, IBootControl) | 7 | 11-22 | 1 | libbinder warning for a client that never started a thread pool (vold, `vdc`); 20+ per boot on stock (base 1095-16237) | none |
+| libfs_mgr `Failed to open /sys/fs/f2fs/features/linear_lookup` (647) | 1 | 13.8 | 2 | `F2FS_FEATURE_RO_ATTR(linear_lookup)` is under `#ifdef CONFIG_UNICODE` (`fs/f2fs/sysfs.c:1424`); `CONFIG_UNICODE` is not set, so f2fs has no casefold. The userdata superblock features (499: encrypt, extra_attr, project_quota, quota, verity) have no casefold, so the file is not needed. fsck's "Casefold: linear_lookup [enable]" is a mkfs default message, not an on-disk feature | none. Only matters if Android ever formats `/data` with `-O casefold` (not in our fstab) |
+| vold `Keystore generateKey returned service specific error: -67` + `Failed to generate rollback-resistant key ... expected if keystore doesn't support rollback resistance` (692-693, 938-939) | 2+2 | 14.4, 19.1 | 2 | -67 is KeyMint `ROLLBACK_RESISTANCE_UNAVAILABLE`. The product uses software KeyMint (`libkmsoftkeymint`, section 6), which cannot give rollback resistance; vold's message says the fallback is a normal key and then continues (userdata unlocks, both times). Stock phone uses the TEE KeyMint (base 0) | FBE keys are not rollback-resistant: an attacker with the flash can replay old key blobs. Inherent to software KeyMint, nothing to fix here |
+| `copy /data/system/entropy.dat /dev/urandom` (699, init.rc:727) | 1 | 14.5 | 1 | first boot after a wipe; the file is written by system_server's entropy mixer later | none (second boot: file exists) |
+| `enter_default_mount_ns` EINVAL (710, init.rc:740) | 1 | 14.6 | 1 | init is already in the default namespace when it runs; AOSP line on devices without a pre-setup bootstrap namespace | none |
+| `incfs: IncFs_Features: failed to open features dir` (716) | 1 | 14.7 | 1 | `/sys/fs/incremental-fs` does not exist: no incremental-fs in the mainline kernel (the option is Android-only). Stock logs the same (base 2 lines) | none; no Play Install streaming |
+| `Could not load single persistent property file, trying legacy directory` (722) | 1 | 14.8 | 1 | first boot after a wipe | none |
+| `logd: FrameworkListener: read() failed (Connection reset by peer)` (731) | 1 | 14.9 | 1 | `logd-reinit` closing its socket; AOSP | none |
+| `copy /data/misc/recovery/ro.build.fingerprint ...` and `.../proc/version ...` (739, 740) | 2 | 14.9 | 1 | rollback-recovery files, first boot has none | none |
+| `rm /data/misc/perfetto-traces/.guardraildata` (1014) | 1 | 22.5 | 1 | file absent after a wipe | none |
+| `init_dev_config` not started: `ro.vendor.init_dev_config.path` missing (84, init.rc:83) | 1 | 6.9 | 2 | `init.rc:1321` says `ro.vendor.init_dev_config.path` is to be set at build time by `PRODUCT_VENDOR_PROPERTIES` and point to an `init_dev_config_exec` binary; our product sets none. Optional hook, not in the base log (not compared) | none (no vendor device config to apply) |
+| `Unable to read config file '/odm/etc/init'`, `/odm/etc/ueventd.rc` (70, 101) | 2 | 6.7-6.9 | 1 | no odm partition in our product (`NFC.md` notes the same) | none |
+| `write /dev/cpu_variant:${ro.bionic.2nd_arch}` and `chmod ...` (371, 372; init.rc:489-490) | 2 | 10.0 | 2 | product is 64-bit only (`BoardConfig.mk:11`, no `TARGET_2ND_ARCH`), so the property is never set; the init.rc lines are for 32+64 products | none (no 32-bit apps) |
+| `start vendor.audio-hal`, `vendor.audio-hal-4-0-msd`, `audio_proxy_service` "service not found" (1508, 1514, 1516; audioserver.rc:44-48) | 3 | 27.4 | 1 | audioserver.rc starts every historical audio HAL name; ours is only `vendor.audio-hal-aidl` (already running per line 1509) | none |
+| `start zygote_secondary` "service not found" (1283, init.rc:1139) | 1 | 25.8 | 2 | 64-bit only product, see above | none |
+| `Tried to start aidl service activity / sensor_privacy as a lazy service` + `Could not find 'aidl/...' for ctl.interface_start` (1939-1941 and 8 more) | 9 | 25-35 | 1 | servicemanager asks init for a lazy AIDL service that has no `.rc`: `activity` (section 32) and `sensor_privacy`, which `SensorPrivacyService` in system_server registers itself later | none |
+| `healthd: Failed to lookup glob /sys/devices/platform/*gcdd/system_dev_stat` (1336) | 1 | 26.2 | 2 | stock charger path; `PMI632-CHARGER.md` | none (battery comes from power_supply) |
+| `cutils-trace: Error opening trace file` (466) | 1 | 11.0 | 1 | tracefs not yet mounted for that process (base 1092 same) | none |
+| `failed to announce new service` / `failed while handling packet from 0:-2` (1646-1647) | 2 | 28.7 | 2 | not userspace: kernel QMI/modem remoteproc output when the modem comes up (`MODEM.md`) | none; modem works |
+| `capability: warning: wpa_supplicant uses 32-bit capabilities` (2023) | 1 | 43.2 | 1 | legacy cap v1 call; AOSP (base 1) | none |
+| `init: Unable to set property 'ro.crypto.state' ... Read-only property was already set` (1843) | 1 | 32.7 | 1 | `mount_all fstab.postinstall` sets it a second time | none |
+| `umount_all /system/etc/fstab.postinstall` (1875) | 1 | 33.1 | 2 | follows the `DM_DEV_STATUS` lines in `SLOT-SWITCH-252.md` | none |
+| `umount /mnt/vendor/persist-spk` EINVAL (1697, 1711; `doha_spk_prot.rc:30,32`) | 2 | 31.6-31.7 | 2 | by design: the rc unmounts three times with a `postcheck` after each, the first succeeds, the next two find nothing mounted (EINVAL = not a mount point) | none |
+| `write /sys/kernel/tracing/instances/wifi/events/net/filter` (2214, wifi.rc:54) | 1 | 52.4 | 2 | the `wifi` tracefs instance does not exist yet or has no `net` events (`CONFIG_TRACING=y`; cause not traced further, `wlan0` is up) | none; Wi-Fi tracing is a debug feature |
+| `copy /system/etc/ftrace_synthetic_events.conf .../synthetic_events` x2 (447, 448; atrace.rc:290-291) | 2 | 10.8 | 2 | `# CONFIG_SYNTH_EVENTS is not set` | none; atrace/perfetto lose the synthetic events (e.g. `rss_stat`-derived metrics). Candidate (needs image test): `CONFIG_SYNTH_EVENTS=y` if perfetto traces are wanted |
+| avc `syslog_read` (dmesg as shell) and `search` net_data_file for `ip` as shell (2251, 2333) | 2 | 53-54 | 2 | our own test commands (`dmesg`, `ip` run via adb shell); already in `SELINUX-ENFORCING.md` | none |
+| `Bluetooth: hci0: Frame reassembly failed (-84)` (2408) | 1 | 151 | 2 | first HCI frames of the WCN3990 firmware download; covered in `BLUETOOTH.md` | none; Bluetooth comes up |
+
+**Counts** (lines, from the n column, vold -67 counted 4): class 1 = 37, class 2 = 46, class 3 = 0. No defect in the
+sense of a failing feature; three rows have a "candidate" config change, none
+made here: `CONFIG_BLK_CGROUP_IOPRIO=y` (blkio.prio.class), `CONFIG_SYNTH_EVENTS=y`
+(perfetto); `/cache` needs nothing. All need an image test; the first two
+change only background I/O priority and tracing, so they are low priority.
+
+**Same cause as section 30?** No. Section 30 (EACCES from `AddTidToCgroup`,
+PR 560, kernel patch 0227) is the v1 attach permission check. The blkio and
+`uclamp.latency_sensitive` EACCES are init creating files that this kernel does
+not have. Patch 0227 does not touch them and they cannot be fixed by it.
+
+## 35. Logcat warning census of p1223f-1 (#87, desk only)
+
+Same method as section 32, for the `W` lines (field 5 of
+`logs/p1223f-1/logcat-b1.txt` = first boot after a wipe, 2456 `W` lines, and
+`logcat-r1.txt` = restart of the same userspace, 2320). The baseline is again
+`logs/boot24-live-0654/logcat.txt` (stock LineageOS 24 on this phone, 2463 `W`
+lines). Messages are grouped with pids and numbers stripped; stack-trace lines
+(`at ...`) are left out of the type column, so line counts are 10-20 times the
+event counts. Topics already covered are not repeated: the cgroup lines
+(section 30, PR 560), the USB configfs failures and the early-usb kmsg copy's
+content (section 33), the init, vold and servicemanager lines (section 34).
+Classes: (1) AOSP/LineageOS noise or first boot after a wipe, (2) mainline-
+specific but harmless, (3) a defect worth a ticket. Desk work, no phone. "Base"
+is one log, so base 0 means "not seen there".
+
+The 15 biggest tags make up 1480 of b1's `W` lines (60%) and 1331 of r1's
+(57%). The rest is a long tail.
+
+| tag | type | b1 / r1 / base | class | note |
+|---|---|---|---|---|
+| ContextImpl | `Calling a method in the system process without a qualified user` (TelephonyRegistry.broadcast); `Failed to ensure /data/user/0/<pkg>/cache` (+ `files`, `shared_prefs`) with `mkdir failed: ENOENT` (b1) or `errno 126 (Required key not available)` (r1) | 381 / 245 / 58 | 1 (r1 ENOKEY: 2) | the first is system_server noise, base 57 of the 58. The mkdir lines: in b1 the app's data dir does not exist yet right after the wipe (launcher3, 8 events, same cause as the FileLog lines in section 32). In r1, 5 events (smspush, launcher3 x3, carrierconfig) at 17:52:02-03 are direct-boot apps that ask for a credential-encrypted dir while user 0 is still locked: `Unlocking user 0` is at 17:52:08, 5 s later, and `Failed to find provider info ... (user not unlocked)` shows the same window. Apps retry after the unlock; the launcher came up. The baseline's apps start after unlock, so it has none |
+| FileUtils | `Failed to chmod(...)` ENOENT: `/data/system/packages.list`, `game_mode_intervention.list`, `/data/misc_ce/0/apexdata/com.android.wifi/WifiConfigStore*.xml` and `/data/misc/apexdata/com.android.wifi/WifiConfigStore.xml` | 133 / 0 / 0 | 1 | 22 events x 6 lines, first boot after a wipe only (the files are created later; none in r1). Base is not a fresh `/data` |
+| PackageManager | `Skipping preparing app data for com.android.<apex pkg>` (wifi, virt, uwb, webapp, ...); base also `Failed to parse /vendor/overlay/XTN-NRegulatoryOverlay.apk` 12 | 132 / 139 / 143 | 1 | the Skipping lines are the same set in the baseline. The base's 12 parse failures (`XTN-NRegulatoryOverlay.apk` target mismatch) are missing in b1/r1 because that stock vendor overlay is not on our image |
+| ActivityManager | `Slow operation: Nms so far, now at startProcess: ...` (x6 steps per slow start); r1: `Skipping manifest association check for null package` 10 | 117 / 71 / 117 | 1 | 13 slow `startProcess` calls in b1 (17 in base): zygote forks during the first-boot dex2oat load |
+| UserManager | `The System (uid N) is fetching a copy of UserProperties on behalf of callingUid N` + stack | 108 / 31 / 31 | 1 | b1 is higher by the AppWidget lines (section 32: `User 0 must be unlocked for widgets`), r1 equals the baseline |
+| early-usb | empty message | 94 / 56 / 0 | 2 | our own kmsg copy (init rc, section 23/33), logged at `W` with an empty text; the content is in dmesg. Counts equal the number of lines it copies. Cosmetic: the logcat copy is useless, but harmless. Section 33 owns the content |
+| Binder | `Caught a RuntimeException from the binder stub implementation` with `SecurityException: Need REGISTER_STATS_PULL_ATOM permission` (2 in base too); `Outgoing transactions from this process must be FLAG_ONEWAY` | 72 / 54 / 18 | 1 | the stats-pull permission is the same one-off error as stock. The FLAG_ONEWAY line (3 events b1, 2 r1, base 0) is printed by the Java binder proxy of a framework process; not analysed further, no HAL involved in the stack |
+| UserSystemPackageInstaller | `<pkg> is allowlisted but not present` | 66 / 66 / 65 | 1 | identical to stock |
+| MagnificationConnectionManager | `requestConnection duplicated request: connect=false, mConnectionState=DISCONNECTED` | 62 / 9 / 4 | 1 | b1 only: SystemUI/accessibility asks to disconnect on every user or settings change during setup wizard (setup runs in b1 only, as with the setup-wizard lines in section 32). r1 is within 2x of stock |
+| MediaProvider | `isAppCloneUserPair for user 0: false` 16 (+16 `V` lines); `Failed to update quota type for /storage/emulated/0[/Android[/media]]` IOException, 3 events | 61 / 0 / 0 | 1 (quota: 2) | first boot only: the provider's first scan. The quota calls go through `StorageManager.updateExternalStorageFileQuotaType` to vold's project-quota ioctl on a path whose f2fs data was just formatted (`make_f2fs: Enable Project quota`). Not seen in r1, so it is a first-boot race. The quota type only decides whether media files count as "media" in quota stats |
+| bluetooth | `gd/os/handler.cc Post: Posting to a handler which has been cleared` 46 (x2 boots); `btif_bqr` BQR disabled 3; `gatt_init: error initializing gatt offload` 2; `Unhandled vendor specific event ... VseSubeventCode` 2; `bt_config.conf` missing (b1, new config) 1; `Can not get valid LeAdvFilterCompleteView` 2; `btm_clr_inq_result_flt` 2 | 60 / 59 / 0 | 2 | base has 0 `W` lines from this tag (39 other-level `bluetooth` lines). The handler lines come from the BT module's shutdown/restart (46 posts to a stopped `gd_stack_thread`), the gatt offload and APCF lines suggest the controller reports no filter/offload feature (cause not checked on the phone). BT pairing and audio are checked in `bt.out`; no functional effect expected, but advertising filters (APCF) are absent, so background LE scanning is not offloaded. Not a ticket |
+| PartnerConfigHelper | `isGlifExpressiveEnabled status is unknown; return as true` 24; `Method isSuwUseModalDialogEnabled is unknown` 6; `isSuwUseFocusRingEnabled ...` 4 | 53 / 53 / 0 | 1 | the same setup-wizard process that causes the 420 `setupwizard.partner` lines in section 32 (no Google partner provider). In r1 the wizard still runs because the wipe's `device_provisioned` is 0. Base 0 because that wizard was finished |
+| ModernMediaScanner | `Failed to visit /system/media`, `/oem/media`, ... `NoSuchFileException`; `SQLiteConstraintException: UNIQUE constraint failed: files._data` | 50 / 50 / 0 | 1 | the scanner visits every standard media dir and warns for the missing partition dirs; the base boot did not run a scan in its capture. The same lines are on any freshly wiped LineageOS |
+| dex2oat64 | `Mismatch between dex2oat instruction set features to use (a53,crc,-lse,-fp16,-dotprod,-sve) and those from CPP defines (-a53,-crc,...)` 23 events x 2 | 46 / 0 / 0 | 1 | first boot compiles the APEX priv-apps (HealthConnect, WifiDialog, OsuLogin, ...) because `/data/dalvik-cache` is empty; the warning is AOSP's check of `dalvik.vm.isa.arm64.variant` (`cortex-a53`) against the build-time defines and fires on every device that sets a variant. Base 0 only because its cache was already filled. Compile succeeds (the `I dex2oat64` lines follow) |
+| apexd-bootstrap | `Fallback to buffered I/O for /system/apex/*.apex` 38, `/vendor/apex` 4, `/system_ext/apex` 1; `/odm/apex does not exist`, `/product/apex does not exist` | 45 / 45 / 0 | 2 | apexd asks the loop device for direct I/O on each APEX file and falls back to buffered I/O when the backing file system refuses. Mainline `/system` is erofs (dmesg: `erofs ... mounted`); the stock log mounts it as ext4 and has no such warning. Cost: each loop-mounted APEX is cached twice in RAM, a little memory, no failure. Not worth changing: an ext4 system image would only drop 45 lines |
+| Zygote (r1) | `Class not found for preloading: android.window.DesktopExperienceFlags$$ExternalSyntheticLambda*`, `PerfettoTrackEventExtra$$...`, `DesktopModeFlags$$...` | 3 / 192 / 155 | 1 | zygote preloads a class list that names R8-renamed lambdas of the AOSP build; base has the same kind (155). b1 has only 3 Zygote `W` lines, so b1's preload ran without these. Not mainline |
+| PackageSettings (r1) | `Missing permission state for shared user: android.uid.*` / `for package ... on user 0`; base: `Couldn't write -1 to /config/sdcardfs/<pkg>/appid` | 0 / 121 / 213 | 1 | r1 re-reads `packages.xml` written by b1's boot and finds pkgs without runtime-permission state (APEX packages; same as stock). The base's 213 are mostly sdcardfs writes: the downstream kernel has `/config/sdcardfs`, mainline does not, so mainline has none (an improvement, not a loss: sdcardfs is gone in Android 12+) |
+| mediaswcodec / mediaextractor (r1) | `libminijail: compile_file: <fd>: previous definition here` 24 and 23; `AIBinder_linkToDeath is being called with a non-null cookie` 18 (mediaswcodec) | 18 and 0 / 74 and 54 / 56 and 59 | 1 | the seccomp policy has the same duplicate syscall definitions as stock (base 24 and 26). `AIBinder_linkToDeath` is a libbinder-ndk warning in the codec2 service (b1 18, r1 18, base 0): AOSP libbinder-ndk code in the codec2 service, nothing in the stack is ours |
+| libbinder.BackendUnifiedServiceManager | `Thread Pool max thread count is 0. Cannot cache binder as linkToDeath cannot be implemented. serviceName: vold` (also idmap, batterystats, appops, IBootControl) | 9 / 52 / 35 | 1 | AOSP, same names as stock |
+| keystore2 (p1223k-1 01:58:35) | `E keystore2: [SQLITE3] 17: statement aborts at 28: database schema has changed; [CREATE TABLE IF NOT EXISTS persistent.version ...]` | 1 (every boot log: p1222e, p1222e-a, p1223f-1, p1223k-1) | 1 | not new. `keystore2_main.rs:60-70` installs a SQLite log callback that logs every SQLite diagnostic at `error!`, so the SQLITE_SCHEMA (17) warning surfaces as `E`. It is SQLite's automatic re-prepare: keystore2 opens an in-memory connection, `ATTACH`es `persistent` (`database.rs:1189`) and then runs the version `CREATE TABLE IF NOT EXISTS persistent.version` (`database/versioning.rs:21`); the ATTACH changed the schema after the statement was prepared, so `sqlite3_step` re-prepares and succeeds. Next lines are `globals.rs:82` and `cleanup_leftovers`, no error | none; no keystore failure follows. Same line on a stock AOSP/LineageOS boot is expected (the callback is AOSP's) |
+| StorageManager / MediaProvider (p1223k-1 21:44:05) | `E StorageManager: Failed to set extended attributes for /storage/emulated/0 to set project id.: Operation not permitted` (+ `W MediaProvider: Failed to update quota type`) | 1 (p1223f-1 b1b 3, p1223i-1 3, p1222e-a 1) | 2 | not new; the same event as the MediaProvider quota row above. `android_os_storage_StorageManager.cpp:63-66` logs it when `ioctl(FS_IOC_FSSETXATTR)` fails on `/storage/emulated/0`; the caller is `StorageManager.updateExternalStorageFileQuotaType` (`StorageManager.java:2586`, from `MediaProvider.java:1117`). Project quota is not the cause: mkfs enables it (`make_f2fs: Info: Enable Project quota` in dmesg, and the superblock features list `project_quota`), `fstab.doha:17` has `quota`. The path is MediaProvider's FUSE mount; its daemon has no `.ioctl` handler (`FuseDaemon.cpp:2490` is inside a commented-out block, `ops` at 2528). Which layer returns EPERM (FUSE kernel vs. root dir ownership) is not proven from source, no on-device test | only the quota *type* tag (media vs. other) of files under /storage/emulated/0 is not set, so storage stats may count media as app data; no data loss, no boot effect. No fstab or mkfs change needed. If we want to rule it out: on a stock/downstream LineageOS boot grep for the same line, and run `adb shell` `lsattr -p /data/media/0` (read only)|
+
+Class counts (lines, the 15 biggest tags per boot): b1 class 1 = 1281, class
+2 = 199 (early-usb 94, bluetooth 60, apexd-bootstrap 45), class 3 = 0. r1 class
+1 = 1171, class 2 = 160 (bluetooth 59, early-usb 56, apexd-bootstrap 45), class
+3 = 0. Inside the class 1 tags, the r1 `ContextImpl` ENOKEY lines (5 events) and
+the MediaProvider quota lines (3 events, b1) are class 2.
+
+**Outcome.** No defect. Everything mainline-specific among the 15 biggest tags
+is harmless and needs no ticket: the early-usb copy is empty at `W` level, the
+Bluetooth module warns about missing offload (no filter offload), apexd falls
+back to buffered I/O on erofs, and direct-boot apps ask for CE directories
+before the first unlock after a restart. Tail pass over the tags with hardware words in them (HAL, sensor, camera,
+audio, keymint), b1 / r1 / base: `WiredAccessoryManager` 11/11/6 (`msm-ext-disp
+does not have DP audio support`, no wired headset or usb audio in the kernel
+switch interface: AOSP, base has them too); `doha-camera` 9/9/0 and
+`doha-audio-init` 5/5/0 (our own scripts logging progress at `W`, no fault);
+`keymint-hal-nonsecure` 8/2/0 (`DeviceGenerateKey ... RollbackResistanceUnavailable`:
+the software KeyMint refuses rollback-resistant keys, apps that ask fall back;
+same as any device on the insecure HAL); `radio-hal-open` 5/3/0 (`WMS Set
+Broadcast Config` and `NAS Get Signal Info` QMI errors, ignored by our radio
+HAL: cell broadcast config is rejected by the modem, see the SMS notes);
+`tqftpserv` 5/13/0 (`unable to open /readonly/firmware/image/modem_pr/.../mbn_sw.dig`
+and `/readwrite/mcfg.tmp`: the modem asks for its MCFG carrier-config files
+and the daemon has none; calls and LTE work regardless, cause of the missing
+carrier profile files not investigated, a candidate for the telephony notes);
+`SensorService` 4/10/8 (AOSP); `libcamera` 2/2/0 (IPA public key and
+`colourGains`: manual colour temperature in the tuning file is not parsed, see
+the camera notes). All class 2, nothing blocking. Tags with fewer than 40
+lines were otherwise not read. Reproduce with `awk '$5=="W"{print $6}' logcat-b1.txt | sort |
+uniq -c | sort -rn`.
+
+## 36. Why netmgrd is in no image, and whether data needs it (#87, #281, desk only)
+
+Desk reading, nothing built or run. Soong tree `~/android/doha-24.0-mainline`
+(`build/soong/rust/`), qcom-open-daemons at the pinned `fc1f283` (`mainline/userspace/pins.txt`).
+
+**Why it is missing.** `mainline/android/build.sh` (the "Clean-room radio HAL"
+block, `rm -rf "$od/daemons/netmgrd"`) deletes `daemons/netmgrd` from the
+checkout before Soong sees it, so `netmgrd-open` (and the UL aggregation code
+of qod PR 28) is in no image. No process, service or log line of it can exist.
+
+**The unknown property: `compile_data`**, on the `rust_test_host` module
+`netmgrd-open_test` in `daemons/netmgrd/Android.bp`
+(`compile_data: ["netmgrd-open.conf"]`, with the comment "config.rs tests that
+the shipped config parses"). In this Soong, `compile_data` only appears in a
+comment in `build/soong/rust/compiler.go` (in the `Crate_root` doc: it only exists when `crate_root` is set); there is no `Compile_data`
+field in any properties struct in `build/soong/rust/`. Soong rejects an
+unknown property in any module of the tree, even one the product never builds,
+so the whole `Android.bp` fails the analysis, hence the `rm -rf` (inferred from the comment in `build.sh`; not reproduced in a build here). The binary
+module (`rust_binary` with `vendor: true`, `liblog`) and the other rust
+dependencies (`libqmi_rust`, `libqrtr_rust`, both defined under
+`vendor/open/qcom-daemons/crates/`) are fine.
+
+**Fix that would make it build (not built).** Drop `compile_data` from
+`netmgrd-open_test`, or replace it with the field this Soong has:
+`data: ["netmgrd-open.conf"]` (`Data []string` in `build/soong/rust/test.go:47`;
+not tried, the test would have to find the file in its data dir). Simplest: the test is a host test that
+build.sh's `test_qcom_daemons` already covers with `cargo test` on the
+checkout, so deleting the `compile_data` line (or the whole `rust_test_host`
+module) loses nothing in the image. Then `netmgrd-open`, `netmgrd-open.rc` and
+`netmgrd-open.conf` build and install only if the product lists them in
+`PRODUCT_PACKAGES`; the `.rc` service is `disabled` and its comment says it
+needs the stock netmgrd's `/dev/socket/netmgr`, so it would not start by
+itself either. Needs its own SELinux domain too (the `.rc` header names
+`vendor_netmgrd_exec`, a stock label).
+
+**What does the link setup instead: `radio-hal-open`.** Its `data.rs`
+(header comment, `DEFAULT_DEV = "rmnet_ipa0"`) does, per modem start, DPM
+Open Port and WDA Set Data Format (raw IP, QMAPv4 both ways, `data_format()`),
+then per call WDS Bind Mux Data Port, Set IP Family and Start Network; its
+`rmnet.rs` creates the `rmnet_dataN` link over rtnetlink (`RTM_NEWLINK`, kind
+`rmnet`, `IFLA_RMNET_MUX_ID`, `RMNET_FLAGS` MAPv4 checksum offload) on the IPA
+modem netdev and puts the addresses and MTU on it. `radio-hal-open.rc` gives
+the service `capabilities NET_ADMIN` for exactly that. The init side has no
+other rmnet or IPA link setup: the mainline kernel brings `rmnet_ipa0` up with
+the IPA driver itself.
+
+**Verdict: netmgrd's absence does not matter for mobile data on the mainline
+kernel.** `netmgrd-open`'s own README says a mainline modem netdev needs
+only `IFF_UP`, the egress format and mux channels are done by the IPA driver
+and rmnet, and the DPM and WDA steps it does are the ones `radio-hal-open`
+already does (`data.rs`, `dpm`/`wda` imports). What it adds over the radio HAL
+is a pool of 20 pre-made links and the Linux 4.14 backend (private
+`rmnet_ipa` ioctls, `ADD_MUX_CHANNEL`), neither used on mainline. The modem
+accepted the data setup without it (`data.rs` says it accepted DPM, WDA and WDS on mainline in the
+p1219c test; no end-to-end data session is shown there). **UL aggregation is the one thing lost:** the netmgrd
+README's backend table lists it for mainline as "TODO: ethtool coalesce
+(skipped when off)", and for 4.14 as `IFLA_RMNET_UL_AGG_PARAMS`, which is a
+downstream-only attribute. The radio HAL's own data format sets QMAPv4 UL
+aggregation as a *format flag* only and the modem allows one UL datagram
+(`data.rs`, comment in the constants block near the top), so on mainline there is nothing to
+aggregate. So qod PR 28 is dead code on this kernel either way.

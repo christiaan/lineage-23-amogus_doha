@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 16:19:29 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125-motorola-doha: add the headphone
+ jack
+
+Link the WCD9370's headphone output (front end MultiMedia4, PCM device 4,
+back end RX_CODEC_DMA_RX_0), route its microphone bias 2 to the headset
+microphone, and give its jack detection the thresholds of the downstream
+device tree: buttons at 88/138/237/500 mV, headphones below 116 mV and a
+headset below 2.7 V. The driver's own defaults for the last two (50 mV and
+1.7 V) are for a bias of 1.8 V; doha has 2.8 V.
+
+Both switches of the jack are normally open, the default. Downstream also
+has moisture detection on; the driver has no property for that.
+
+Values from trinket-audio-overlay.dtsi, trinket-doha-audio-overlay.dtsi and
+trinket-moto-common-overlay-base.dtsi. They have no exceptions per hardware
+variant there.
+
+Not tested on hardware (doha #224): only the touched objects and the dtb
+were built (W=1 KCFLAGS=-Werror, p1241k config).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 47 ++++++++++++++++++-
+ 1 file changed, 46 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 0adabbb66..b09ac951c 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -233,6 +233,12 @@ codec_mclk1: clock-codec-mclk1 {
+ 	 * built-in mics are biased by the CS48L31 (MICBIAS1A/1B), not by the
+ 	 * WCD; its own bias levels (2.8 V downstream) are for the headset mic.
+ 	 * vdd-mic-bias: downstream lists no supply, BOB is the guess.
++	 *
++	 * It also drives the headphone jack and detects what is plugged in
++	 * (MBHC). Thresholds as downstream; the first four buttons are play,
++	 * voice command, volume up and volume down. Both jack switches are
++	 * normally open. There is no switch to swap ground and microphone,
++	 * so only CTIA headsets have a working microphone.
+ 	 */
+ 	wcd9370: audio-codec {
+ 		compatible = "qcom,wcd9370-codec";
+@@ -252,6 +258,12 @@ wcd9370: audio-codec {
+ 		qcom,micbias3-microvolt = <2800000>;
+ 		qcom,micbias4-microvolt = <2800000>;
+ 
++		/* The last two are for a mic bias of 2.8 V, not the usual 1.8 V */
++		qcom,mbhc-buttons-vthreshold-microvolt = <88000 138000 237000 500000
++							  500000 500000 500000 500000>;
++		qcom,mbhc-headset-vthreshold-microvolt = <2700000>;
++		qcom,mbhc-headphone-vthreshold-microvolt = <116000>;
++
+ 		qcom,rx-device = <&wcd937x_rx>;
+ 		qcom,tx-device = <&wcd937x_tx>;
+ 
+@@ -270,6 +282,11 @@ wcd9370: audio-codec {
+ 	 * the MI2S capture route on MultiMedia1 can stay. Their bias is the
+ 	 * CS48L31's MICBIAS1A (main mic, AMIC1) and MICBIAS1B (second mic,
+ 	 * AMIC3), as the stock path's "Tacana BIAS1A Enable Switch".
++	 *
++	 * The headphones: RX_CODEC_DMA_RX_0 -> RX macro -> SoundWire ->
++	 * WCD9370. They have a front end of their own, MultiMedia4 (PCM
++	 * device 4), because a front end plays to one back end only and
++	 * MultiMedia2 has the speaker's.
+ 	 */
+ 	sound {
+ 		compatible = "motorola,doha-sndcard";
+@@ -278,7 +295,10 @@ sound {
+ 		pinctrl-names = "default";
+ 
+ 		audio-routing = "AMIC1", "MICBIAS1A",
+-				"AMIC3", "MICBIAS1B";
++				"AMIC3", "MICBIAS1B",
++				"AMIC2", "MIC BIAS2",
++				"IN1_HPHL", "HPHL_OUT",
++				"IN2_HPHR", "HPHR_OUT";
+ 
+ 		/*
+ 		 * The receiver amp, on the "Speaker Amp" link. Not in that
+@@ -325,6 +345,15 @@ cpu {
+ 			};
+ 		};
+ 
++		/* After the voice front end, to keep the numbers of the others */
++		mm4-dai-link {
++			link-name = "MultiMedia4";
++
++			cpu {
++				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA4>;
++			};
++		};
++
+ 		pri-mi2s-dai-link {
+ 			link-name = "Primary MI2S Playback";
+ 
+@@ -374,6 +403,22 @@ codec {
+ 			};
+ 		};
+ 
++		wcd-playback-dai-link {
++			link-name = "WCD Playback";
++
++			cpu {
++				sound-dai = <&q6afedai RX_CODEC_DMA_RX_0>;
++			};
++
++			platform {
++				sound-dai = <&q6routing>;
++			};
++
++			codec {
++				sound-dai = <&wcd9370 0>, <&swr0 0>, <&lpass_rx_macro 0>;
++			};
++		};
++
+ 		/*
+ 		 * One I2S link to both amplifiers: the receiver amp (earpiece)
+ 		 * plays the left slot, the speaker amp the right one. The
+-- 
+2.53.0
+

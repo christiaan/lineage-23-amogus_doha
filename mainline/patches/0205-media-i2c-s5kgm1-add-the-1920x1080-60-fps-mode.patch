@@ -1,0 +1,364 @@
+From 12ef95bbfa2b8955a5f47f6fb938bb9b4fd8f662 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 21 Dec 2026 18:46:36 +0000
+Subject: [PATCH 205/206] media: i2c: s5kgm1: add the 1920x1080 60 fps mode
+
+The stock camera uses a second sensor mode for 60 fps video (issue 347 of
+doha_android, capture 2, mode B): 1920x1080, the centre 3840x2160 of the
+4000x3000 window scaled down by two each way, line length 2512 and frame
+length 3194. A 1080p stream no longer has to be scaled down in software
+from 12 MP, and the softISP then debayers a sixth of the pixels.
+
+The modes go in a table, and the format, the crop rectangle, the
+blanking and the exposure range follow the mode set_fmt picks (the
+nearest size). Both modes have the same PLL settings and the same
+CSIPHY setup in the capture (4 lanes, settle count 14), so pixel rate
+(482 MHz) and link frequency (600 MHz) stay single values:
+482 MHz / (2512 x 3194) = 60.1 fps, as the stock 60 fps video;
+a 1920-pixel RAW10 line every 2512 clocks needs 921 Mbit/s per lane,
+under the 1200 Mbit/s of the link. The vblank minimum is the stock frame
+length's, as for the first mode, so 60 fps is the most.
+
+Public copy: this patch's change to s5kgm1-regs.h is left out, because
+that header is not published. It renames the header's S5KGM1_HTS and
+S5KGM1_VTS to S5KGM1_4000X3000_HTS and S5KGM1_4000X3000_VTS.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/i2c/s5kgm1.c      | 196 ++++++++++++++++++++++++++------
+ 1 file changed, 162 insertions(+), 34 deletions(-)
+
+diff --git a/drivers/media/i2c/s5kgm1.c b/drivers/media/i2c/s5kgm1.c
+index e474f4c2d..8ac42d6ab 100644
+--- a/drivers/media/i2c/s5kgm1.c
++++ b/drivers/media/i2c/s5kgm1.c
+@@ -36,14 +36,18 @@
+  * S5K2X5: the output PLL's rate, 24 MHz / 3 * 150 = 1200 MHz, taken as the
+  * data rate of a lane, so half of that as the link frequency. It is also the
+  * only one of 600, 1200 and 2400 Mbit/s per lane that both carries a line of
+- * the mode in time (at least 960 Mbit/s) and is within the D-PHY's range.
++ * the 4000x3000 mode in time (at least 960 Mbit/s) and is within the D-PHY's
++ * range. Both modes have the same PLL settings, so the same link frequency
++ * (the 1920x1080 mode needs at least 921 Mbit/s per lane).
+  */
+ #define S5KGM1_LINK_FREQ		(600ULL * HZ_PER_MHZ)
+ 
+ /*
+  * Pixels read from the array per second: the video timing PLL,
+- * 24 MHz / 6 * 241 / 8, times four. Not measured; with the default frame and
+- * line length it gives 30 fps, the stock software's frame rate.
++ * 24 MHz / 6 * 241 / 8, times four. Not measured. The same in both modes
++ * (same PLL settings); with each mode's default line and frame length it
++ * gives the stock software's frame rate: 5024 x 3196 -> 30.0 fps,
++ * 2512 x 3194 -> 60.1 fps.
+  */
+ #define S5KGM1_PIXEL_RATE		(482ULL * HZ_PER_MHZ)
+ 
+@@ -73,13 +77,10 @@
+ /* The CCS register, as on the S5K2X5; not tried on this sensor yet */
+ #define S5KGM1_REG_TEST_PATTERN		CCI_REG16(0x0600)
+ 
+-#define S5KGM1_WIDTH			4000
+-#define S5KGM1_HEIGHT			3000
+-
+ /*
+- * The mode's window starts at (8, 8) and is 4000x3000, in units of the 2x2
+- * binned quad Bayer array; in pixels that is 8000x6000 from (16, 16). How far
+- * the array goes on the other sides isn't known; the same margin is assumed.
++ * The 4000x3000 mode's window starts at (8, 8), in units of the 2x2 binned
++ * quad Bayer array; in pixels that is 8000x6000 from (16, 16). How far the
++ * array goes on the other sides isn't known; the same margin is assumed.
+  */
+ #define S5KGM1_NATIVE_WIDTH		8032
+ #define S5KGM1_NATIVE_HEIGHT		6032
+@@ -96,6 +97,55 @@
+ 
+ #define to_s5kgm1(_sd)			container_of(_sd, struct s5kgm1, sd)
+ 
++struct s5kgm1_mode {
++	u32 width;
++	u32 height;
++	/* Line and frame length, in pixel clocks and lines */
++	u32 hts;
++	u32 vts;
++	/* The part of the pixel array that is read, in pixels */
++	struct v4l2_rect crop;
++	const struct s5kgm1_reg *regs;
++	unsigned int num_regs;
++};
++
++/* The stock camera's modes; the first is the default */
++static const struct s5kgm1_mode s5kgm1_modes[] = {
++	{
++		/* Photos and 30 fps video */
++		.width = 4000,
++		.height = 3000,
++		.hts = S5KGM1_4000X3000_HTS,
++		.vts = S5KGM1_4000X3000_VTS,
++		.crop = {
++			.left = S5KGM1_CROP_LEFT,
++			.top = S5KGM1_CROP_TOP,
++			.width = S5KGM1_CROP_WIDTH,
++			.height = S5KGM1_CROP_HEIGHT,
++		},
++		.regs = s5kgm1_mode_4000x3000_regs,
++		.num_regs = ARRAY_SIZE(s5kgm1_mode_4000x3000_regs),
++	},
++	{
++		/*
++		 * 60 fps video: the centre 3840x2160 of the 4000x3000 window,
++		 * from (88, 428) in its units, scaled down by two each way
++		 */
++		.width = 1920,
++		.height = 1080,
++		.hts = S5KGM1_1920X1080_HTS,
++		.vts = S5KGM1_1920X1080_VTS,
++		.crop = {
++			.left = 176,
++			.top = 856,
++			.width = 7680,
++			.height = 4320,
++		},
++		.regs = s5kgm1_mode_1920x1080_regs,
++		.num_regs = ARRAY_SIZE(s5kgm1_mode_1920x1080_regs),
++	},
++};
++
+ static const s64 s5kgm1_link_freq_menu[] = {
+ 	S5KGM1_LINK_FREQ,
+ };
+@@ -127,6 +177,11 @@ struct s5kgm1 {
+ 
+ 	struct v4l2_ctrl_handler ctrl_handler;
+ 	struct v4l2_ctrl *exposure;
++	struct v4l2_ctrl *hblank;
++	struct v4l2_ctrl *vblank;
++
++	/* The active state's mode; protected by the state (control) lock */
++	const struct s5kgm1_mode *mode;
+ };
+ 
+ static int s5kgm1_write_regs(struct s5kgm1 *s5kgm1,
+@@ -157,7 +212,8 @@ static int s5kgm1_set_ctrl(struct v4l2_ctrl *ctrl)
+ 	int ret;
+ 
+ 	if (ctrl->id == V4L2_CID_VBLANK) {
+-		s64 max = S5KGM1_HEIGHT + ctrl->val - S5KGM1_EXPOSURE_MARGIN;
++		s64 max = s5kgm1->mode->height + ctrl->val -
++			  S5KGM1_EXPOSURE_MARGIN;
+ 
+ 		ret = __v4l2_ctrl_modify_range(s5kgm1->exposure,
+ 					       s5kgm1->exposure->minimum, max,
+@@ -174,7 +230,7 @@ static int s5kgm1_set_ctrl(struct v4l2_ctrl *ctrl)
+ 	switch (ctrl->id) {
+ 	case V4L2_CID_VBLANK:
+ 		ret = cci_write(s5kgm1->regmap, S5KGM1_REG_VTS,
+-				ctrl->val + S5KGM1_HEIGHT, NULL);
++				ctrl->val + s5kgm1->mode->height, NULL);
+ 		break;
+ 	case V4L2_CID_EXPOSURE:
+ 		ret = cci_write(s5kgm1->regmap, S5KGM1_REG_EXPOSURE,
+@@ -206,8 +262,9 @@ static int s5kgm1_init_controls(struct s5kgm1 *s5kgm1)
+ {
+ 	struct v4l2_ctrl_handler *hdl = &s5kgm1->ctrl_handler;
+ 	struct v4l2_fwnode_device_properties props;
+-	const s64 hblank = S5KGM1_HTS - S5KGM1_WIDTH;
+-	const s64 vblank = S5KGM1_VTS - S5KGM1_HEIGHT;
++	const struct s5kgm1_mode *mode = s5kgm1->mode;
++	const s64 hblank = mode->hts - mode->width;
++	const s64 vblank = mode->vts - mode->height;
+ 	struct v4l2_ctrl *ctrl;
+ 	int ret;
+ 
+@@ -223,20 +280,23 @@ static int s5kgm1_init_controls(struct s5kgm1 *s5kgm1)
+ 			  S5KGM1_PIXEL_RATE, S5KGM1_PIXEL_RATE, 1,
+ 			  S5KGM1_PIXEL_RATE);
+ 
+-	ctrl = v4l2_ctrl_new_std(hdl, &s5kgm1_ctrl_ops, V4L2_CID_HBLANK,
+-				 hblank, hblank, 1, hblank);
+-	if (ctrl)
+-		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++	s5kgm1->hblank = v4l2_ctrl_new_std(hdl, &s5kgm1_ctrl_ops,
++					   V4L2_CID_HBLANK, hblank, hblank, 1,
++					   hblank);
++	if (s5kgm1->hblank)
++		s5kgm1->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+ 
+ 	/* Before vblank, whose handler changes its range */
+ 	s5kgm1->exposure = v4l2_ctrl_new_std(hdl, &s5kgm1_ctrl_ops,
+ 					     V4L2_CID_EXPOSURE,
+ 					     S5KGM1_EXPOSURE_MIN,
+-					     S5KGM1_VTS - S5KGM1_EXPOSURE_MARGIN,
++					     mode->vts - S5KGM1_EXPOSURE_MARGIN,
+ 					     1, S5KGM1_EXPOSURE_DEFAULT);
+ 
+-	v4l2_ctrl_new_std(hdl, &s5kgm1_ctrl_ops, V4L2_CID_VBLANK, vblank,
+-			  S5KGM1_VTS_MAX - S5KGM1_HEIGHT, 1, vblank);
++	s5kgm1->vblank = v4l2_ctrl_new_std(hdl, &s5kgm1_ctrl_ops,
++					   V4L2_CID_VBLANK, vblank,
++					   S5KGM1_VTS_MAX - mode->height, 1,
++					   vblank);
+ 
+ 	v4l2_ctrl_new_std(hdl, &s5kgm1_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
+ 			  S5KGM1_AGAIN_MIN, S5KGM1_AGAIN_MAX, 1,
+@@ -283,8 +343,8 @@ static int s5kgm1_enable_streams(struct v4l2_subdev *sd,
+ 	if (ret)
+ 		goto error;
+ 
+-	ret = s5kgm1_write_regs(s5kgm1, s5kgm1_mode_4000x3000_regs,
+-				ARRAY_SIZE(s5kgm1_mode_4000x3000_regs));
++	ret = s5kgm1_write_regs(s5kgm1, s5kgm1->mode->regs,
++				s5kgm1->mode->num_regs);
+ 	if (ret)
+ 		goto error;
+ 
+@@ -322,11 +382,12 @@ static int s5kgm1_disable_streams(struct v4l2_subdev *sd,
+ 	return ret;
+ }
+ 
+-static void s5kgm1_fill_format(struct v4l2_mbus_framefmt *fmt)
++static void s5kgm1_fill_format(const struct s5kgm1_mode *mode,
++			       struct v4l2_mbus_framefmt *fmt)
+ {
+ 	fmt->code = S5KGM1_MBUS_CODE;
+-	fmt->width = S5KGM1_WIDTH;
+-	fmt->height = S5KGM1_HEIGHT;
++	fmt->width = mode->width;
++	fmt->height = mode->height;
+ 	fmt->field = V4L2_FIELD_NONE;
+ 	fmt->colorspace = V4L2_COLORSPACE_RAW;
+ 	fmt->ycbcr_enc = V4L2_YCBCR_ENC_601;
+@@ -334,13 +395,73 @@ static void s5kgm1_fill_format(struct v4l2_mbus_framefmt *fmt)
+ 	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
+ }
+ 
+-/* There is only one format, so setting it is the same as getting it */
++static const struct s5kgm1_mode *
++s5kgm1_find_mode(const struct v4l2_mbus_framefmt *fmt)
++{
++	return v4l2_find_nearest_size(s5kgm1_modes, ARRAY_SIZE(s5kgm1_modes),
++				      width, height, fmt->width, fmt->height);
++}
++
++/* The blanking and exposure ranges follow the mode's line and frame length */
++static int s5kgm1_update_controls(struct s5kgm1 *s5kgm1,
++				  const struct s5kgm1_mode *mode)
++{
++	s64 hblank = mode->hts - mode->width;
++	s64 vblank = mode->vts - mode->height;
++	s64 exposure_max = mode->vts - S5KGM1_EXPOSURE_MARGIN;
++	int ret;
++
++	ret = __v4l2_ctrl_modify_range(s5kgm1->hblank, hblank, hblank, 1,
++				       hblank);
++	if (ret)
++		return ret;
++
++	ret = __v4l2_ctrl_modify_range(s5kgm1->vblank, vblank,
++				       S5KGM1_VTS_MAX - mode->height, 1,
++				       vblank);
++	if (ret)
++		return ret;
++
++	ret = __v4l2_ctrl_s_ctrl(s5kgm1->vblank, vblank);
++	if (ret)
++		return ret;
++
++	/* Also when vblank kept its value, so its handler didn't run */
++	return __v4l2_ctrl_modify_range(s5kgm1->exposure,
++					s5kgm1->exposure->minimum,
++					exposure_max, s5kgm1->exposure->step,
++					min_t(s64, S5KGM1_EXPOSURE_DEFAULT,
++					      exposure_max));
++}
++
+ static int s5kgm1_set_fmt(struct v4l2_subdev *sd,
+ 			  const struct v4l2_subdev_client_info *ci,
+ 			  struct v4l2_subdev_state *state,
+ 			  struct v4l2_subdev_format *fmt)
+ {
+-	return v4l2_subdev_get_fmt(sd, state, fmt);
++	struct s5kgm1 *s5kgm1 = to_s5kgm1(sd);
++	const struct s5kgm1_mode *mode;
++	int ret;
++
++	/* The code is fixed; the size is the nearest mode's */
++	mode = s5kgm1_find_mode(&fmt->format);
++
++	if (fmt->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
++		if (v4l2_subdev_is_streaming(sd))
++			return -EBUSY;
++
++		/* Before vblank's handler, which uses it */
++		s5kgm1->mode = mode;
++
++		ret = s5kgm1_update_controls(s5kgm1, mode);
++		if (ret)
++			return ret;
++	}
++
++	s5kgm1_fill_format(mode, &fmt->format);
++	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
++
++	return 0;
+ }
+ 
+ static int s5kgm1_enum_mbus_code(struct v4l2_subdev *sd,
+@@ -359,18 +480,19 @@ static int s5kgm1_enum_frame_size(struct v4l2_subdev *sd,
+ 				  struct v4l2_subdev_state *state,
+ 				  struct v4l2_subdev_frame_size_enum *fse)
+ {
+-	if (fse->index > 0 || fse->code != S5KGM1_MBUS_CODE)
++	if (fse->index >= ARRAY_SIZE(s5kgm1_modes) ||
++	    fse->code != S5KGM1_MBUS_CODE)
+ 		return -EINVAL;
+ 
+-	fse->min_width = S5KGM1_WIDTH;
+-	fse->max_width = S5KGM1_WIDTH;
+-	fse->min_height = S5KGM1_HEIGHT;
+-	fse->max_height = S5KGM1_HEIGHT;
++	fse->min_width = s5kgm1_modes[fse->index].width;
++	fse->max_width = fse->min_width;
++	fse->min_height = s5kgm1_modes[fse->index].height;
++	fse->max_height = fse->min_height;
+ 
+ 	return 0;
+ }
+ 
+-/* Fixed, as there is only one mode */
++/* The crop rectangle is the mode's, the bounds the largest mode's window */
+ static int s5kgm1_get_selection(struct v4l2_subdev *sd,
+ 				const struct v4l2_subdev_client_info *ci,
+ 				struct v4l2_subdev_state *state,
+@@ -384,6 +506,9 @@ static int s5kgm1_get_selection(struct v4l2_subdev *sd,
+ 		sel->r.height = S5KGM1_NATIVE_HEIGHT;
+ 		return 0;
+ 	case V4L2_SEL_TGT_CROP:
++		sel->r = s5kgm1_find_mode(v4l2_subdev_state_get_format(state,
++								       0))->crop;
++		return 0;
+ 	case V4L2_SEL_TGT_CROP_DEFAULT:
+ 	case V4L2_SEL_TGT_CROP_BOUNDS:
+ 		sel->r.left = S5KGM1_CROP_LEFT;
+@@ -399,7 +524,8 @@ static int s5kgm1_get_selection(struct v4l2_subdev *sd,
+ static int s5kgm1_init_state(struct v4l2_subdev *sd,
+ 			     struct v4l2_subdev_state *state)
+ {
+-	s5kgm1_fill_format(v4l2_subdev_state_get_format(state, 0));
++	s5kgm1_fill_format(&s5kgm1_modes[0],
++			   v4l2_subdev_state_get_format(state, 0));
+ 
+ 	return 0;
+ }
+@@ -600,6 +726,8 @@ static int s5kgm1_probe(struct i2c_client *client)
+ 	if (ret)
+ 		goto power_off;
+ 
++	s5kgm1->mode = &s5kgm1_modes[0];
++
+ 	ret = s5kgm1_init_controls(s5kgm1);
+ 	if (ret) {
+ 		dev_err_probe(dev, ret, "failed to init the controls\n");
+-- 
+2.53.0
+

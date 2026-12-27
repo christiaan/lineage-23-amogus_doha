@@ -13,13 +13,17 @@
 # A HAL that stops in its first minute is no hang: the phone still runs this
 # script. Then the marker goes, and FAILS counts the boots in a row that it
 # happened on; at MAX_FAILS the marker stays.
-M=/vendor/lib/modules/doha-camera
-MARKER=/data/vendor/doha_camera/loading
-FAILS=/data/vendor/doha_camera/hal_failures
+# The DOHA_CAMERA_* overrides are for the host selftest (tests/doha-camera-selftest.sh);
+# unset, every path and number is the device's.
+M=${DOHA_CAMERA_M:-/vendor/lib/modules/doha-camera}
+MARKER=${DOHA_CAMERA_MARKER:-/data/vendor/doha_camera/loading}
+FAILS=${DOHA_CAMERA_FAILS:-/data/vendor/doha_camera/hal_failures}
+SYS=${DOHA_CAMERA_SYS:-/sys}
+DEV=${DOHA_CAMERA_DEV:-/dev}
 MAX_FAILS=3
 HAL=vendor.camera.provider-libcamera
 # How long the HAL has to run. It looks for the cameras in its first seconds.
-WATCH=60
+WATCH=${DOHA_CAMERA_WATCH:-60}
 
 say() { echo "doha-camera: $*"; }
 die() {
@@ -43,13 +47,17 @@ wait_for() {
 REAR=0
 [ "$(getprop persist.vendor.doha.camera.rear)" != 1 ] || REAR=1
 sensor_bound() {
-	[ -e /sys/bus/i2c/drivers/s5k2x5/*-0010 ] &&
-		{ [ $REAR = 0 ] || [ -e /sys/bus/i2c/drivers/s5kgm1/*-0010 ]; }
+	# set -- expands the glob; "[ -e glob ]" errors when it matches twice
+	set -- $SYS/bus/i2c/drivers/s5k2x5/*-0010
+	[ -e "$1" ] || return 1
+	[ $REAR = 0 ] && return 0
+	set -- $SYS/bus/i2c/drivers/s5kgm1/*-0010
+	[ -e "$1" ]
 }
 # CAMSS makes the nodes of all its parts when the sensors have joined
 graph_complete() {
-	[ -c /dev/media0 ] && grep -qs s5k2x5 /sys/class/video4linux/v4l-subdev*/name &&
-		{ [ $REAR = 0 ] || grep -qs s5kgm1 /sys/class/video4linux/v4l-subdev*/name; }
+	[ -c $DEV/media0 ] && grep -qs s5k2x5 $SYS/class/video4linux/v4l-subdev*/name &&
+		{ [ $REAR = 0 ] || grep -qs s5kgm1 $SYS/class/video4linux/v4l-subdev*/name; }
 }
 
 # set_marker: is it really on the disk? /data may be full.
@@ -62,7 +70,14 @@ clear_marker() { rm -f $MARKER && sync; }
 # count is on the disk before the marker goes.
 hal_failed() {
 	n=$(cat $FAILS 2>/dev/null)
-	case $n in [0-9]|[0-9][0-9]) ;; *) n=0 ;; esac
+	# Only 0 or 1-3 digits without a leading zero: dash and mksh read 08 as an
+	# illegal octal number, and a failed $((...)) would end the script with the
+	# marker still set. Anything else (garbled, empty, too long) counts as 0: the
+	# count only limits a crash loop of the HAL, which is no hang, and this
+	# failure rewrites the file with a good number. The unwritable-count case
+	# below still blocks. Counting it as MAX_FAILS would switch the camera off for
+	# a file only a hand edit or a torn write can garble.
+	case $n in 0|[1-9]|[1-9][0-9]|[1-9][0-9][0-9]) ;; *) n=0 ;; esac
 	n=$((n + 1))
 	if [ $n -ge $MAX_FAILS ]; then
 		# Someone who removes the marker gets MAX_FAILS new tries
@@ -82,7 +97,7 @@ hal_running() {
 
 [ "$(getprop ro.boot.doha.camera)" != 0 ] || { say "turned off on the kernel command line"; exit 0; }
 [ "$(getprop persist.vendor.doha.camera)" = 1 ] || { say "turned off"; exit 0; }
-[ ! -d /sys/module/motorola_doha_camera ] || { say "already loaded"; exit 0; }
+[ ! -d $SYS/module/motorola_doha_camera ] || { say "already loaded"; exit 0; }
 
 if [ -e $MARKER ]; then
 	say "not loading: the last attempt hung or failed. Remove $MARKER to try again"
@@ -93,13 +108,13 @@ fi
 # These modules know the camera hardware of one kernel build only
 id=$(cat $M/kernel-build-id)
 [ -n "$id" ] || die "no build ID"
-case $(xxd -p /sys/kernel/notes | tr -d '\n') in
+case $(xxd -p $SYS/kernel/notes | tr -d '\n') in
 *"$id"*) ;;
 *) die "the modules are for another kernel" ;;
 esac
 # The nodes from /dev/video2 on are labelled as the camera's: Venus must have
 # the first two.
-[ -c /dev/video0 ] && [ -c /dev/video1 ] && [ ! -e /dev/video2 ] || die "unexpected video nodes"
+[ -c $DEV/video0 ] && [ -c $DEV/video1 ] && [ ! -e $DEV/video2 ] || die "unexpected video nodes"
 
 set_marker || { rm -f $MARKER; die "can't write $MARKER, so a hang would repeat at every boot"; }
 mods="v4l2-cci videobuf2-dma-sg i2c-qcom-cci qcom-camss s5k2x5"
@@ -117,17 +132,22 @@ else
 fi
 wait_for 5 sensor_bound || die "the sensor does not answer"
 say "enabling CAMSS"
-echo 1 > /sys/module/motorola_doha_camera/parameters/camss || die "enable CAMSS"
+echo 1 > $SYS/module/motorola_doha_camera/parameters/camss || die "enable CAMSS"
 wait_for 5 graph_complete || die "CAMSS has no complete media graph"
 # ueventd may still be busy with the last nodes
 sleep 1
 say "ready, starting the HAL"
+# From here the whole stack is loaded and the graph is complete, so a TERM (the
+# shutdown) is no hang: clear the marker, or it would block the camera at every
+# later boot. Before this point the trap is not set on purpose: a TERM during
+# the insmods or the waits above leaves a half-loaded stack, and then the marker
+# must stay. The trap comes before the setprop so that no window is left
+# between "ready" and the trap.
+trap 'say "stopped while the HAL was starting or running"; clear_marker; exit 0' TERM INT HUP
 setprop vendor.doha.camera.state ready
 
 # A failure here makes init stop the HAL (doha-camera.rc)
 wait_for 10 hal_running || hal_failed "the HAL does not start"
-# Switching the phone off now is no hang
-trap 'say "stopped while the HAL was running"; clear_marker; exit 0' TERM
 n=$WATCH
 while [ $n -gt 0 ]; do
 	sleep 1

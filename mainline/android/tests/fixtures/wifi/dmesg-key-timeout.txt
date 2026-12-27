@@ -1,0 +1,10 @@
+[    3.477115] cfg80211: Loading compiled-in X.509 certificates for regulatory database
+[   85.181204] ath10k_snoc c800000.wifi: chan info: invalid frequency 0 (idx 41 out of bounds)
+[  102.068529] ath10k_snoc c800000.wifi: chan info: invalid frequency 0 (idx 41 out of bounds)
+[  105.251851] ath10k_snoc c800000.wifi: chan info: invalid frequency 0 (idx 41 out of bounds)
+[  142.075091] ath10k_snoc c800000.wifi: chan info: invalid frequency 0 (idx 41 out of bounds)
+[  145.291558] ath10k_snoc c800000.wifi: chan info: invalid frequency 0 (idx 41 out of bounds)
+[   83.937757] ath10k_snoc c800000.wifi: failed to install key for vdev 0 peer <mac>: -110
+[   93.662064] ath10k_snoc c800000.wifi: failed to install key for vdev 0 peer <mac>: -110
+[  103.389943] ath10k_snoc c800000.wifi: failed to install key for vdev 0 peer <mac>: -110
+[  115.421887] ath10k_snoc c800000.wifi: failed to install key for vdev 0 peer <mac>: -110

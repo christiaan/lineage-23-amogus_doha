@@ -1,0 +1,572 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 24 Dec 2026 12:00:00 +0000
+Subject: [PATCH] iio: proximity: add a read-only Semtech SX9331 SAR driver and
+ the doha node
+
+The doha has a Semtech SX933x SAR sensor on i2c3 at 0x28 (NIRQ tlmm 43,
+supply PM6125 l21). Its only consumer is the modem's SAR power back-off.
+Mainline has sx9310, sx9324 and sx9360 on sx_common, but sx_common can't
+host this part: struct sx_common_reg_default is u8 reg / u8 def and
+sx_common_probe() takes the front end's 8-bit regmap, while the SX933x
+has 16-bit register addresses (0x4000, 0x8020, ...) and 32-bit big-endian
+values. So this is a standalone driver.
+
+It does what downstream sx933x_sar.c does at probe and nothing more:
+read the INFO register (0x42d8, expect 0x3113), soft reset (0xde to
+0x4240), CLKGEN = 8, write the board's register table, command PHEN then
+COMPEN. The table is 83 register/value pairs and is board specific
+(electrode tuning), so it stays in the device tree as semtech,reg-init,
+copied unchanged from downstream trinket-doha-sensor-overlay.dtsi.
+Channels are the DIFF and USEFUL values of phases 0-4 as raw readings
+(value >> 10, as downstream). The IRQ handler only reads IRQSRC to
+release NIRQ. No events, no calibration controls yet.
+
+The compatible is semtech,sx9331: downstream says "sx933x", and the
+five phases it reads match the SX9331 (5 channels; the SX9330 has 4).
+The part number is not confirmed on the phone.
+
+Sources: no upstream driver exists (lore.kernel.org / patchwork searches
+"sx933x", "sx9331", "sx9330", 2026-12-24; only the sx9324/sx9360 series
+https://lore.kernel.org/all/20220101203817.290512-1-gwendal@chromium.org/T/).
+Register map and init sequence from the downstream driver in our 4.14
+fork (include/linux/input/sx933x.h, drivers/misc/sx933x/sx933x_sar.c);
+cross-check: a Samsung S10 downstream port with a 16/32-bit big-endian
+regmap, https://github.com/omnipha/linux-samsung-s10-exynos9820/pull/254
+(its part reads a different info value, 0x3415); SX9330 datasheet Rev 8,
+https://www.mouser.com/pdfDocs/SX9330_Final_DS_Rev8_0810211.pdf.
+
+Not built (no flex/bison or arm64 cross compiler on the host); the doha
+DTB was compiled with cpp and dtc and the node is in it. Not tested on
+the phone.
+---
+ .../iio/proximity/semtech,sx9331.yaml         |  75 +++++
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 107 +++++++
+ drivers/iio/proximity/Kconfig                 |  12 +
+ drivers/iio/proximity/Makefile                |   1 +
+ drivers/iio/proximity/sx933x.c                | 274 ++++++++++++++++++
+ 5 files changed, 469 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/iio/proximity/semtech,sx9331.yaml
+ create mode 100644 drivers/iio/proximity/sx933x.c
+
+diff --git a/Documentation/devicetree/bindings/iio/proximity/semtech,sx9331.yaml b/Documentation/devicetree/bindings/iio/proximity/semtech,sx9331.yaml
+new file mode 100644
+index 000000000..f40e10dd5
+--- /dev/null
++++ b/Documentation/devicetree/bindings/iio/proximity/semtech,sx9331.yaml
+@@ -0,0 +1,75 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/iio/proximity/semtech,sx9331.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Semtech SX9331 capacitive SAR proximity sensor
++
++maintainers:
++  - Christiaan <christiaan@baartse.nl>
++
++description: |
++  Semtech's SX9331 five channel SAR (specific absorption rate) sensor, used
++  to tell a modem that a body is near the antenna. The registers are 16 bit
++  addresses holding 32 bit values, which the existing sx9310/sx9324/sx9360
++  front ends (8 bit registers) can't express. The part is set up by a list
++  of register/value pairs specific to each board's electrodes.
++
++properties:
++  compatible:
++    const: semtech,sx9331
++
++  reg:
++    maxItems: 1
++
++  interrupts:
++    description:
++      NIRQ line, active low. Asserted for a proximity, compensation, reset
++      or conversion event; a read of the interrupt source register releases it.
++    maxItems: 1
++
++  vdd-supply:
++    description: Main power supply.
++
++  semtech,reg-init:
++    $ref: /schemas/types.yaml#/definitions/uint32-matrix
++    description:
++      Register/value pairs written after the reset, in order. The register is
++      the 16 bit address (a multiple of 4, up to 0x81a4), the value the 32 bit
++      register content, as in the SX9330/SX9331 datasheet register map.
++    minItems: 1
++    maxItems: 128
++    items:
++      items:
++        - description: register address
++          maximum: 0x81a4
++        - description: register value
++
++required:
++  - compatible
++  - reg
++  - vdd-supply
++  - semtech,reg-init
++
++additionalProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/interrupt-controller/irq.h>
++
++    i2c {
++        #address-cells = <1>;
++        #size-cells = <0>;
++
++        proximity@28 {
++            compatible = "semtech,sx9331";
++            reg = <0x28>;
++            interrupt-parent = <&tlmm>;
++            interrupts = <43 IRQ_TYPE_EDGE_FALLING>;
++            vdd-supply = <&pm6125_l21>;
++            semtech,reg-init = <0x8020 0x1f0000>,
++                               <0x4004 0x74>,
++                               <0x801c 0x38>;
++        };
++    };
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index cd491e941..e37574ce0 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -644,6 +644,106 @@ &i2c3 {
+ 	clock-frequency = <400000>;
+ 	status = "okay";
+ 
++	/*
++	 * Semtech SX9331 SAR sensor ("sx933x@28" downstream): lets the modem
++	 * back off its transmit power when a body is near the antenna. The
++	 * register table is the downstream "Semtech,reg-init" one, unchanged.
++	 */
++	proximity@28 {
++		compatible = "semtech,sx9331";
++		reg = <0x28>;
++
++		interrupts-extended = <&tlmm 43 IRQ_TYPE_EDGE_FALLING>;
++		vdd-supply = <&vreg_l21a>;
++		pinctrl-0 = <&sar_irq>;
++		pinctrl-names = "default";
++
++		semtech,reg-init =
++			<0x8020 0x1f0000>,
++			<0x4004 0x74>,
++			<0x4008 0x00>,
++			<0x4054 0x400>,
++			<0x42c0 0x8000000>,
++			<0x42c4 0x3f>,
++			<0x800c 0x00>,
++			<0x8010 0x00>,
++			<0x8014 0x00>,
++			<0x8018 0x00>,
++			<0x801c 0x38>,
++			<0x8024 0x2000148e>,
++			<0x8028 0x3ffeacd0>,
++			<0x802c 0x1000148e>,
++			<0x8030 0x3ff792c7>,
++			<0x8034 0x1000148e>,
++			<0x8038 0x3fbf87c5>,
++			<0x803c 0x1000148e>,
++			<0x8040 0x3dff82ca>,
++			<0x8044 0x2000148e>,
++			<0x8048 0x2fff82d4>,
++			<0x804c 0x88e>,
++			<0x8050 0x80001ee6>,
++			<0x8054 0x10263215>,
++			<0x8058 0x60600031>,
++			<0x805c 0x70a45300>,
++			<0x8060 0x00>,
++			<0x8064 0x410000>,
++			<0x8068 0x00>,
++			<0x806c 0x21002100>,
++			<0x8070 0x10000>,
++			<0x8074 0x1052c800>,
++			<0x8078 0x60600931>,
++			<0x807c 0x54ac4300>,
++			<0x8080 0x00>,
++			<0x8084 0x00>,
++			<0x8088 0x00>,
++			<0x808c 0x00000000>,
++			<0x8090 0x00000>,
++			<0x8094 0x10224726>,
++			<0x8098 0x60600031>,
++			<0x809c 0x7f9c5300>,
++			<0x80a0 0x00>,
++			<0x80a4 0x770000>,
++			<0x80a8 0x00>,
++			<0x80ac 0x210021>,
++			<0x80b0 0x20000>,
++			<0x80b4 0x1052c800>,
++			<0x80b8 0x60600931>,
++			<0x80bc 0x54ac4300>,
++			<0x80c0 0x00>,
++			<0x80c4 0x00>,
++			<0x80c8 0x00>,
++			<0x80cc 0x00>,
++			<0x80d0 0x00>,
++			<0x80d4 0x10263d15>,
++			<0x80d8 0x60600031>,
++			<0x80dc 0x70a85300>,
++			<0x80e0 0x00>,
++			<0x80e4 0x770000>,
++			<0x80e8 0x00>,
++			<0x80ec 0x21002100>,
++			<0x80f0 0x10000>,
++			<0x80f4 0x10162800>,
++			<0x80f8 0x20400031>,
++			<0x80fc 0x54ac5300>,
++			<0x8100 0x00>,
++			<0x8104 0x00>,
++			<0x8108 0x00>,
++			<0x810c 0x00>,
++			<0x8110 0x00>,
++			<0x8124 0x4000001>,
++			<0x8128 0x4000003>,
++			<0x812c 0x00>,
++			<0x8130 0x00>,
++			<0x8134 0x00>,
++			<0x8138 0x00>,
++			<0x813c 0x00>,
++			<0x8140 0x00>,
++			<0x8144 0x00>,
++			<0x8148 0x00>,
++			<0x814c 0x00>,
++			<0x81a4 0x1d40000>;
++	};
++
+ 	/*
+ 	 * Two CS35L41 boosted amplifiers, fed by the CS48L32's ASP2. Reset
+ 	 * and interrupt lines as in the stock dtbo's entry 0 (board rev
+@@ -1421,6 +1521,13 @@ cam_front_reset: cam-front-reset-state {
+ 		bias-disable;
+ 	};
+ 
++	sar_irq: sar-irq-state {
++		pins = "gpio43";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
+ 	cam_dvdd_en: cam-dvdd-en-state {
+ 		pins = "gpio45";
+ 		function = "gpio";
+diff --git a/drivers/iio/proximity/Kconfig b/drivers/iio/proximity/Kconfig
+index bb77fad2a..67155e7c7 100644
+--- a/drivers/iio/proximity/Kconfig
++++ b/drivers/iio/proximity/Kconfig
+@@ -196,6 +196,18 @@ config SX9360
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called sx9360.
+ 
++config SX933X
++	tristate "Semtech SX933x SAR proximity sensor"
++	depends on I2C
++	select REGMAP_I2C
++	help
++	  Say Y here to build a read-only driver for Semtech's SX9331
++	  capacitive SAR proximity sensor (16-bit registers, 32-bit values).
++	  The register table comes from the device tree.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called sx933x.
++
+ config SX9500
+ 	tristate "SX9500 Semtech proximity sensor"
+ 	select IIO_BUFFER
+diff --git a/drivers/iio/proximity/Makefile b/drivers/iio/proximity/Makefile
+index 4352833dd..e02d4573e 100644
+--- a/drivers/iio/proximity/Makefile
++++ b/drivers/iio/proximity/Makefile
+@@ -19,6 +19,7 @@ obj-$(CONFIG_SRF08)		+= srf08.o
+ obj-$(CONFIG_SX9310)		+= sx9310.o
+ obj-$(CONFIG_SX9324)		+= sx9324.o
+ obj-$(CONFIG_SX9360)		+= sx9360.o
++obj-$(CONFIG_SX933X)		+= sx933x.o
+ obj-$(CONFIG_SX_COMMON) 	+= sx_common.o
+ obj-$(CONFIG_SX9500)		+= sx9500.o
+ obj-$(CONFIG_VCNL3020)		+= vcnl3020.o
+diff --git a/drivers/iio/proximity/sx933x.c b/drivers/iio/proximity/sx933x.c
+new file mode 100644
+index 000000000..5c4702e86
+--- /dev/null
++++ b/drivers/iio/proximity/sx933x.c
+@@ -0,0 +1,274 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Semtech SX933x (SX9331) capacitive SAR proximity sensor, read-only.
++ *
++ * The register map is 16-bit addresses with 32-bit big-endian values, which
++ * sx_common (8-bit registers and values) can't host, so this is standalone.
++ * It resets the part, writes a board specific register table from the device
++ * tree, starts the phases and offers each phase's DIFF and USEFUL value as
++ * raw readings. No events and no calibration controls yet.
++ *
++ * Register map and init sequence from Motorola's downstream sx933x_sar.c
++ * (GPL-2.0) and the SX9330 datasheet; untested on all hardware but one.
++ */
++
++#include <linux/array_size.h>
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <linux/slab.h>
++#include <linux/types.h>
++
++#include <linux/iio/iio.h>
++
++#define SX933X_REG_IRQSRC		0x4000
++#define SX933X_REG_CLKGEN		0x4200
++#define SX933X_REG_RESET		0x4240
++#define SX933X_REG_CMD			0x4280
++#define SX933X_REG_INFO			0x42d8
++#define SX933X_REG_USEPH(n)		(0x815c + 4 * (n))
++#define SX933X_REG_DIFFPH(n)		(0x818c + 4 * (n))
++#define SX933X_REG_MAX			0x81a4
++
++#define SX933X_INFO_ID			0x00003113
++#define SX933X_RESET_VALUE		0x000000de
++#define SX933X_CLKGEN_DEFAULT		0x00000008
++#define SX933X_CMD_COMPEN		0x0000000e
++#define SX933X_CMD_PHEN			0x0000000f
++
++/* The downstream driver reads five of the six phases. */
++#define SX933X_NUM_PHASES		5
++/* Value registers hold the 22 bit result in the top bits. */
++#define SX933X_DATA_SHIFT		10
++
++#define SX933X_RESET_DELAY_MS		100
++
++struct sx933x_data {
++	struct regmap *regmap;
++	struct device *dev;
++};
++
++static const struct regmap_config sx933x_regmap_config = {
++	.reg_bits = 16,
++	.val_bits = 32,
++	.val_format_endian = REGMAP_ENDIAN_BIG,
++	.max_register = SX933X_REG_MAX,
++	.cache_type = REGCACHE_NONE,
++};
++
++#define SX933X_CHANNEL(_phase, _name, _idx)				\
++	{								\
++		.type = IIO_PROXIMITY,					\
++		.indexed = 1,						\
++		.channel = _phase,					\
++		.address = _idx,					\
++		.extend_name = _name,					\
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),		\
++	}
++
++static const struct iio_chan_spec sx933x_channels[] = {
++	SX933X_CHANNEL(0, "diff", 0),
++	SX933X_CHANNEL(0, "useful", 1),
++	SX933X_CHANNEL(1, "diff", 0),
++	SX933X_CHANNEL(1, "useful", 1),
++	SX933X_CHANNEL(2, "diff", 0),
++	SX933X_CHANNEL(2, "useful", 1),
++	SX933X_CHANNEL(3, "diff", 0),
++	SX933X_CHANNEL(3, "useful", 1),
++	SX933X_CHANNEL(4, "diff", 0),
++	SX933X_CHANNEL(4, "useful", 1),
++};
++
++static int sx933x_read_raw(struct iio_dev *indio_dev,
++			   struct iio_chan_spec const *chan,
++			   int *val, int *val2, long mask)
++{
++	struct sx933x_data *data = iio_priv(indio_dev);
++	unsigned int reg, raw;
++	int ret;
++
++	if (mask != IIO_CHAN_INFO_RAW)
++		return -EINVAL;
++
++	reg = chan->address ? SX933X_REG_USEPH(chan->channel) :
++			      SX933X_REG_DIFFPH(chan->channel);
++
++	ret = regmap_read(data->regmap, reg, &raw);
++	if (ret)
++		return ret;
++
++	*val = (s32)raw >> SX933X_DATA_SHIFT;
++	return IIO_VAL_INT;
++}
++
++static const struct iio_info sx933x_info = {
++	.read_raw = sx933x_read_raw,
++};
++
++static irqreturn_t sx933x_irq_thread(int irq, void *private)
++{
++	struct sx933x_data *data = private;
++	unsigned int src;
++	int ret;
++
++	/* Reading the source register releases NIRQ. */
++	ret = regmap_read(data->regmap, SX933X_REG_IRQSRC, &src);
++	if (ret)
++		return IRQ_NONE;
++
++	dev_dbg(data->dev, "irq source 0x%x\n", src);
++	return IRQ_HANDLED;
++}
++
++/* "semtech,reg-init" is a list of <register value> pairs. */
++static int sx933x_write_init_table(struct sx933x_data *data)
++{
++	struct device *dev = data->dev;
++	unsigned int count, i;
++	u32 *table;
++	int ret;
++
++	ret = device_property_count_u32(dev, "semtech,reg-init");
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "no semtech,reg-init\n");
++	count = ret;
++	if (!count || count % 2)
++		return dev_err_probe(dev, -EINVAL,
++				     "semtech,reg-init needs register/value pairs\n");
++
++	table = kcalloc(count, sizeof(*table), GFP_KERNEL);
++	if (!table)
++		return -ENOMEM;
++
++	ret = device_property_read_u32_array(dev, "semtech,reg-init", table,
++					     count);
++	if (ret)
++		goto out;
++
++	for (i = 0; i < count; i += 2) {
++		if (table[i] > SX933X_REG_MAX || table[i] % 4) {
++			ret = dev_err_probe(dev, -EINVAL,
++					    "bad register 0x%x in semtech,reg-init\n",
++					    table[i]);
++			goto out;
++		}
++		ret = regmap_write(data->regmap, table[i], table[i + 1]);
++		if (ret)
++			goto out;
++	}
++out:
++	kfree(table);
++	return ret;
++}
++
++static int sx933x_init(struct sx933x_data *data)
++{
++	int ret;
++
++	ret = regmap_write(data->regmap, SX933X_REG_RESET, SX933X_RESET_VALUE);
++	if (ret)
++		return ret;
++	msleep(SX933X_RESET_DELAY_MS);
++
++	ret = regmap_write(data->regmap, SX933X_REG_CLKGEN,
++			   SX933X_CLKGEN_DEFAULT);
++	if (ret)
++		return ret;
++
++	ret = sx933x_write_init_table(data);
++	if (ret)
++		return ret;
++
++	/* Start the phases, then calibrate the offsets, as downstream. */
++	ret = regmap_write(data->regmap, SX933X_REG_CMD, SX933X_CMD_PHEN);
++	if (ret)
++		return ret;
++	msleep(SX933X_RESET_DELAY_MS);
++
++	return regmap_write(data->regmap, SX933X_REG_CMD, SX933X_CMD_COMPEN);
++}
++
++static int sx933x_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct sx933x_data *data;
++	struct iio_dev *indio_dev;
++	unsigned int id;
++	int ret;
++
++	indio_dev = devm_iio_device_alloc(dev, sizeof(*data));
++	if (!indio_dev)
++		return -ENOMEM;
++
++	data = iio_priv(indio_dev);
++	data->dev = dev;
++
++	data->regmap = devm_regmap_init_i2c(client, &sx933x_regmap_config);
++	if (IS_ERR(data->regmap))
++		return dev_err_probe(dev, PTR_ERR(data->regmap),
++				     "regmap init failed\n");
++
++	ret = devm_regulator_get_enable(dev, "vdd");
++	if (ret)
++		return dev_err_probe(dev, ret, "can't enable vdd\n");
++
++	ret = regmap_read(data->regmap, SX933X_REG_INFO, &id);
++	if (ret)
++		return dev_err_probe(dev, ret, "can't read the chip id\n");
++	if (id != SX933X_INFO_ID)
++		return dev_err_probe(dev, -ENODEV,
++				     "unexpected chip id 0x%08x\n", id);
++
++	ret = sx933x_init(data);
++	if (ret)
++		return dev_err_probe(dev, ret, "init failed\n");
++
++	if (client->irq) {
++		ret = devm_request_threaded_irq(dev, client->irq, NULL,
++						sx933x_irq_thread,
++						IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
++						"sx933x", data);
++		if (ret)
++			return dev_err_probe(dev, ret, "can't get irq\n");
++	}
++
++	indio_dev->name = "sx933x";
++	indio_dev->modes = INDIO_DIRECT_MODE;
++	indio_dev->info = &sx933x_info;
++	indio_dev->channels = sx933x_channels;
++	indio_dev->num_channels = ARRAY_SIZE(sx933x_channels);
++
++	return devm_iio_device_register(dev, indio_dev);
++}
++
++static const struct of_device_id sx933x_of_match[] = {
++	{ .compatible = "semtech,sx9331" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, sx933x_of_match);
++
++static const struct i2c_device_id sx933x_id[] = {
++	{ "sx9331" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, sx933x_id);
++
++static struct i2c_driver sx933x_driver = {
++	.driver = {
++		.name = "sx933x",
++		.of_match_table = sx933x_of_match,
++	},
++	.probe = sx933x_probe,
++	.id_table = sx933x_id,
++};
++module_i2c_driver(sx933x_driver);
++
++MODULE_DESCRIPTION("Semtech SX933x SAR proximity sensor");
++MODULE_LICENSE("GPL");

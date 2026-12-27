@@ -1,0 +1,3 @@
+[   20.000000] WARNING: kernel/scs.c:60
+[   20.000001] corrupted shadow stack detected when freeing task
+[   21.000000] corrupted shadow stack detected inside scheduler

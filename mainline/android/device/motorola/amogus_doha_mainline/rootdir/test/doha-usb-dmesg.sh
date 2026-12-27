@@ -14,12 +14,26 @@
 # stamps inside the text). /dev/kmsg writes are rate limited
 # (printk_devkmsg=ratelimit: 5 lines per 5 s, the rest dropped), so the
 # limit is lifted for the copy and put back afterwards.
-LIM=/proc/sys/kernel/printk_devkmsg
+LIM=${DOHA_PRINTK_DEVKMSG:-/proc/sys/kernel/printk_devkmsg}
 old=$(cat $LIM 2>/dev/null)
 case $old in *\[*) old=${old#*\[}; old=${old%%\]*} ;; esac
+# Put the limit back on every way out, also when init or a person kills the
+# script mid-copy (INT/TERM/HUP), or the limit stays "on" until reboot. A
+# trap only runs once the foreground command is done, so the copy runs in the
+# background and the shell waits for it ("wait" is interrupted by a signal).
+pid=
+restore() {
+	[ -z "$pid" ] || { kill $pid 2>/dev/null; pid=; }
+	[ -z "$old" ] || echo "$old" > $LIM 2>/dev/null
+	old=
+}
+trap restore EXIT
+trap 'restore; exit 0' INT TERM HUP
 [ -z "$old" ] || echo on > $LIM 2>/dev/null
-dmesg | grep -iE 'dwc3|udc|gadget|ffs|configfs|functionfs|usb-ffs|android_usb' |
+{ dmesg | grep -iE 'dwc3|udc|gadget|ffs|configfs|functionfs|usb-ffs|android_usb' |
 	grep -vE 'audit:|avc:' |
-	head -60 | cut -c1-200 | sed 's/^/early-usb: /' > /dev/kmsg
-[ -z "$old" ] || echo "$old" > $LIM 2>/dev/null
+	head -60 | cut -c1-200 | sed 's/^/early-usb: /' > "${DOHA_KMSG:-/dev/kmsg}"; } &
+pid=$!
+wait $pid
+restore
 exit 0

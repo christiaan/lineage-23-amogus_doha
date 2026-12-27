@@ -1,0 +1,4 @@
+mIsSecureNfcEnabled=false
+mIsReaderOptionEnabled=true
+VendorDebugEnabled=false
+mIsObserveModeEnabled=false

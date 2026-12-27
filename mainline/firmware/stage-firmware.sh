@@ -144,6 +144,19 @@ case $(basename "$DEST") in
 *firmware*) ;;
 *) echo "stage-firmware: DEST must be a directory named *firmware* (it is wiped)"; exit 2 ;;
 esac
+# DEST is wiped below: it must not be, hold or sit inside any source (a
+# FW_STAGE, EFS_DIR, REGDB_DIR, VENDOR or image directory equal to DEST
+# would be deleted before it is read).
+dest_abs=$(realpath -m -- "$DEST")
+for src in "${FW_STAGE:-}" "$REGDB_DIR" "$EFS_DIR" "$VENDOR" "$LINUX_FIRMWARE" \
+	"${MODEM_IMG:-}" "${BT_IMG:-}" "$PERSIST_IMG" "$REGISTRY_TAR"; do
+	[ -n "$src" ] || continue
+	src_abs=$(realpath -m -- "$src")
+	if [[ $src_abs/ == "$dest_abs"/* || $dest_abs/ == "$src_abs"/* ]]; then
+		echo "stage-firmware: DEST $DEST and source $src overlap (DEST is wiped); use another DEST" >&2
+		exit 2
+	fi
+done
 DOHA=lib/firmware/qcom/sm6125/motorola/doha
 missing=0
 rm -rf "$DEST"
@@ -229,13 +242,18 @@ keep() {
 	esac
 }
 DOHA_REL=qcom/sm6125/motorola/doha
-tail -n +2 "$STAGE/MANIFEST.tsv" | while IFS=$'\t' read -r _ _ rel src _; do
+while IFS=$'\t' read -r _ _ rel src _; do
 	keep "$rel" || continue
+	# the path comes from extract.sh's table: no "..", no absolute path
+	case $rel in
+	/*|..|../*|*/..|*/../*|*[[:cntrl:]]*) miss "unsafe path in $STAGE/MANIFEST.tsv: $rel"; continue ;;
+	esac
+	[ -f "$STAGE/$rel" ] || { miss "$rel (listed in $STAGE/MANIFEST.tsv, no file)"; continue; }
 	mkdir -p "$DEST/lib/firmware/$(dirname "$rel")"
 	install -m 0644 "$STAGE/$rel" "$DEST/lib/firmware/$rel"
 	printf '%9s  %s  /%s  <- %s\n' "$(stat -c %s "$DEST/lib/firmware/$rel")" \
 		"$(sha256sum < "$DEST/lib/firmware/$rel" | cut -c1-16)" "lib/firmware/$rel" "$src" >> "$DEST/MANIFEST"
-done
+done < <(tail -n +2 "$STAGE/MANIFEST.tsv")
 
 # what the image set needs, whatever extract.sh found
 need_file() { [ -s "$DEST/lib/firmware/$1" ] || miss "$1 (extract.sh staging dir)"; }
@@ -338,6 +356,10 @@ ftops=lib
 files=$(cd "$DEST" && find $tops -type f | wc -l)
 bytes=$(cd "$DEST" && find $tops -type f -printf '%s\n' | awk '{s += $1} END {print s + 0}')
 echo "stage-firmware: $files files, $bytes bytes in $DEST (manifest: $DEST/MANIFEST)"
+if [ "$files" -eq 0 ]; then
+	echo "stage-firmware: nothing staged (0 files); not a success even with FW_ALLOW_MISSING=1" >&2
+	exit 1
+fi
 if [ "$missing" -gt 0 ] && [ "$FW_ALLOW_MISSING" != 1 ]; then
 	echo "stage-firmware: $missing item(s) missing; set FW_ALLOW_MISSING=1 to build without them" >&2
 	exit 1

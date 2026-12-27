@@ -1,0 +1,17 @@
+// Camera2 + MediaRecorder test recorder for #238 (long video recording).
+// Plain framework APIs only. Not part of any product yet: add
+// "DohaVideoRecorder" to PRODUCT_PACKAGES of a test build to include it.
+android_app {
+    name: "DohaVideoRecorder",
+    srcs: ["src/**/*.java"],
+    manifest: "AndroidManifest.xml",
+    sdk_version: "current",
+    platform_apis: false,
+    privileged: false,
+    optimize: {
+        enabled: false,
+    },
+    dex_preopt: {
+        enabled: false,
+    },
+}

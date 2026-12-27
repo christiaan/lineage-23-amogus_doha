@@ -1,0 +1,6 @@
+# The FPC fingerprint HAL reads ro.bootimage.build.fingerprint at start
+# (build_bootimage_prop, an AOSP system_restricted_prop). The read is
+# denied twice per start and the HAL works regardless (docs/clean-room/
+# fingerprint-fpc.md), so the denial is only silenced: no allow rule, as the
+# property is not needed for function (#231, SELINUX-ENFORCING.md row 18).
+dontaudit hal_fingerprint_default build_bootimage_prop:file read;

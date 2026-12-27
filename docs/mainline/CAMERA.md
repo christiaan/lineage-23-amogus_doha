@@ -15,7 +15,7 @@ in a file), **guess** (inference). Effort scale as in ANDROID-USERSPACE.md
 section 9: S <= 2 days, M ~ 1 week, L several weeks, XL months.
 
 Trees read: downstream `~/android/doha-kernel` (4.14 lts), mainline
-`~/android/doha-mainline-kernel` (7.4-rc5, 2026-12-13), LineageOS
+`~/android/doha-mainline-kernel` (v7.4, 2026-12-20), LineageOS
 `~/android/doha-24.0` (`out/target/product/amogus_doha/vendor/...`).
 
 ## 1. Summary
@@ -184,7 +184,7 @@ crop rectangles, frame sync events). It works on the phone (sections 3.7 and 3.8
 The claim of 3.2 holds (source): the CSIPHY lane settings, the CSID, ISPIF
 and VFE register offsets, the lane numbering and the VBIF settings of
 SM6125 are those of SDM660. The claim that "mainline already supports" it
-does not: in 7.4-rc5 the SDM660 code path can't stream, because
+does not: in v7.4 the SDM660 code path can't stream, because
 `camss_probe()` doesn't allocate the ISPIF for `CAMSS_660` and the CSIPHY
 clock mux isn't mapped. Patch 0151 fixes both.
 
@@ -414,7 +414,10 @@ with more hardware access).
 
 Sources (web, secondary): FOSDEM 2026 libcamera softISP slides
 (https://fosdem.org/2026/events/attachments/TKSK3G-libcamera-softisp/slides/263009/libcamera_r0fvfbu.pdf,
-search snippet; I could not fetch the PDF) say the CPU softISP is upstream
+search snippet; the PDF itself is not fetchable: 2026-12-25 `curl` and
+WebFetch got 404 from fosdem.org and archive.fosdem.org. The talk's auto
+transcript, https://ftp.fau.de/fosdem/2026/ud2120/TKSK3G-libcamera-softisp.vtt,
+was read instead, see below) say the CPU softISP is upstream
 with AWB, AGC and gamma, and "works on all tested Qualcomm platforms",
 too heavy for low-end ARM (TI AM64x, i.MX8M); a GPU softISP is in
 development (OnePlus 6 / SDM845 listed as tested with the GPU path).
@@ -433,8 +436,25 @@ Early (Dec 2023) number: ~0.45 fps on an early build; roughly +50% from
 later debayer optimisations (https://lists.libcamera.org/pipermail/libcamera-devel/2023-December/039745.html).
 I found no current fps/CPU numbers for a mid-range phone; assume preview
 at reduced resolution (e.g. 1080p binned) is possible and full-res stills
-are slow (guess). SM6125 CPU is an 8-core Kryo 260 class (A73/A53-derived,
-guess), weaker than SDM845.
+are slow (guess). SM6125 CPU is an 8-core Kryo 260 (4 performance + 4 efficiency cores, up to
+2 GHz; Qualcomm, https://www.qualcomm.com/smartphones/products/6-series/snapdragon-665-mobile-platform),
+semi-custom Cortex-A73 (Gold) and Cortex-A53 (Silver) cores (WikiChip,
+https://en.wikichip.org/wiki/SM6125; Android Authority,
+https://www.androidauthority.com/qualcomm-snapdragon-730-665-972231/; the
+Qualcomm page itself does not name the Cortex cores), weaker than SDM845.
+Our tree agrees: `sm6125.dtsi` has eight `qcom,kryo260` cpu nodes and no
+`arm,cortex-a*` string. The device's `TARGET_CPU_VARIANT := cortex-a73`
+(`BoardConfig.mk`) is the AOSP name for the same cores.
+
+FOSDEM talk, read from its transcript (2026-12-25, #239): it gives no
+fps table. Numbers it does say: CPU softISP "six FPS" on a Raspberry Pi
+3-class board (sensor 30 fps capable), "cannot get 30 frames per second"
+with the CPU ISP on a Qualcomm Kona (SM8250) dev board, a GPU softISP "runs
+really, really fast in comparison" (no figure). Transcript is auto-generated,
+so sensor names are garbled. Nothing on A53/A73-class phones: our measured
+5-30 fps below stays the only number for SM6125. The only GPU figure found is
+a libcamera patch cover letter ("15x" debayer with CCM on, Qualcomm RB5 /
+IMX512; https://patchwork.libcamera.org/cover/25124/), not from the slides.
 
 Android HAL: libcamera ships an Android camera HAL3 adaptation layer.
 **Corrected 2026-12-17**: this section said nobody was known to run it on a
@@ -630,7 +650,7 @@ The review of PR #311 left five small points, fixed on branch `camera-239b`
 | the docs said 1436x1080 | it is 1440x1080: `halfSize()` is the 2872x2160 maximum aligned up to 2880 and halved, the same as the debayer's binning of the 2880x2160 frame |
 
 Host checks: the series applies to the pinned libcamera as `build.sh` does
-it; `test/loader-test.sh` passes. The HAL changes were not compiled.
+it; `test/loader-test.sh` passes. The HAL changes were not compiled (0040 and 0041 were later, see "Compile check" in the C4 section).
 
 **Phone checks for the next image**, besides those of 6.1.1: the HAL
 compiles and starts; `dumpsys media.camera` or a logcat of the results shows
@@ -808,6 +828,75 @@ at 5 s; `rec*-top.txt`) with the Aperture app at ~67 % and the
 `media.c2` service ~20 %. On these two recordings 6 buffers removed most of the remaining
 drops (a small sample: 3 drops against 9). The photo/video switch and reopen checks were not repeated.
 
+### 6.1.5 Long recording with playback (#238): Aperture crashes on the split-screen launch (p1222e, 2026-12-22)
+
+**Result: the long recording is not covered yet.** `video-long-238.sh` (branch
+`video-long-238`, with `video-long-238-check.py`; not on master yet) was
+run twice on the `p1222e` image (test unit), rear camera aimed at a video
+on a monitor, and both runs ended after about 30 s instead of 175 s or
+more. Logs: `~/doha/mainline/logs/p1222e-long/` (run 1, script output only) and
+`p1222e-long2/` (run 2 script output; its `logcat-all.txt` and
+`clips/Camera/` cover both runs, run 1's `am_crash` is at line 2949).
+
+- **Cause** (measured, both runs the same): starting the player in
+  split-screen (`WINMODE=4`) puts Aperture's `CameraLauncher` through
+  `STOP_ACTIVITY_ITEM`; CameraService logs "Stop camera streaming", and
+  about 0.2 s after the stop (no resume in between) Aperture (CameraX, a
+  kotlinx coroutine) crashes with
+  `java.lang.IllegalArgumentException: Trying to rebind camera while camera is not in IDLE state`
+  (`am_crash`, `org.lineageos.aperture`). Run 1: clip started 10:57:04,
+  `am_crash` at 10:57:35.515. Run 2: clip started 11:00:45, `am_crash`
+  at 11:01:16.677. The recording stops with the app, so each clip is
+  only the 30 s before the crash. This is an Aperture/CameraX lifecycle
+  fault, not a camera HAL or kernel fault: the camera streamed normally
+  until the stop.
+- **Run 1 had a second problem**: the LineageOS setup wizard was never
+  finished after the image's wipe and came to the front, so Aperture
+  was no longer on top at all. Before run 2 `device_provisioned=1`,
+  `user_setup_complete=1` were set and `org.lineageos.setupwizard`
+  disabled. The test scripts must do that after every wipe.
+- **The partial clips** (`p1222e-long2/clips/Camera/`, checked with
+  `video-long-238-check.py mp4`, 1920x1080, ~46 MB each):
+
+  | clip | frames | duration | avg fps | median interval | max gap | drops > 50 ms |
+  |---|---|---|---|---|---|---|
+  | 2026-12-22-10-57-04-179.mp4 (run 1) | 617 | 29.99 s | 20.57 | 33.5 ms | 100.3 ms | 281 |
+  | 2026-12-22-11-00-45-490.mp4 (run 2) | 620 | 29.96 s | 20.70 | 33.5 ms | 100.0 ms | 278 |
+
+  No gap over 120 ms (no ~1 s CAMSS jump, 6.1.4), but the frame timing
+  is worse than the 29.3 fps of `p1221u-long`: 20.6 fps on average with
+  280 single drops in 30 s, jitter 50 % of the median (limit 35 %).
+  Both runs agree. Cause not found yet: the scene (a monitor), the
+  parallel player decoding at the same time, and the first 30 s of a
+  recording are all different from the earlier test. A run without the
+  player would tell.
+- **Next steps**: (1) run `video-long-238.sh` with `WINMODE=1`
+  (fullscreen player after the recording, or no parallel player) to
+  see whether the 175 s clip holds without the stop/resume; (2) if the
+  playback must run in parallel, try `WINMODE=5` (freeform), which
+  might keep Aperture resumed, or record with something that is not
+  CameraX (a small camera2 `MediaRecorder` test app);
+  (3) put the setup-wizard completion into the test scripts' post-wipe
+  step; (4) repeat the frame-timing check on a long clip.
+- **Redesign (backlog 229)**: `video-long-238.sh` now records solo, 180 s,
+  with no player and no windowing mode (the `WINMODE` variable is gone).
+  It finishes the setup wizard first, checks every 3 s that the Aperture
+  pid is unchanged and `dumpsys media.camera` lists Aperture as a client
+  (first miss = FAIL with `t+N s`), stops, pulls the clip and runs
+  `video-long-238-check.py mp4`. Selftest (fake adb): pass, Aperture dies,
+  no camera client, short clip, rear camera not loaded (SKIP). Not run on
+  the phone yet; the `dumpsys media.camera` client line is matched by
+  package name only, its exact format is unconfirmed.
+- **Options (backlog, #238)**: `--no-player` stays the default; `--player`
+  brings the split-screen decode back (`WINMODE=1|4|5`, only with
+  `--player`; default 4, run 2 of p1222e used 4 and crashed Aperture).
+  Every run also sets `device_provisioning_mobile_data 0` and `svc data
+  disable` right after the wizard flags, because `device_provisioned=1`
+  alone does not stop provisioning mobile data. `video-long-238.sh clip
+  <file.mp4> [min-s]` prints an ffprobe frame-timing summary for any clip
+  (median and max gap, jitter against the 35 % limit, duration, PASS/FAIL;
+  the same summary follows the pulled clip in a run).
+
 ### 6.2 Sources of the HAL
 
 - https://github.com/raspberry-vanilla/android_external_libcamera, branch
@@ -897,14 +986,27 @@ Qualcomm, (3) CPU softISP speed on 8x A53/A73-class cores, (4) PMI632
 flash and the shared PHY mux are small items that are easy to forget.
 
 ## 9. Open questions / not checked
-- XT2019-2 / other SKU sensors (no unit).
-- Exact I2C addresses and chip IDs for slots 0, 2, 3 (need blob strings or
-  an ioctl trace on the real device; not done, phone untouched).
-- Whether the DW9767 works with dw9768.c.
-- SM6125 CPU class and softISP fps (no measurement; guess only).
-- Venus firmware version on the device vs mainline `min_fw`.
-- Web evidence is secondary (blogs, search snippets); the FOSDEM PDF could
-  not be fetched.
+- XT2019-2 / other SKU sensors (no unit). Still open: section 2 (line 43)
+  says it can't be derived from the DT.
+- ~~Exact I2C addresses and chip IDs for slots 0, 2, 3~~: slot 0 is
+  answered. Rear main S5KGM1 is at 0x10 on `cci_i2c0` (DT, line 1039) and
+  its chip ID is 0x08d1 at the first try (lines 1143, 1223). Still open:
+  slots 2 (S5K5E9) and 3 (OV16885), addresses and chip IDs (REAR-CAMERAS.md
+  line 30 says unknown).
+- Whether the DW9767 works with dw9768.c. Still open: the C4 driver leaves
+  the actuator out (line 1094), so nothing has been tried. Fixed focus.
+- SM6125 CPU class and softISP fps: fps is now measured, the CPU class is
+  not. Front 5.5 MP gave 15-30 fps (line 1229); rear 12 MP started at
+  30 fps, then 5-10 fps, CPU bound (line 1229, 1270); 1080p video through
+  the hardware encoder gave 19.4 fps (line 1270). The CPU class is sourced
+  now: Kryo 260, semi-custom A73 + A53 (line 435).
+- ~~Venus firmware version on the device vs mainline `min_fw`~~: answered.
+  The stock firmware is VIDEO.VE.5.4 (`media_codecs_c2.xml` line 6). The
+  qcm2290 entry's `min_fw` 6.0.55 would reject it, so the sc7180 fallback
+  (venus-5.4 family) is used instead (VIDEO.md lines 20-25).
+- Web evidence is secondary (blogs, search snippets); the FOSDEM PDF is
+  gone (404 on 2026-12-25), so the talk's transcript was used instead (line
+  414). Settled in #239: no slide numbers can be cited.
 
 ## Flash LED (#253), first phone test 2026-12-20
 
@@ -965,15 +1067,16 @@ front camera's. Built; first phone test below ("First phone test"). Kernel branc
 | Patch | What |
 |---|---|
 | 0195 | binding `samsung,s5kgm1` (the S5K2X5's, renamed) |
-| 0196 | `s5kgm1-regs.h`: init (639 writes) and 4000x3000 mode (342) tables, **PRIVATE** like 0158 (`docs/PUBLIC-SYNC.md`); the OTP write 0x0a02 is left out, the 3000 us wait after the soft reset (0x6010) kept |
+| 0196 | `s5kgm1-regs.h`: init (639 writes) and 4000x3000 mode (342) tables, **private like 0158 and not in this repository**; the OTP write 0x0a02 is left out, the 3000 us wait after the soft reset (0x6010) kept |
 | 0197 | `s5kgm1.c` (`CONFIG_VIDEO_S5KGM1=m`): chip ID 0x08d1, one mode 4000x3000 RAW10 4 lanes, exposure, analogue gain, vblank, hblank, pixel rate, link frequency, test pattern, pixel array and crop rectangles |
 | 0198 | `motorola-doha-camera.ko rear=1`: enables the rear sensor node and its CAMSS endpoint |
 | 0199 | DT: sensor on `cci_i2c0` at 0x10, MCLK0 (gpio 34), reset gpio 48, CSIPHY 0; the shared supplies renamed |
 
 Build: `ANDROID=1 KOUT=~/android/doha-mainline-kernel-out-347
 mainline/build.sh config` then `kernel` (out dir copied from
-`out-qg`, config made on the branch); no warnings with `W=1` in the new or
-changed files, `checkpatch` clean apart from the MAINTAINERS note,
+`out-qg`, config made on the branch); no warnings in the build log (the
+`kernel` step ran at the default warning level: `build.sh` did not pass `W=1`
+to make until #87's fix, so "W=1 clean" was not checked for these files), `checkpatch` clean apart from the MAINTAINERS note,
 `dt_binding_check` of the binding clean, `dtbs_check` of the doha DTB
 shows nothing about the camera nodes (only the known audio, APR and
 dtbo-sink complaints). The `doha-dtschema:2026.9` image was gone and was
@@ -1217,6 +1320,337 @@ Aperture driven by `am start -a android.media.action.STILL_IMAGE_CAMERA` and tap
 - Returned with `doha_return.sh p347c-done`: LineageOS 24.0 up, no SIM, data
   off, no MOBILE network, only a link-local rmnet address.
 
+### C4 second rear mode: 1920x1080 at 60 fps (#347, p347f, 2026-12-21)
+
+**Built; tested on the phone 2026-12-21 (p347f, see "Phone result" below).** Capture 2 (`camera-raw-rear.md`, private)
+found a second stock mode, "mode B", used by the stock camera for all 60 fps
+video: 1920x1080 RAW10, with its own line length, frame length and binning
+(mode A is 4000x3000). Its window is the
+centre 3840x2160 of mode A's 4000x3000 window (both in units of the 2x2
+binned quad Bayer array), scaled down by two each way.
+
+Kernel branch `rear-1080-347` (off `qg-level-302`), two patches after 0201
+(0202/0203 are taken by the open QG and lights branches; 0196/0197 are not
+amended, as they were tested in that form):
+
+| Patch | What |
+|---|---|
+| 0204 | `s5kgm1-regs.h`: mode B's register list (342 writes, same PLL entries as mode A), **private like 0196 and not in this repository**; adds mode B's line/frame length macros (`S5KGM1_1920X1080_HTS/VTS`) |
+| 0205 | `s5kgm1.c`: a mode table (size, line and frame length, crop rectangle, register list), `set_fmt` takes the nearest mode (`v4l2_find_nearest_size`), `enum_frame_size` lists both, `V4L2_SEL_TGT_CROP` is the mode's crop, hblank, vblank and exposure ranges follow the mode; renames mode A's macros to `S5KGM1_4000X3000_HTS/VTS` (that hunk is in `s5kgm1-regs.h`, so it's left out here) |
+| 0206 | review fixes (see below) |
+
+**Review fixes (PR #357 review, branch `s5kgm1-fixes-347`, kernel branch of
+the same name off `rear-1080-347`, 2026-12-21; build only, not run on the
+phone):** 0206 is a separate driver commit (0205 was already tested as p347f,
+so it is kept as it was except for the macro rename). In `set_fmt` the mode
+is still stored before the control updates (vblank's handler reads it) but is
+restored when an update fails, and the controls are only touched when the mode
+changes, so a user-set lower frame rate survives a repeated `set_fmt`. The
+control handler's lock is the subdev state lock (`state_lock` is set from it
+in probe), which the `__v4l2_ctrl_*` calls rely on. The macro rename moved
+from 0204 into 0205: at the old 0204 the tree did not build
+(`S5KGM1_HTS` undeclared; checked at the old commit and the new one).
+`camera-phone.sh` now accepts only the sizes the driver lists (rear 4000x3000
+and 1920x1080, front 2880x2160). Out dir `doha-mainline-kernel-out-347d`
+(reflink copy of 347c, `build.sh config` on the branch): Image and modules
+build, `CONFIG_VIDEO_S5KGM1=m`. A phone run of p347f's steps on this build is
+still to do.
+
+Numbers (derived, not measured):
+
+- **Pixel rate 482 MHz in both modes.** The PLL registers (0x0300..0x0312)
+  are identical in the two lists, so the pixel clock is too:
+  482 MHz / (5024 x 3196) = 30.02 fps (mode A, measured 29.95),
+  482 MHz / (2512 x 3194) = 60.07 fps (mode B; the stock app asked for 60).
+- **Link frequency 600 MHz in both modes.** The capture's CSIPHY setup is
+  identical in all runs (4 lanes, settle count 14, lane mask 0x1f), so the
+  lane rate is the same 1200 Mbit/s. A mode B line, 1920 x 10 bit / 4 lanes
+  every 2512 / 482 MHz = 5.21 us, needs 921 Mbit/s per lane (mode A: 959).
+- **Blanking and exposure per mode:** hblank 1024 (A) / 592 (B), read
+  only; vblank minimum = stock frame length - height (196 / 2114), so the
+  stock rates are the maximum; exposure 8 .. VTS - 8 (3188 / 3186 at the
+  default VTS), default 1000 lines.
+- **Crop rectangle** in pixels of the 8032x6032 array: A (16, 16)
+  8000x6000, B (176, 856) 7680x4320. `CROP_DEFAULT` and `CROP_BOUNDS` stay
+  mode A's window.
+
+Build: `ANDROID=1 KOUT=~/android/doha-mainline-kernel-out-347c
+mainline/build.sh config` then `kernel` (out dir a reflink copy of
+`out-302l`, config made on the branch): no doha or camera module warnings,
+`CONFIG_VIDEO_S5KGM1=m`, `CONFIG_NVMEM_SPMI_SDAM=m` (not `=y`).
+`checkpatch --strict`: only the usual signature notes. Image
+`~/doha/mainline/android/p347f-t2400-enforcing-adbkey` (timer 2400 s,
+`ADB_KEY`, enforcing).
+
+**What libcamera picks** (read in the patched source, not run):
+
+- The simple pipeline makes one configuration per sensor size and picks the
+  smallest capture size whose **software ISP output** can hold the largest
+  processed stream (`SimpleCameraConfiguration::validate()`). The CPU
+  debayer keeps a 2-pixel border on each side of the width
+  (`DebayerCpu::sizes()`: 4000 -> 3992), so mode B gives at most
+  1916x1080. A processed 1920x1080 stream (`cam -s width=1920,height=1080`)
+  therefore still runs on mode A; 1916x1080 or smaller with a 16:9 or wider
+  shape runs on mode B; a raw stream (`role=raw`) of 1920x1080 runs on mode B.
+- **The Android HAL never asks for mode B.** Patches 0012/0022 make every
+  NV12/JPEG stream from one libcamera stream: the full size (3992x3000)
+  unless a video above half the sensor size (2000x1500) wants a 1:1 crop.
+  Aperture's 1080p video (preview plus 1920x1080 video) is under that, so the
+  source is 3992x3000, binned per request: mode A, as in p347c (19.4 fps).
+  Photos use mode A as before.
+- **No 60 fps for Android apps:** `camera_capabilities.cpp` caps every
+  stream's minimum frame duration at 30 fps, patch 0024 keeps the AE target
+  ranges at or under 30, and the frame duration limits come from the default
+  mode. Aperture would therefore not offer 1080p60. Using mode B from Android
+  needs a HAL change (choose a 1080p source for a video-only set without a
+  photo, accept 1916 wide or crop, drop the 30 fps cap for that set); not
+  done here, as nothing on the phone shows yet that mode B streams.
+  Since done in libcamera patch 0040, see "C4 mode B from the Android HAL"
+  below.
+- No libcamera patch changes for the second mode: the sensor helper (gain,
+  black level) and the static properties are per sensor, not per mode.
+
+**Phone test** (test unit; `persist.vendor.doha.camera 0` and reboot for
+the kernel steps, as in the first phone test; `cam` is the old
+`camera-tools` build):
+
+```
+cd mainline/camera
+KOUT=~/android/doha-mainline-kernel-out-347c ./camera-host.sh push
+CAM=rear ./camera-host.sh load
+CAM=rear ./camera-host.sh cci
+CAM=rear ./camera-host.sh camss
+CAM=rear SIZE=1920x1080 ./camera-host.sh setup
+CAM=rear SIZE=1920x1080 ./camera-host.sh capture 60   # v4l2-ctl --verbose: ~60 fps, 2400 bytes per line
+CAM=rear SIZE=1920x1080 ./camera-host.sh ctrl test_pattern=2
+CAM=rear SIZE=1920x1080 ./camera-host.sh capture 5    # 8 bars of 240 pixels
+./camera-host.sh pull /tmp/rear1080 --width 1920 --height 1080 --stride <bytesperline> --rotate 270
+CAM=rear ./camera-host.sh setup; CAM=rear ./camera-host.sh capture 30   # mode A still 30 fps
+```
+
+Then through libcamera (`persist.vendor.doha.camera.rear 1`, reboot):
+`cam -c <rear path> -s role=raw,width=1920,height=1080 --capture=120`
+(sensor rate; the AGC may lengthen frames in a dim room, so in daylight),
+`cam -c <rear path> -s width=1916,height=1080 --capture=120` (processed,
+mode B), and `-s width=1920,height=1080` (expected: mode A, as above).
+Aperture 1080p video (30 fps): expect no change from p347c (HAL log
+`Input 4000x3000-GRBG-10-CSI2P`, ~19 fps in the mp4), photo and the
+photo/video switch still working, and no 60 fps choice.
+
+**Phone result (p347f, 2026-12-21, test unit, logs `~/doha/mainline/logs/p347f/`).**
+Mode B works, one unit. Mode A is unchanged.
+
+- **Kernel path, mode B** (`SIZE=1920x1080`): v4l2-ctl 60 frames, steady
+  delta 16.64 ms = **60.1 fps**, bytesperline **2400**, 2592000 bytes per
+  frame; hblank 592 (read only), vblank min 2114, exposure max 3186, as
+  derived. Test pattern 2: 8 bars of 240 pixels in the expected order (white,
+  yellow, cyan, green, magenta, red, blue, black). A live 1920x1080 frame was
+  pulled and debayered (`rear1080-small.png`, not inspected).
+- **Mode A afterwards:** 4000x3000, bytesperline 5000, **30.02 fps**; a
+  4000x3000 frame pulled. No module warnings or errors in dmesg.
+- **libcamera** (old `camera-tools` `cam`, no patch 0037, so no sensor helper
+  and uncalibrated softISP tuning; mode selection comes from the pipeline
+  handler, which 0037 does not touch, so the result holds): `role=raw
+  1920x1080` ran on mode B at **60 fps** (59.7-62 in the first frames, 60.07
+  steady, 120 frames). Processed `1916x1080` ran on mode B (sensor format
+  1920x1080 in the link setup; 30 fps for the first frames, median 15 fps:
+  dim room, longer exposures, and the CPU debayer). Processed `1920x1080`
+  ran on **mode A** (log: "Sensor format 1920x1080 not supported for this
+  pipeline", links 4000x3000), 30 fps. All as predicted above.
+- **Aperture regression** (the image's own libcamera, rear=1): photo saved
+  (2000x1500 JPEG), 1080p video saved (1920x1080 track, 151 frames in 7.5 s =
+  **20 fps**, as p347c), HAL log `Input 4000x3000-GRBG-10-CSI2P`, stream
+  3992x3000 NV12, so mode A; no avc denials from the camera. No 60 fps choice,
+  as expected.
+- Needed on this image: `persist.vendor.doha.camera 0` for the kernel steps
+  leaves `/data/vendor/doha_camera/loading` behind (the module loading by
+  `camera-host.sh`), after which `doha-camera` refuses to load ("the last
+  attempt hung or failed"); remove that file before restarting for the
+  libcamera test. `cam` also needed `/vendor/lib64/egl` in `LD_LIBRARY_PATH`
+  and the `out/` IPA module and tuning (`env.sh` in the log folder).
+- Ended with `doha_return.sh p347f-done`: LineageOS booted, no SIM, no mobile
+  network and no rmnet address.
+
+#### C4 mode B from the Android HAL (#347, libcamera patch 0040, 2026-12-21)
+
+**Written, not built or run** (desk work; the container was busy). Both
+changed HAL files pass a host `g++ -std=c++20 -fsyntax-only -Wall -Wextra`
+with the Android.bp flags and include dirs on the patched tree; no Soong
+build, no link.
+
+Where the HAL chose the sensor mode and the cap (patched source):
+
+- **Size:** `CameraDevice::configureStreams()` (patches 0012/0022) gives
+  libcamera one NV12 stream for all processed streams: `maxSize()`
+  (3992x3000) unless a large video wants a 1:1 crop. The simple pipeline
+  then takes the smallest sensor mode whose processed output holds that
+  size (`SimpleCameraConfiguration::validate()`), so always mode A.
+- **Frame rate:** `CameraCapabilities::initializeStreamConfigurations()`
+  configures each size and reads `FrameDurationLimits` (the softISP IPA's
+  libipa AGC reports the sensor mode's frame length range; before patch
+  0041 always the init-time mode's, see below), then caps every
+  size's minimum frame duration at 30 fps (upstream, from the IPU3
+  Chromebooks). `AE_AVAILABLE_TARGET_FPS_RANGES` is `{min, max}, {max,
+  max}` with max the rate of the largest YUV size: 30. (The earlier note
+  "the frame duration limits come from the default mode" was imprecise:
+  they come from the mode each probed size lands on, and the 30 fps cap
+  hides the difference.)
+
+Patch 0040 (`android: video from a faster sensor mode, 60 fps for 1080p`):
+
+- `initializeFastSource()`: at HAL start, list the sensor modes (the raw
+  stream's sizes: 1920x1080 and 4000x3000), configure an NV12 stream at
+  the full size and read its shortest frame, then for each smaller mode
+  try NV12 sizes from the mode's own size down by up to 16 pixels (the
+  ISP's border, which libcamera doesn't report) and keep the first whose
+  shortest frame is under 90 % of the full size's. For the S5KGM1 that
+  should be **1916x1080 at 16.64 ms**, rounded to 16666666 ns (60 fps).
+  A camera with one mode (the front S5K2X5) gets nothing, so it is
+  unchanged.
+- `configureStreams()`: a stream set **without a JPEG stream** whose NV12
+  streams all fit the mode (each at most 1920x1080 **and within 2% of its
+  16:9 aspect ratio**) gets the 1916x1080 source (`fitsFastSource()`); the
+  HAL scales each stream from it (1920x1080 up by 4 pixels of width). A
+  4:3 stream such as a 1440x1080 preview would be cropped from the 16:9
+  view and lose field of view, so any such stream keeps the whole set on
+  the full size source (review fix). Sets with a photo, or with a stream
+  above 1920x1080 (Aperture's 1600x1200 preview), keep it too.
+- Static metadata: every 16:9 YUV and IMPLEMENTATION_DEFINED size up to
+  1920x1080 advertises 16666666 ns as its minimum frame duration; JPEG
+  sizes keep 33333333. `AE_AVAILABLE_TARGET_FPS_RANGES` gets `[60, 60]`
+  after the two existing ranges, which the request templates read, so
+  preview, still and video templates stay at [15, 30] and [30, 30].
+- Requests: unchanged. `[60, 60]` becomes `FrameDurationLimits`
+  16666..16666 us, which the AGC clamps to the configured mode, so a 60
+  fps request on mode A still runs at 30. On mode B without an app range
+  of 60 (template [15, 30] or [30, 30]) the sensor runs at 30 fps.
+
+**Compile check of the HAL with patches 0001-0041 (0042 below) (item 134, 2026-12-22).**
+The series applies to the pinned libcamera (`5ca8580d`) with `git apply`
+as `build.sh` does, and libcamera's own meson build compiles the files
+that 0040 and 0041 change. Host, not the Android toolchain: Ubuntu 24.04
+container, gcc 13.3, meson 1.3.2, with libcamera's own Android headers
+(`android_platform=generic`, so nothing was mounted from the AOSP tree).
+Packages: `meson ninja-build g++ pkg-config python3-yaml python3-ply
+python3-jinja2 libyaml-dev libgnutls28-dev openssl libyuv-dev libjpeg-dev
+libexif-dev libevent-dev libdrm-dev libudev-dev`. Steps: copy the pinned
+tree (`git archive`) to a scratch dir, apply the 41 patches, then in the
+container `meson setup ../b -Dandroid=enabled -Dpipelines=simple
+-Dipas=softisp -Dcam=disabled -Dqcam=disabled -Dgstreamer=disabled
+-Dlc-compliance=disabled -Dtest=false -Ddocumentation=disabled` and `ninja
+<object>` for `camera_capabilities.cpp.o`, `camera_device.cpp.o`
+(`src/android/libcamera-hal.so.p/`), `softisp.cpp.o`
+(`src/ipa/softisp/ipa_softisp.so.p/`) and `pipeline_simple_simple.cpp.o`
+(`src/libcamera/libcamera.so.0.8.0.p/`).
+Result: **all four objects compile, no error, no warning.** Not linked,
+not run, and not the clang/Soong build. One scratch-only workaround, not
+in the branch: the pin's meson `formats_h` target passes two
+`drm_fourcc.h` files but its `gen-formats.py` takes one, so the scratch
+copy appended `include/linux/local/linux/drm_fourcc.h` to the upstream one
+and dropped the second argument. That mismatch is in the pinned tree, not
+in 0040 or 0041.
+Fixed since by patch 0042, a backport of upstream libcamera `fc7ee8f1`
+(`gen-formats.py` takes several fourcc headers): the pin has the split
+headers (`cc00c969`) but lacks that commit, and both headers are needed
+(35 formats only in the upstream one, 21 Bayer/MJPEG only in
+`include/linux/local`). With 0001-0042 on a clean `git archive` of the pin,
+same container and commands, no workaround: the four objects build, no
+warning.
+
+**Phone test** (test unit, rear=1; image with 0040):
+
+1. HAL start, `logcat -s libcamera`: one Info line for the rear camera,
+   `Streams up to 1920x1080 from 1916x1080 of a faster sensor mode,
+   16666666 ns per frame`; none for the front camera. No `Camera
+   configuration adjusted` or configure errors; provider start time
+   roughly as before (the probe adds about 5 configures for the rear
+   camera, none for the front).
+2. `dumpsys media.camera`, rear camera: `aeAvailableTargetFpsRanges`
+   `[15 30] [30 30] [60 60]`; `availableMinFrameDurations` 16666666 for
+   0x22/0x23 at 1920x1080 and smaller, 33333333 for 0x21 (JPEG) and for
+   sizes above 1920x1080. Front camera: no `[60 60]`.
+3. Aperture video, 1080p, **60 fps** (the frame rate choice should now be
+   offered): HAL log `Stream #...` sizes all at most 1920x1080, `2 streams
+   from 1916x1080` (or 1 stream), `Input 1920x1080-GRBG-10-CSI2P stride
+   2400`; CameraX's `aeTargetFpsRange=[60, 60]`. Pull the mp4 and count
+   frames / duration (`ffprobe -count_frames`): the goal is ~60 fps; with
+   the CPU debayer it may stop lower (p347f: processed 1916x1080 ran at
+   15-30 fps in a dim room), so repeat in daylight and once with
+   `persist.vendor.doha.camera.gpu_isp 1`. Note the provider's CPU load.
+4. Aperture video 1080p 30 fps: record which source the HAL picks (with
+   Aperture's 1600x1200 preview it stays `from 3992x3000`, ~20 fps as in
+   p347f; a 16:9 preview of at most 1920x1080 gives `from 1916x1080` at
+   30 fps) and the mp4 rate.
+5. Photos unchanged: Aperture photo `2 streams from 3992x3000`, `Input
+   4000x3000-GRBG-10-CSI2P`, a 2000x1500 JPEG; a photo taken during a
+   60 fps recording (if Aperture offers it) must not fail: a set with a
+   JPEG stream uses the full size source, at 30 fps.
+6. Photo/video switch, front camera photo and video, torch: as before.
+
+Steps 1-3 and the file timing are scripted: `mainline/android/camera-video-check.sh
+<run> [seconds]` (checks the HAL line and the `[60 60]` range, drives
+Aperture by label from `uiautomator dump` (no tap position anywhere: a
+missing label aborts with a screencap; it taps the VIDEO tab, opens
+Aperture's secondary top bar with "Pro settings", cycles the
+frame-rate button to "60 FPS", and starts and stops with the shutter, each
+step checked on the next dump); it refuses to run unless
+`persist.vendor.doha.camera.rear` is 1 (set it, then `test-boot.sh restart`).
+**Aperture's fps control (source read 2026-12-22, #347):** the button
+(`videoFrameRateButton`, text "AUTO FPS" or "<n> FPS") sits in the secondary
+top bar, which every mode switch collapses; only "Pro settings" reopens it,
+so p1222e's "no fps label" was a closed bar, not a missing control. It is
+visible in VIDEO mode only and enabled only when the camera is idle (not
+still opening) and the selected quality offers more than one fixed rate: `Camera.supportedFrameRateRanges` (the AE target
+ranges) keeps only ranges with min == max and maps them to 24/30/60/120
+(per-quality overlays can add or remove). Our rear HAL's `15-30 30-30 60-60`
+gives 30 and 60, so 60 fps is reachable from the UI on the rear camera; the
+front one (`15-30 30-30`) has one rate and a disabled button. Each tap moves
+to the next supported rate in sorted order, so from AUTO the first tap gives
+30, then 60, then 30 again: AUTO never comes back through the button (stored
+in the `video_framerate` preference); quality is a
+separate button (SD/HD/FHD/QHD/UHD from CameraX). Not yet run on the phone.
+
+p1222d-cam, -cam2 and -cam3 failed because the dumpsys range is printed as
+flat numbers (`[15 30 30 30 ]` / `[60 60 ]`, not `[60 60]`) and because the
+labels are upper case ("VIDEO", so the tab was never tapped and the shutter
+took photos); both are fixed with fixtures in
+`mainline/android/tests/fixtures/camera-video/`; it times the mp4 with
+`mainline/camera/mp4stts.py` and lists the provider's CPU from `top`).
+Steps 4-6 are still by hand.
+
+Driver follow-up from the 0206 review: patch 0221 (was 0214, renumbered: nfc-hal-235 uses 0214) restores the old mode's
+hblank/vblank/exposure ranges when `set_fmt` fails halfway
+(`s5kgm1_update_controls(old_mode)`, error ignored). Written, not built.
+
+Risks: 60 fps output depends on the softISP keeping up at 1916x1080
+(untested at that rate); `[60, 60]` caps the exposure at 16.6 ms, so dim
+scenes get more gain and noise; mode B's view is the centre 3840x2160 of
+mode A's binned 4000x3000, so 1080p video on mode B is ~4 % narrower than
+before; `SENSOR_ROLLING_SHUTTER_SKEW` stays the fixed 33.3 ms, longer than
+a 16.7 ms frame (the spec wants it shorter than the frame duration, which
+CTS may flag); the 16-pixel border search is a heuristic tied to how the
+simple pipeline picks modes.
+
+**p347g (0040 alone): no fast mode found.** The HAL's probe ran (logcat:
+configures 3992x3000, then 1920x1080 down to 1904x1064; from 1912x1080 on
+the input was `1920x1080-GRBG-10-CSI2P`, so mode B), but logged no `Streams
+up to` line, and `aeAvailableTargetFpsRanges` stayed `[15 30 30 30]`. Cause:
+the softISP IPA took the sensor's `IPACameraSensorInfo` only at `init()` (mode
+A) and kept it for every `configure()`, so its AGC reported mode A's
+`FrameDurationLimits` (and exposure range, line duration, and the LSC window
+from its crop) on mode B too. The 16-pixel border search was fine.
+
+**Patch 0041** (`libcamera: software_isp: the IPA learns each configuration's
+sensor mode`): `IPAConfigInfo` in `softisp.mojom` gains `sensorInfo`, the
+simple pipeline fills it with the configured mode's info, and
+`IPASoftIsp::configure()` stores it in the context before the algorithms
+configure. The four generated files in `meson_generated/` (softisp IPA
+interface, serializer, proxy) are regenerated with the tree's own
+`utils/codegen/ipc` (`parser.py`, then `generate.py generate -g libcamera
+--libcamera_generate_{header,serializer,proxy_h,proxy_cpp}`; needs `ply` and
+`jinja2`, e.g. in a venv). Run on the unchanged mojom, that gives the shipped
+files byte for byte.
+
 ## Torch through the camera HAL (#253), 2026-12-20
 
 Approach: libcamera patch 0038 (the stock Android path, no new HAL): the rear
@@ -1413,3 +1847,530 @@ alone did not show it) and tapped with `input tap` on its position.
   uses the FlashlightRepository, as noted above).
 - Returned with `doha_return.sh p253k-done`; LineageOS 24.0 up, no SIM, no MOBILE
   network, no rmnet address except a link-local fe80.
+
+#### C4 stable camera ids (#347, libcamera patch 0039, image p347e)
+
+The HAL's `cameraAdded()` used to give ids in the order libcamera added the
+cameras (p253k: 0 = back, p347c: 0 = front). Patch 0039 holds the internal
+cameras back until `init()` has returned from `CameraManager::start()`, then
+gives ids by `properties::Location`: Back, Front, others (by libcamera id).
+Hotplugged cameras later get the next free id.
+
+- **The ids are dense, not "front = 1"**: the AIDL provider
+  (`LibcameraProvider::initialize`) lists ids 0 .. `numCameras()` - 1 and
+  `LibcameraDevice` rejects a bigger id, so a front-only HAL (`rear=0`) with
+  only id 1 would fail the provider's start. So `rear=1`: 0 = back, 1 = front;
+  `rear=0`: 0 = front. (Checked in the source, not yet on the phone.)
+- **Phone run 2026-12-21 (image p347e, test unit <test-unit>; logs
+  `~/doha/mainline/logs/p347e/`): passes.** `rear=0`: one camera, id 0
+  `Facing: Front`, no flash, pixel array 5776x4336. `rear=1`, three
+  `test-boot.sh restart` runs, identical every time: id 0 `Facing: Back`,
+  flash, 8032x6032; id 1 `Facing: Front`, no flash, 5776x4336. Aperture
+  opened through `android.media.action.STILL_IMAGE_CAMERA` connected to
+  `CONNECT device 0` (the rear) and previewed (cameraserver client list:
+  Camera ID 0, org.lineageos.aperture). Open: libcamera logs
+  `Camera '/base/soc@0/cci@5c0c000/i2c-bus@N/camera@10' not described in
+  the HAL configuration file` (HALConfig, both sensors, at HAL start; no
+  effect seen). Not run: the earlier plan's front-only Aperture photo.
+- Test plan (image `p347e-t2400-enforcing-adbkey`): 3 boots with `rear=1`:
+  `dumpsys media.camera` must list id 0 `Facing: Back` (S5KGM1, flash) and id 1
+  `Facing: Front` (S5K2X5) every time; then once `setprop
+  persist.vendor.doha.camera.rear 0` + reboot: only id 0, `Facing: Front`, and
+  Aperture opens it (front preview and photo). Camera API 1 `Camera.open()`
+  and CameraX (#239) are covered by Aperture's lens switch with `rear=1`.
+
+### Rear camera by default? Conditions and decision (#347, #239, backlog 1028, 2026-12-24)
+
+Today `persist.vendor.doha.camera.rear` unset means front only
+(`doha-camera.sh`: `REAR=1` only when the property is exactly `1`; the
+features mount in `doha-camera.rc` defaults to `features-0.xml`; `check.sh`
+expects 1 camera when unset). The reason is in "C4 libcamera support": a rear
+sensor that fails to probe holds CAMSS, and with it the working front camera.
+This section lists what flipping the default needs, what the logs show, and
+the decision. Everything is **observed on one unit** (XT2019-1, test unit).
+
+| # | Condition to flip | Met? | Evidence |
+|---|---|---|---|
+| 1 | Rear probes on N boots in a row with no failure (N = 10 fresh boots, not `restart`s of the framework) | **Not met** | Clean probes were seen on about 8 loads: p347b, p347c (p253k), p347e (3 restarts), p347f, p347g, p347i. Each time chip ID `0x08d1`, no CAMSS deferral, no camera SMMU fault. But they are mostly `test-boot.sh restart`s, not counted cold boots, and no run records the boot count. |
+| 2 | Front still streams with the rear loaded | **Met** | p347b: 12 frames, 15 fps (66.6 ms exposure, dim room), 30 fps early frames (the "Front with the rear loaded" bullet above). p347c: front photo 2872x2160. p347e: Aperture lens switch. |
+| 3 | Rear streams through libcamera and the HAL | **Met** (30 fps at 12 MP only for the first frames) | p347b `cam`: 4000x3000, 12 frames, 5-10 fps after the first three (CPU softISP). p347c: Aperture photo 2000x1500 and 1080p H.264 video at 19.4 fps. p347f/p347g kernel: mode B 1920x1080 at 60.07 fps, mode A 30.02 fps. |
+| 4 | Rear 60 fps video through the HAL (`camera-video-check.sh`) | **Not met** | Patches 0040-0042 build on the host (item 134); p347i (`check.sh` no FAIL, 2 cameras) found the fast mode; p1222e: `camera-video-check.sh` stopped at "no fps label matched" (Aperture has no frame-rate button in that run), so no recorded 60 fps clip yet. `camera-modeb-347` content has had no phone run on master's hashes (SM6125-STATUS.md camera row). Not needed for the default, but nothing proves the 60 fps path. |
+| 5 | Suspend cycles clean with both sensors loaded | **Not met** | The p1229 PR 672 result (#254 comment 20641) is GDSC nesting: 1 x `capture 5` + 10 x `capture 10`, 200 suspend cycles with 0 `camss_top_gdsc status stuck at`, 0 WARNING. It pushed `s5kgm1.ko`, but the log (`camera-1.txt`) does not say the rear was loaded (`rear=1`) for the loop, and the capture used the front. p1229-cfi (#364 comment 20740): camera row was open + preview with `check.sh` "1 device", so rear off; its 15 suspends were front only. Nothing suspends with the rear's regulators and GDSC paths in use. |
+| 6 | A failing rear probe cannot take the front down | **Not met** | Never tested with a forced failure (e.g. `insmod s5kgm1` with the wrong I2C address, or a module that returns an error): is CAMSS held in deferral and the front lost? The design answer is yes ("CAMSS waits for the sensors of all its enabled endpoints", C4 driver section). The only reassurance is the 0199 review point: the p347a front run on a fresh boot without `rear=1` streamed. Other G8 Plus variants may have a different rear sensor part or none (not checked; only one unit exists), which is the real risk for a shipped default. |
+| 7 | No extra idle power | **Not met, never measured** | No run compares idle current or `/sys/kernel/debug/pm_genpd`/regulator state of the rear's supplies with and without `rear=1`. Both sensors are loaded but idle; each should sit in power-off after probe (the driver powers down), unverified. Suspend drain on mainline is itself not measured yet (SM6125-STATUS.md "Suspend / sleep stats"). |
+| 8 | Boot time cost small | **Not met, never measured** | `doha-camera.sh` waits for the rear subdev when `REAR=1`; the one extra probe (about 5 extra HAL configures per the 0040 test plan, one more sensor power cycle) has no timing in any log. |
+| 9 | Product side effects handled | **Partly** | With rear on, `features-1.xml` declares `android.hardware.camera` and flash (needed by the torch tile, p253k works). Camera ids change: id 0 is Back (stable ids, patch 0039, p347e passes). Scripts and tests that expect 1 camera when unset (`check.sh`, `p74a`/`p1222c` fixtures, `doha-camera-selftest.sh`, `loader-test.sh`) would need new expectations. DW9767 actuator not driven (fixed focus), colour only plain (borrowed IMX708 matrix). |
+
+**Decision (orchestrator, 2026-12-24): not yet. The default stays front only.**
+Reason: conditions 1, 5, 6, 7 and 8 have no evidence at all, and a regression
+there costs the camera that works today (CAMSS held by a bad rear probe) on
+hardware variants we cannot test, for a camera whose software ISP gives
+5-19 fps. Rear-by-default also needs the test expectations above rewritten.
+Conditions 2 and 3 are met. No product change is made. Whoever flips it makes
+`REAR=1` unless the property is `0`, defaults the features mount to
+`features-1.xml`, makes `check.sh` expect 2 unless `0`, and extends
+`doha-camera-selftest.sh` (unset = rear modules loaded, `0` = front only) and
+`loader-test.sh`, in one separate commit.
+
+**Ready-to-run phone test plan** (one image with `rear=1` set, test unit; run in
+order, stop at the first failure; each step is 1 owner-free `test-boot.sh`
+session):
+1. Cold boots: `setprop persist.vendor.doha.camera.rear 1`, then 10 x
+   (`adb reboot`, wait for adb, `dmesg | grep -E 's5kgm1|s5k2x5|camss'`,
+   `dumpsys media.camera | grep -c 'Device id'` = 2, no `deferred`, no SMMU
+   fault). Records boot count; pass = 10 of 10.
+2. Both cameras stream after each of the last 3 boots: `cam -l`, then
+   `cam -c <front> --capture=30` and `cam -c <rear> --capture=30` (select by
+   the `camera@10` path, the list order changes).
+3. Suspend: `doha_cycles 200,8` (USB off, as p1229) with the rear loaded and
+   no client, then a front and a rear capture afterwards; pass = 0 `camss_top_gdsc
+   status stuck at`, 0 WARNING, `pm_genpd_summary` top GDSC `off-0`. Repeat with a
+   capture of each camera between every 20 cycles.
+4. Failure containment: `rmmod`/reboot with `s5kgm1.ko` made to fail (push a
+   module with a bad chip-ID check, or hold the rear regulator off with the
+   `regulator` debugfs), boot with `rear=1`: does the front still list and
+   stream? If CAMSS stays deferred, `doha-camera.sh` needs a fall-back (retry
+   with `rear=0` after the wait times out) before the default can flip.
+5. Idle power: screen off on a cable-free run (owner, unplugged), 30 min each
+   with `rear=0` and `rear=1`, same image; compare battery `current_now`
+   median or `dumpsys batterystats` drain, plus the rear regulators'
+   `enable_count` and `pm_genpd_summary` camss domains. Pass = difference
+   within noise (a 30 min run each, 3 repeats).
+6. Boot time: `getprop` of `ro.boottime.*` / logcat `boot_progress_enable_screen`
+   across the 10 cold boots of step 1 and 10 of `rear=0`; pass = median
+   within 1 s.
+7. 60 fps (optional, not blocking): `camera-video-check.sh` with the UI labels
+   fixed (needs a labelled fps control in Aperture), or the by-hand fps step.
+Then flip the default per the Decision paragraph.
+
+### Front camera colour check tool and p239a baseline (#239, 2026-12-22)
+
+`mainline/android/camera/chroma-check.py` (`python3 -I`, pure python; the
+host has no numpy/PIL, so ImageMagick `magick` converts the input to PPM)
+prints, for a still: overall mean RGB and chroma (BT.601 Cb/Cr offset from
+128), grey-world gains (G=1), the centre 50 % and an NxN grid (`--grid`);
+with `--chart TLx,TLy,TRx,TRy,BRx,BRy,BLx,BLy` (pixel corners of the 24
+patch area of a landscape ColorChecker) per-patch mean sRGB vs the
+reference values and deltaE2000. `--selftest` runs generated grey, tinted
+and synthetic-chart images plus published deltaE2000 test pairs. Image
+statistics only; no images are committed.
+
+Baseline on the p239a stills (2160x2872, same near-grey wall; logs
+`~/doha/mainline/logs/p239a/phone/media/`). "chroma of mean" is the chroma
+of the whole-image mean colour (a global cast); "mean chroma" is the mean
+of the per-pixel chroma magnitude (saturation; the number to compare with
+the +70 % in the #239 comment, which used a different averaging, so only
+ratios within one definition are comparable):
+
+| still | mean RGB | chroma of mean | mean chroma | grey-world R / B gain |
+|---|---|---|---|---|
+| t-gpuccm (GPU, matrix) | 123.2 126.9 128.3 | 2.39 | 5.03 | 1.030 / 0.989 |
+| t-gpuccm2 | 123.3 126.9 128.4 | 2.38 | 5.17 | 1.029 / 0.988 |
+| t-gpunoccm (GPU, no matrix) | 125.0 127.1 128.1 | 1.41 | 2.65 | 1.017 / 0.992 |
+| t-gpunoccm2 | 125.0 127.1 128.2 | 1.46 | 2.78 | 1.017 / 0.991 |
+| t-cpu (CPU, no matrix) | 123.5 125.1 124.9 | 0.81 | 2.85 | 1.013 / 1.001 |
+| gpuccm (other, darker scene) | 100.1 103.5 104.9 | 2.21 | 5.64 | 1.034 / 0.986 |
+
+The matrix roughly doubles per-pixel saturation on this scene and leaves a
+small global cast (R about 3 % low, B about 1 % high vs green); the
+no-matrix stills have a smaller cast (R 1.7 % low). The scene has no
+reference colours, so this says nothing about accuracy: still open is a
+daylight shot with a ColorChecker in frame, run with `--chart`.
+
+### Colour flashes at the start with the matrix on (#347, 2026-12-26)
+
+**Seen (owner, p1243-install, rear, CPU software ISP):** with
+`persist.vendor.doha.camera.ccm=1` photos look somewhat better, but the
+preview "flashed all sorts of colors" when it started. Not seen with the
+matrix off. The log
+(`~/doha/mainline/logs/rear-1226/colour-flash.txt`) has no white balance
+values, only `No gains curve defined`.
+
+**Cause (measured on the PC with libcamera's own code).** The white balance
+starts at gains of 1.0 for red and blue, because the tuning file has no gains
+curve (that is what the log line says). The rear camera needs about 1.25 and
+2.5 indoors. libcamera then moves only 20 % of the way per measurement, and the
+software ISP measures one frame in four, so it takes about 40 frames, in
+visible steps. All that time the picture has a green-yellow cast. The matrix
+raises saturation, so it doubles the cast. At 10 fps, 40 frames is 4 seconds.
+Every change of mode starts again at 1.0.
+
+Not the cause:
+
+- The colour temperature estimate does jump (libcamera calculates a smoothed
+  value, then doesn't use it), but our tuning files have one matrix, so the
+  matrix is always the same. Fix that upstream before adding a second matrix.
+- The tables aren't swapped halfway through a frame: `DebayerCpu::process()`
+  updates them before its threads start, and waits for the threads.
+- The matrix tables don't overflow (16-bit sums, clamped before the gamma).
+
+**Fix:** libcamera patches 0043 and 0044, only in the tuning files with the
+matrix (rear and front, so also the front camera on the GPU ISP).
+
+- `startupFrames: 6` (new in `Awb`): the first 6 measurements are used as they
+  are, as the exposure control already does for its first 10. libcamera did
+  this for the software ISP until its white balance code was shared between
+  platforms (upstream `d5d00b9c`, August 2026).
+- Only for measurements that are bright enough (at least 4 of 255 levels above
+  black in each channel). The first frame is often dark, and rounding then gives
+  too much blue: without this check the next frames turned blue.
+- `colourGains` 1.4 / 2.1: what the first frames use. Between our indoor
+  recordings (red 1.2-1.3, blue 2.0-2.6, both cameras) and a guess for
+  daylight, which we have never measured.
+
+No frames are dropped and nothing waits, so the camera doesn't start slower.
+With the matrix off nothing changes: in 3 runs of 60 frames, all gains and
+exposures and the 41 saved pictures per run were identical before and after the
+patches.
+
+`mainline/android/camera/test/colour-start.sh` shows it: the real statistics,
+exposure, white balance, matrix and CPU debayer, with a simple model of the
+sensor (2 frames of delay, noise, clipping). By default the scene is a
+generated chart; the numbers below are for a recorded rear frame
+(`p347a/bright`, `-i`). "Worst" is the largest colour difference with
+the settled picture (Lab a, b: 5 is small, 20 an obvious tint), "settled" the
+first frame from which it stays below 5.
+
+| Scene | No matrix: worst, settled | Matrix, before | Matrix, after |
+|---|---|---|---|
+| As recorded (dim, indoors) | 14, 26 | 27, 38 | 10, 6 |
+| Same, light much warmer | 25, 30 | 49, 42 | 26, 10 |
+| Same, light like daylight | 7, 22 | 14, 34 | 7, 5 |
+| 10x darker | 21, 30 | 44, 42 | 9, 10 |
+| 40x brighter | 35, 26 | 70, 38 | 13, 2 |
+| 40x brighter, much warmer | 44, 30 | 78, 42 | 47, 2 |
+| As recorded, 5 frames of delay instead of 2 | 14, 29 | 27, 41 | 10, 12 |
+
+What stays: in light far from the starting gains, the first 2 to 12 frames
+still have a cast, then it goes away in one step.
+
+**Later the same day:** most of the flashing had another cause, the exposure.
+See "The picture jumps between dark and white at the start" below.
+
+**Not proven:** that this is what the owner saw. The simulation gives one cast
+that moves from green-yellow to neutral, not "all sorts of colors", and
+nothing has run on the phone. **So the matrix stays off by default with the CPU
+ISP.** There is a second reason: it costs 1080p recording its 30 fps (21-27 fps
+measured on the front camera, GPU-ISP.md section 14; not measured on
+the rear). To switch it on by default, change `bool ccm = mode && ...` in patch
+0036 to `true`.
+
+**Phone test** (next image with 0043 and 0044):
+`setprop persist.vendor.doha.camera.ccm 1`, restart the camera provider, open
+Aperture on the rear camera a few times: indoors, in daylight, and from a dark
+to a bright scene. Good: the colours are right within about half a second
+and don't change in steps. `logcat -s libcamera` must show `Colour matrix on`,
+and no longer `No gains curve defined`; if that line is still there, the
+new tuning file isn't used. Then switch between photo and video, and try the
+front camera. Last, record 1080p with the matrix on and check the frame rate.
+
+Upstream (checked 2026-12-26): no fix. libcamera's master (`9b18b442`) has the
+same code. Sources:
+[softisp port to the shared white balance, `d5d00b9c`](https://git.libcamera.org/libcamera/libcamera.git/commit/?id=d5d00b9c3c5d6d6d22faf2fc98f5e37df89ab52e),
+[Mali-C55 port, `8cbee07`](https://git.libcamera.org/libcamera/libcamera.git/commit/?id=8cbee07),
+which dropped the 4 fast frames it had,
+[rkisp1: start with the gains of a default colour temperature](https://lists.libcamera.org/pipermail/libcamera-devel/2025-January/048366.html)
+(the `colourGains` part of our fix),
+[agc: make startup frames configurable](https://lists.libcamera.org/pipermail/libcamera-devel/2026-December/064436.html)
+(the same idea for the exposure, not merged),
+[white balance from neutral pixels](https://lists.libcamera.org/pipermail/libcamera-devel/2026-September/061846.html)
+(better gains, not a faster start). 0043 could go upstream; not sent.
+
+### The picture jumps between dark and white at the start (#347, 2026-12-26)
+
+**Seen** in a screen recording of image p1244 (0043 and 0044 in, matrix on,
+rear camera over a desk; `~/doha/mainline/logs/rear-1226/p1244-start1.mp4`).
+The camera picture appears at 3.9 s. In the 2.8 s until the end of the recording
+the mean of the picture goes (0-255) 35, 180, 23, 140, 14, 180, 130, 180, 140:
+almost black, overexposed, and back, a new step about every 0.3 s. It hasn't
+settled when the recording stops. The dark steps are green-yellow, the
+bright ones nearly neutral. So this is the exposure, and it's probably what
+the owner called "flashed all sorts of colors".
+
+**Cause (found in the code, reproduced on the PC).** To calculate the next
+exposure, libcamera must know with which exposure the measured frame was made.
+The simple pipeline handler looked that up by the number of the *request*,
+in a list that is filled by the number of the *sensor frame*. The sensor makes
+30 frames a second and the CPU software ISP 10-14 pictures, so after a second
+the two are more than 15 apart, and the list had 16 places. The exposure
+control then calculates with the exposure of some other frame. Its first 10
+measurements are used as they are, without smoothing, so every mistake is
+visible.
+
+**Fix:**
+
+- Patch 0045: look the exposure up by the sensor frame, in a list of 64.
+- Patch 0046: a dark picture was measured too dark (each of the 64 brightness
+  classes counted as its lowest value), so the first new exposure was too long.
+
+`colour-start.sh` can now make the ISP slower than the sensor (`-p` sensor frames
+per picture, `-d` requests in flight). Number of the first picture from which
+the brightness stays within 10 levels of the final one, with the recorded frame
+`p347a/bright` (the numbers vary with `-p`; 12 pictures is about 1 second):
+
+| Light (`-L`) | `-p` / `-d` | Before (0044) | After (0048) |
+|---|---|---|---|
+| As recorded | 2.2 / 4 | 33 | 22 |
+| As recorded | 2.2 / 8 | 66 | 30 |
+| As recorded | 3 / 8 | 81 | 29 |
+| 5x brighter | 2.2 / 8 | 66 | 12 |
+| 40x brighter | 3 / 8 | 85 | 12 |
+| 10x darker | 2.2 / 8 | 26 | 30 |
+
+What stays: the exposure still needs 2 to 4 measurements, and the software ISP
+measures one picture in four. **Not proven:** the phone. The simulation shows
+the same kind of jumps as the recording, not the same ones.
+
+libcamera's master (checked 2026-12-26) still looks the exposure up by request, so
+0045 could go upstream; not sent.
+
+### Colours that pop: contrast, saturation and a cheaper matrix (#347, 2026-12-26)
+
+**Why the picture was flat.** The black level is right (64: in the dark recordings the
+darkest percent is 0 to 0.5 above it). Two things were missing:
+
+- The colour matrix was off by default with the CPU ISP, because of its
+  cost. Without it the mean chroma of the recorded frame is 9; with it 15.
+- There was no contrast curve at all, only a gamma of 2.2, and no
+  saturation setting. libcamera has controls for them, but the Android HAL
+  never sets them and the tuning file couldn't.
+
+We have no vendor numbers for either: the stock camera's gamma, contrast and
+colour settings are in the ISP configuration, which the clean-room captures
+don't include. A search for a public matrix of the S5KGM1 found nothing, so the
+matrix is still the borrowed one of the IMX708.
+
+**Patch 0048** lets the tuning file set `gamma`, `contrast` and `saturation`
+(under `Adjust`). For the rear camera: gamma 2.5, contrast 1.2, and
+saturation 1.15 with the matrix. The front camera is unchanged. Chosen by eye
+on one recorded frame, developed with the real CPU debayer:
+
+| `p347a/bright` | Darkest 1 % (L) | Middle (L) | Mean chroma | Chroma, 95 % |
+|---|---|---|---|---|
+| No matrix, before (default) | 12 | 63 | 9.4 | 19 |
+| No matrix, after (default) | 8 | 62 | 10.8 | 22 |
+| `ccm=1`, before | 13 | 63 | 15.5 | 31 |
+| `ccm=1`, after | 8 | 62 | 20.4 | 39 |
+
+Pictures: `~/doha/mainline/logs/rear-1226/colour-compare.png` (side by side),
+`colour-before.png`, `colour-ccm1-now.png`, `colour-after.png` and
+`colour-after-nomatrix.png`. That frame is out of focus (something close to
+the lens), so `colour-desk-compare.png` shows a sharp one (`p347f/rear4000`)
+too. It's too dark for the 8 bits that the CPU ISP reads, so it was developed with the
+same steps in numpy. They show a room: keep local. Too strong or too weak: change
+the three numbers in `s5kgm1.yaml`.
+
+**Patch 0047** makes the matrix cheaper on the CPU. NV12 has one colour per 2x2
+pixels, so the matrix now runs once per 2x2 block instead of four times.
+The picture differs from the old one by 0.7 on average in Lab (99 %: 2.9), about what
+can't be seen. NEON and plain code agree to within 1 level (checked with
+qemu), and with the matrix off the picture is bit for bit the same.
+Cost of the matrix per 32 pixels, from the instruction timing tables of
+llvm-mca, code built with the NDK's clang:
+
+| Core | Before, extra cycles | After, extra cycles |
+|---|---|---|
+| Cortex-A53 (small) | 928 | 328 |
+| Cortex-A73 (big) | 386 | 105 |
+
+If the rest of the 47 ms per frame (21.3 fps, p239a) stays the same, 1080p with the matrix
+comes out near 30 fps. That is an estimate. **The matrix stays off by default
+until a recording on the phone shows 30 fps**; then change `bool ccm = mode &&
+...` in patch 0036 to `true`. The GPU ISP has had the matrix at 29.98 fps since
+p239a (front camera, GPU-ISP.md section 14).
+
+**Phone test (under 2 minutes):** `setprop persist.vendor.doha.camera.ccm 1`,
+restart the camera provider, screen recording on, open Aperture on the rear
+camera over a lit desk. Good: at most two or three brightness steps, steady
+within about 2 seconds, no return to black. Take a photo. Record 10 seconds of 1080p and
+check the frame rate. Repeat the recording with `ccm 0`.
+
+### Autofocus of the rear camera: what it takes (#347, 2026-12-26)
+
+**Today there is none, at any level.** The lens motor is a Dongwoon DW9767
+on the sensor's I2C bus (7-bit 0x0c, supply gpio 47;
+`camera-raw-rear.md`). Mainline Linux has no driver that names it; the
+closest is `dw9768` (not in our kernel config). There is no device tree node.
+libcamera can find a lens and set its position (`CameraLens`), but the software
+ISP has no focus control and no focus algorithm, in our version or upstream.
+The HAL reports only `AF_MODE_OFF`.
+
+**Why photos are sharp anyway (expected, not measured):** without power the lens rests
+on its springs. This motor moves both ways (the stock driver type is
+`BIVCM`), so its rest position is somewhere inside the focus range, not at one
+end. With f/1.7 and 4.71 mm the depth of field is large at a few metres. Things
+close to the lens are blurred: in the recordings a desk with cables is sharp
+(`p347f/rear4000`), and a cable right in front of the lens is not (`p347a`).
+
+**Plan, 5 parts**, each one ticket step with its own phone test:
+
+1. Register check: with gpio 47 on, read registers 0x00-0x07 at 0x0c and
+   compare with the DW9768's map. Nothing is written. If they don't match,
+   capture the stock driver's init table first (the gap in
+   `camera-raw-rear.md`).
+2. Kernel: `dw9768` with a DW9767 compatible, node, supply, `lens-focus` link to
+   the sensor. Test: move the lens by hand (`v4l2-ctl`), see the picture
+   change. Risk: a wrong init value makes the lens click or ring; stay within
+   the positions the stock camera used (48-399 of 1023).
+3. libcamera: manual focus in the software ISP. A patch exists on the
+   list ("software_isp: Add focus control", posted by Pavel Machek, February
+   2026, not merged when last seen).
+4. libcamera: a sharpness number per frame in the statistics (the middle of
+   the picture, NEON), and a search for the maximum. `rkisp1` had a
+   hill-climbing patch series (2023, not merged) to start from. This is the largest
+   part. One measurement in four pictures at 12 fps would make a 15-step scan
+   take 5 seconds, so it must measure every picture while it searches.
+5. HAL: AF modes, trigger, states and tap-to-focus regions, and the
+   minimum focus distance.
+
+Parts 1 and 2 already give a choice of fixed focus, e.g. closer for documents.
+Nothing of this is written yet.
+
+Sources: [dw9768 driver](https://git.zx2c4.com/linux-dev/tree/drivers/media/i2c/dw9768.c),
+[software_isp: Add focus control](https://patchwork.libcamera.org/patch/26241/),
+[rkisp1 autofocus series](https://patchwork.libcamera.org/cover/18139),
+[focus on the Librem 5](https://lists.libcamera.org/pipermail/libcamera-devel/2025-April/049734.html),
+[an earlier exposure oscillation in the software ISP](https://patchwork.libcamera.org/cover/24533) (another cause, already in our version),
+[colour matrix in the software ISP, and its cost](https://lists.libcamera.org/pipermail/libcamera-devel/2025-February/048616.html).
+
+## Long recording with playback (#238), script written 2026-12-22
+
+`mainline/android/video-long-238.sh <run> [seconds]` (host driven; `selftest`
+runs without a phone) covers the three items #238 lists as not yet tested:
+a moving scene, a recording over a minute, decode during recording. **Not run
+on the phone yet.**
+`--app [--apk <file>]` (2026-12-22, not run on the phone either) records with
+the DohaVideoRecorder test app (`mainline/android/video-recorder-app/`)
+instead of Aperture: install check, `pm grant CAMERA`, `am start --ei seconds
+D`, then it waits for `DONE ok` in `logcat -s DohaRec` (timeout D + 30 s) and
+pulls the `FILE` path. A `FAIL:` line, a `STOP (` reason other than
+`time up` (e.g. `activity paused`), `DONE failed`, a timeout, a gone app pid
+or a missing camera client in `dumpsys media.camera` is a FAIL. Selftest
+cases with a fake adb cover each; `--player` is refused with `--app`.
+
+- **Scene:** the phone cannot film its own screen, so the owner must point
+  the rear camera at something that moves for about four minutes (the script
+  waits 15 s at the start). The checks look only at frame timing and size,
+  not at the picture.
+- **Recording:** Aperture, 185 s by default. Aperture has no intent that
+  records unattended, so the video tab, record and stop controls are found by
+  label in `uiautomator dump` (as in `camera-video-check.sh` on #347's
+  branch); a missing label saves a screencap and ends the run, no blind taps.
+  Everything else uses `am`/`cmd`/`dumpsys`.
+- **Decode during recording:** 30 s in, the tagged clip is opened with an
+  `ACTION_VIEW` intent in split-screen (`WINMODE=4`) so Aperture stays on
+  screen. Settled from Aperture's source (`packages/apps/Aperture`, no
+  `onPause`/`onStop` of its own): `CameraActivity` calls
+  `cameraController.bindToLifecycle(this)` (CameraX `LifecycleCameraController`),
+  and CameraX closes the camera and ends a `VideoCapture` recording when the
+  lifecycle goes below STARTED, i.e. STOPPED. An activity that is visible but
+  not focused (the other half of split-screen, since Android 10 multi-resume)
+  stays STARTED/RESUMED and keeps recording; fullscreen (`WINMODE=1`) stops it,
+  and freeform (5) is no better because we do not know a focus-only loss
+  keeps the camera (cameraserver may evict by priority), so split-screen stays
+  the route. No picture-in-picture (Aperture has no PiP support). The script
+  checks `dumpsys media.camera` for Aperture 3 s after the player starts and
+  FAILs with that reason if the camera is gone. Not confirmed on the phone. The clip is made with ffmpeg (testsrc2, a pure red block
+  top left, tagged BT.709 limited, no audio); the host has no ffmpeg, so it
+  falls back to `~/doha/mainline/logs/color-238/v1080-709.mp4` (or `CLIP=`;
+  that clip must hold a red block for the colour check to find). Media volume
+  goes to 0 before the player starts and back afterwards.
+- **Logged** every 5 s in `sample.txt`: `top` (8 busiest), all thermal zones,
+  battery temperature; plus `cam-<s>.txt` from `dumpsys media.camera`.
+  `cpu-camera.txt` lists the camera and codec processes over time.
+  `media-codec.txt` should show `c2.v4l2.avc.decoder`.
+- **Checks** (`video-long-238-check.py`, `PASS`/`FAIL` lines): duration >= 175
+  s, size 1920x1080, no frame interval > 120 ms (known-good `p1221z`: only 67 ms
+  drops, 1-2 per 3 min; `p1221x` had 100.1 ms double drops, which must pass;
+  the 1 s CAMSS jumps of `p1221u` fail), interval stdev < 35 % of the
+  median (30 fps and 60 fps both pass; 60 fps is checked on #347's script),
+  average fps reported. Colour: six screencaps while the clip plays, at least
+  2000 pixels of pure red (r>=235, g,b<=25). Screencap instead of
+  `screenrecord` because the host has no ffmpeg to decode a recording and the
+  pixels are the same; the shifted red of an untagged clip, (255,58,0),
+  fails the check.
+- Logs: `~/doha/mainline/logs/<run>/video-long/`.
+
+## `camss_top_gdsc status stuck at 'on'` after a suspend (#87, p1223f, 2026-12-22)
+
+**Seen once.** `~/doha/mainline/logs/p1223f-1/dmesg-b1b.txt` line 2233
+(kernel 7.4.0-rc5-doha, `p1223f` = 57af6fe5b): `camss_top_gdsc status stuck
+at 'on'`, `WARNING: drivers/clk/qcom/gdsc.c:192 at gdsc_toggle_logic`,
+`kworker` on `pm` / `genpd_power_off_work_fn`, `gdsc_disable` returned
+-ETIMEDOUT (x0 = 0xffffff92). One warning (the "4 hits" in the backlog were
+four lines of the same trace). It is the first s2idle cycle of that boot: `PM:
+suspend entry` 549.25, freeze done 549.36, the warning at 549.75, tasks
+restarted 549.89, `PM: suspend exit` 549.90. The second cycle (578.1-578.7)
+is clean, and nothing about CAMSS, CCI, the sensor or an SMMU fault follows up
+to the end of the log (911 s).
+
+**What was running.** Nothing on the camera. logcat-b1b (wall time 17:43:14)
+shows only the boot-time libcamera enumeration at 17:34:55 (stream
+configuration, no capture) and no camera open after it; the suspend came
+right after the test script set `sys.usb.config=none`. So all of CAMSS
+(camss, its virtual power domain devices, the CCI) was runtime suspended.
+
+**New.** `grep -l gdsc_toggle ~/doha/mainline/logs/*/dmesg*` finds only this
+file. Boots with CAMSS loaded logged 47 suspend cycles in all (p1222c-sleep
+27, p1222d-sleep 18, p1223f-1 b1b 2), all on 7.4.0-rc5: 1 of 47.
+
+**Why a domain with idle devices is switched at all** (source,
+`drivers/pmdomain/core.c` at p1223f): `genpd_finish_resume()` calls
+`genpd_sync_power_on()` for every attached device in resume_noirq, runtime
+suspended or not, and `genpd_complete()` queues `genpd_power_off_work_fn` once
+the domain's `prepared_count` drops to 0. `pm_wq` is `WQ_UNBOUND` (no
+longer freezable), so after every suspend `camss_top`, `camss_vfe0` and
+`camss_vfe1` are switched on in resume_noirq and off again by separate
+works that may run at the same time on different CPUs. The warning comes
+from the top one of these power-off works, in the `complete` phase.
+
+**Hypotheses, ranked.**
+
+1. **The top GDSC is collapsed while a VFE GDSC is still on (likely).**
+   In `gcc-sm6125.c` `camss_vfe0_gdsc`, `camss_vfe1_gdsc` and `cam_cpp_gdsc`
+   have no `.parent`, while SDM660 (`mmcc-sdm660.c`) has
+   `.parent = &camss_top_gdsc.pd` on its VFE GDSCs; the hardware nests
+   them the same way (section 3.3; the vendor kernel switches top on first).
+   With a parent, genpd refuses to switch top off while a child is on
+   (`sd_count`), so that order is guaranteed. Without it, only our patch 0152
+   orders them, and that only covers runtime PM through `vfe_get()`/`vfe_put()`,
+   not the system resume path above. The rare rate fits a race: from
+   `dpm_list` order, the CCI (probed before CAMSS) completes last, so the
+   top work is normally queued after the VFE works and finds them done;
+   only when a VFE work is late (another CPU, preempted) does top try first.
+   Not proven: we have no trace of which work ran first, and whether the
+   GDSC hardware really refuses a parent collapse with a child on, rather
+   than finishing within the 2 ms poll, is not documented anywhere we have.
+2. **A clock inside the domain is still on (less likely).** All CAMSS
+   devices were runtime suspended (genpd checks that before
+   `_genpd_power_off`), and the critical camera clocks (`gcc_camera_ahb_clk`,
+   `gcc_camera_xo_clk`) are configuration-side clocks that are on in every
+   cycle, so they would make it fail every time, not 1 in 47.
+3. **Missing `VOTABLE` / `HW_CTRL` / `ALWAYS_ON` (unlikely).** sm6115 and
+   qcm2290 define their `gcc_camss_top_gdsc` with the same flags as ours
+   (`PWRSTS_OFF_ON`, nothing else), the downstream `trinket-gdsc.dtsi` gives
+   it no `qcom,support-hw-trigger` or voting register, and a missing flag
+   would also fail every time. Upstream `git log -S camss_top_gdsc` on
+   gcc-sm6125 has no fix for it.
+
+**Severity: low.** After the failed power-off genpd keeps the domain
+marked on; the next attempt (at the latest the next suspend's noirq or
+complete phase) succeeded without a warning, and the 578 s cycle was clean.
+At worst the top GDSC stayed on for the ~28 s the phone was awake between
+the two cycles. One risk is left: `SW_COLLAPSE` stays written, so if the
+hardware finishes the collapse later on its own while genpd still believes
+the domain is on, a camera open in that window would touch CCI/CAMSS
+registers with the GDSC off (section 3.6: the CCI hangs then). Not seen.
+
+**What decides it.** An A/B suspend loop on the phone with CAMSS loaded and
+the camera idle: 200 RTC-wake s2idle cycles, count the warnings in dmesg,
+with `function_graph` on `gdsc_disable` (CPU and timestamp of each GDSC's
+power-off) during the loop. Hypothesis 1 predicts that every warning has the
+top's `gdsc_disable` starting before both VFE ones end, and that with
+`.parent = &camss_top_gdsc.pd` on `camss_vfe0_gdsc`/`camss_vfe1_gdsc`/`cam_cpp_gdsc`
+the count drops to 0 (the baseline should show about 4 at 1/47).
+
+**The fix if it holds** (candidate patch 0226 written 2026-12-22, untested on
+hardware; the A/B loop above decides it): add `.parent = &camss_top_gdsc.pd` to
+the three GDSCs in `gcc-sm6125.c`, as SDM660 does; that also makes 0152's
+reordering a belt-and-braces measure rather than the only guard.

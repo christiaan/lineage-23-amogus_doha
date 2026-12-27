@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 10:22:59 +0000
+Subject: [PATCH] usb: dwc3: disconnect the gadget when the role switch leaves
+ device
+
+After the cable is pulled the UDC state stays "configured" for as long as
+the system is awake, so Android keeps its "charging this device via USB"
+and "USB debugging connected" notifications (Moto G8 Plus, SM6125,
+dwc3-qcom-legacy, PMI632 type-C port as role source; measured a minute
+after an unplug: state configured, no type-C partner, charger offline).
+
+dwc3-qcom-legacy overrides VBUS once at probe and never drops it, so the
+controller can't see VBUS go away: an unplug looks like a host that
+suspends the bus, and dwc3_gadget_suspend_interrupt() rightly leaves the
+state alone for that. The type-C driver does report the unplug, as
+USB_ROLE_NONE, but with role_switch_default_mode peripheral that maps to
+the device mode the controller is already in, so __dwc3_set_mode() has
+nothing to do. The state is only corrected by the soft-disconnect of the
+next system suspend (the notifications do go away after a sleep).
+
+Follow the role from there: disconnect the gadget when the role leaves
+device, connect it again when the role is device. That is what Qualcomm's
+dwc3-msm does (usb_gadget_vbus_disconnect() clears run/stop and calls the
+disconnect handler itself). The flattened dwc3-qcom drops the VBUS
+override instead and relies on the disconnect interrupt; the legacy glue
+gets no role changes (the core is a separate device without glue_ops) and
+would have to guard its registers against a role change while its clocks
+are off for system suspend.
+
+- usb_gadget_disconnect()/usb_gadget_connect() serialize against a gadget
+  driver (un)bind and soft_connect, and use the same pullup path, so the
+  state becomes "not attached", the gadget driver's disconnect callback
+  runs and the "dwc3-link" wakeup source is released.
+- They run from drd_work, which is on a freezable workqueue, so not while
+  the controller is being suspended or resumed.
+- Only a change away from device disconnects. A host that enumerated the
+  gadget before the type-C driver reported the device role keeps its link:
+  connecting a connected gadget does nothing. A disconnect still queued
+  when the role is device again is dropped. If a late or short NONE does
+  take down a live link, the following device role connects again and the
+  host enumerates from scratch.
+- After an unplug the pullup stays off, also over system suspend, until
+  the role is device or userspace rebinds the gadget (the UDC core connects
+  at bind, whatever the role is). With the pullup off, a plug-in that wakes
+  the system enumerates after the role switch, with the wakeup source grace
+  period running. After a rebind it can enumerate before it, as until now.
+- If the controller doesn't start or halt in time, dwc3 and the UDC core
+  disagree on the pullup and later calls return early. Bring them back in
+  line and retry a failed connect once.
+
+dwc3_gadget_exit() now clears dwc->gadget. If dwc3_gadget_init() fails
+early on the way back from host mode, the pointer to the freed gadget
+would otherwise be used at the next role change.
+
+Not tested on hardware yet.
+
+Forgejo: christiaan/doha_android#994
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/usb/dwc3/core.c   |  7 +++-
+ drivers/usb/dwc3/core.h   |  6 +++
+ drivers/usb/dwc3/drd.c    |  5 +++
+ drivers/usb/dwc3/gadget.c | 86 +++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 103 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/dwc3/core.c b/drivers/usb/dwc3/core.c
+index f4aa6a01e..3d198db1f 100644
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -184,8 +184,11 @@ static void __dwc3_set_mode(struct work_struct *work)
+ 	if (!desired_dr_role)
+ 		goto out;
+ 
+-	if (desired_dr_role == dwc->current_dr_role)
++	if (desired_dr_role == dwc->current_dr_role) {
++		if (desired_dr_role == DWC3_GCTL_PRTCAP_DEVICE)
++			dwc3_gadget_follow_role(dwc);
+ 		goto out;
++	}
+ 
+ 	if (desired_dr_role == DWC3_GCTL_PRTCAP_OTG && dwc->edev)
+ 		goto out;
+@@ -236,6 +239,8 @@ static void __dwc3_set_mode(struct work_struct *work)
+ 	spin_lock_irqsave(&dwc->lock, flags);
+ 
+ 	dwc3_set_prtcap(dwc, desired_dr_role, false);
++	/* The old gadget is gone, dwc3_gadget_follow_role() has nothing to do */
++	dwc->role_left_device = false;
+ 
+ 	spin_unlock_irqrestore(&dwc->lock, flags);
+ 
+diff --git a/drivers/usb/dwc3/core.h b/drivers/usb/dwc3/core.h
+index 9f234cdee..9a85c4536 100644
+--- a/drivers/usb/dwc3/core.h
++++ b/drivers/usb/dwc3/core.h
+@@ -1069,6 +1069,8 @@ struct dwc3_glue_ops {
+  * @role_switch_default_mode: default operation mode of controller while
+  *			usb role is USB_ROLE_NONE.
+  * @role_sw_role: last role set through the role switch
++ * @role_left_device: the role switch left the device role and the gadget was
++ *		      not disconnected for it yet; protected by @lock
+  * @link_ws: wakeup source held while a host is using the device link
+  * @link_ws_held: @link_ws is held (not just a timed event); protected by
+  *		  @lock
+@@ -1276,6 +1278,7 @@ struct dwc3 {
+ 	struct usb_role_switch	*role_sw;
+ 	enum usb_dr_mode	role_switch_default_mode;
+ 	enum usb_role		role_sw_role;
++	bool			role_left_device;
+ 	struct wakeup_source	*link_ws;
+ 	bool			link_ws_held;
+ 	bool			link_host_seen;
+@@ -1747,6 +1750,7 @@ static inline void dwc3_host_exit(struct dwc3 *dwc)
+ #if IS_ENABLED(CONFIG_USB_DWC3_GADGET) || IS_ENABLED(CONFIG_USB_DWC3_DUAL_ROLE)
+ int dwc3_gadget_init(struct dwc3 *dwc);
+ void dwc3_gadget_exit(struct dwc3 *dwc);
++void dwc3_gadget_follow_role(struct dwc3 *dwc);
+ int dwc3_gadget_set_test_mode(struct dwc3 *dwc, int mode);
+ int dwc3_gadget_get_link_state(struct dwc3 *dwc);
+ int dwc3_gadget_set_link_state(struct dwc3 *dwc, enum dwc3_link_state state);
+@@ -1762,6 +1766,8 @@ static inline int dwc3_gadget_init(struct dwc3 *dwc)
+ { return 0; }
+ static inline void dwc3_gadget_exit(struct dwc3 *dwc)
+ { }
++static inline void dwc3_gadget_follow_role(struct dwc3 *dwc)
++{ }
+ static inline int dwc3_gadget_set_test_mode(struct dwc3 *dwc, int mode)
+ { return 0; }
+ static inline int dwc3_gadget_get_link_state(struct dwc3 *dwc)
+diff --git a/drivers/usb/dwc3/drd.c b/drivers/usb/dwc3/drd.c
+index 1a344aa92..2fcc3a061 100644
+--- a/drivers/usb/dwc3/drd.c
++++ b/drivers/usb/dwc3/drd.c
+@@ -470,6 +470,11 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw,
+ 	}
+ 
+ 	spin_lock_irqsave(&dwc->lock, flags);
++	/* For dwc3_gadget_follow_role(), run by dwc3_set_mode() below */
++	if (role == USB_ROLE_DEVICE)
++		dwc->role_left_device = false;
++	else if (dwc->role_sw_role == USB_ROLE_DEVICE)
++		dwc->role_left_device = true;
+ 	dwc->role_sw_role = role;
+ 	if (role == USB_ROLE_DEVICE) {
+ 		/*
+diff --git a/drivers/usb/dwc3/gadget.c b/drivers/usb/dwc3/gadget.c
+index 0ce86161f..749374c46 100644
+--- a/drivers/usb/dwc3/gadget.c
++++ b/drivers/usb/dwc3/gadget.c
+@@ -5052,9 +5052,95 @@ void dwc3_gadget_exit(struct dwc3 *dwc)
+ 	kfree(dwc->setup_buf);
+ 	dma_free_coherent(dwc->sysdev, sizeof(*dwc->ep0_trb) * 2,
+ 			  dwc->ep0_trb, dwc->ep0_trb_addr);
++	dwc->gadget = NULL;
+ }
+ EXPORT_SYMBOL_GPL(dwc3_gadget_exit);
+ 
++static int dwc3_gadget_role_disconnect(struct dwc3 *dwc)
++{
++	int ret;
++
++	ret = usb_gadget_disconnect(dwc->gadget);
++	/*
++	 * If the controller didn't halt in time the pullup is off all the
++	 * same, but the UDC core still has the gadget as connected and would
++	 * ignore the next connect. The second call only corrects that;
++	 * connecting soft-resets the controller.
++	 */
++	if (ret == -ETIMEDOUT)
++		ret = usb_gadget_disconnect(dwc->gadget);
++
++	return ret;
++}
++
++static int dwc3_gadget_role_connect(struct dwc3 *dwc)
++{
++	int tries = 2;
++	int ret;
++
++	do {
++		ret = usb_gadget_connect(dwc->gadget);
++		if (!ret)
++			return 0;
++
++		/*
++		 * If the controller didn't start in time, dwc3 has the pullup
++		 * as on and the UDC core has the gadget as disconnected, so
++		 * neither a disconnect nor a connect would touch the
++		 * controller again. Let another connect bring the two in line,
++		 * then disconnect, so that the next connect, here or at the
++		 * next plug-in, soft-resets the controller. Not by calling
++		 * dwc3_gadget_pullup(), which needs the UDC core's lock.
++		 */
++		usb_gadget_connect(dwc->gadget);
++		dwc3_gadget_role_disconnect(dwc);
++	} while (--tries);
++
++	return ret;
++}
++
++/*
++ * With role_switch_default_mode peripheral, USB_ROLE_NONE leaves the
++ * controller in device mode. Where the glue keeps VBUS overridden, the
++ * controller can't see an unplug either: it reports a bus suspend, not a
++ * disconnect, and the gadget would stay "configured" without a cable. So take
++ * the gadget off the bus when the role leaves device, and put it back when the
++ * role is device again.
++ *
++ * Only a change away from device disconnects. A host that enumerates the gadget
++ * while the role is still USB_ROLE_NONE (e.g. at boot, before the type-C driver
++ * is up) keeps its link: the later change to device finds the gadget connected
++ * and does nothing. If a late or short USB_ROLE_NONE does hit a live link, the
++ * host sees a disconnect and enumerates again once the role is device.
++ *
++ * Runs from the freezable drd_work, so never during system suspend or resume.
++ */
++void dwc3_gadget_follow_role(struct dwc3 *dwc)
++{
++	unsigned long flags;
++	bool disconnect;
++	bool connect;
++	int ret = 0;
++
++	if (!dwc->gadget)
++		return;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	disconnect = dwc->role_left_device;
++	dwc->role_left_device = false;
++	connect = dwc->role_sw_role == USB_ROLE_DEVICE;
++	spin_unlock_irqrestore(&dwc->lock, flags);
++
++	if (disconnect)
++		ret = dwc3_gadget_role_disconnect(dwc);
++	else if (connect)
++		ret = dwc3_gadget_role_connect(dwc);
++
++	if (ret)
++		dev_err(dwc->dev, "failed to %s gadget on role change: %d\n",
++			disconnect ? "disconnect" : "connect", ret);
++}
++
+ int dwc3_gadget_suspend(struct dwc3 *dwc)
+ {
+ 	int ret;
+-- 
+2.53.0
+

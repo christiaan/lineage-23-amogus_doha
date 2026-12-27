@@ -5,11 +5,12 @@ Subject: [PATCH 2/3] leds: qcom-flash: support the PMI632's 2-channel flash
  module (subtype 0x5)
 
 On doha the module reports subtype 0x5 and the probe failed with 'not yet
-supported'. This maps it to the PMI8998 register layout with two channels. Only the
-ITARGET, module enable and channel enable registers (0x43/0x44/0x46/0x4c)
-are confirmed by register dumps on the PMI632; the thermal thresholds,
-TORCH_CLAMP, IRESOLUTION and OTST derating values are PMI8998's and not
-verified on this chip. Torch tested by eye, strobe untested.
+supported'. This maps it to the PMI8998 register layout with two channels.
+Only the ITARGET, module enable and channel enable registers
+(0x43/0x44/0x46/0x4c) are confirmed by register dumps on the PMI632; the
+thermal thresholds, TORCH_CLAMP, IRESOLUTION and OTST derating values are
+PMI8998's and not verified on this chip. Torch tested by eye, strobe
+untested.
 ---
  drivers/leds/flash/leds-qcom-flash.c | 6 ++++--
  1 file changed, 4 insertions(+), 2 deletions(-)

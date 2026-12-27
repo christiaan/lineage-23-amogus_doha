@@ -1,0 +1,24 @@
+Enabled Profile Services:
+  GATT
+  AVRCP
+  BATTERY
+  HEARING_AID
+  OPP
+  PAN
+
+
+Profile: AvrcpTargetService
+  AVRCP version: 1.6
+  List of MediaControllers: size=0
+  List of Browsers: size=0
+Profile: BatteryService
+
+Profile: HearingAidService
+
+Profile: BluetoothOppService
+
+Profile: PanService
+  mMaxPanDevices: 5
+
+Profile: GattService
+  Registered App:

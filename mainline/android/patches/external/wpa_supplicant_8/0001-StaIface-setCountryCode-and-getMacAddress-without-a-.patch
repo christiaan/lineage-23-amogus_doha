@@ -1,0 +1,63 @@
+From 67b4899d2691b7d5c3ab0998071da6b25c8ad6ca Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 17:53:49 +0000
+Subject: [PATCH] StaIface: setCountryCode and getMacAddress without a private
+ driver lib
+
+On builds without a driver_cmd (plain nl80211, no BOARD_WPA_SUPPLICANT_PRIVATE_LIB),
+COUNTRY and MACADDR always failed with a service specific exception. Fall back to
+wpa_drv_set_country (NL80211_CMD_REQ_SET_REG; success only if it succeeds) and to
+the interface's own address. Unchanged when the driver has a driver_cmd.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I68f2ef5c8411e29a6adf3d1346351bdcb9ca750a
+---
+ wpa_supplicant/aidl/sta_iface.cpp | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/wpa_supplicant/aidl/sta_iface.cpp b/wpa_supplicant/aidl/sta_iface.cpp
+index 3627bbe1..f3712c1d 100644
+--- a/wpa_supplicant/aidl/sta_iface.cpp
++++ b/wpa_supplicant/aidl/sta_iface.cpp
+@@ -1352,6 +1352,13 @@ std::pair<std::vector<uint8_t>, ndk::ScopedAStatus>
+ StaIface::getMacAddressInternal()
+ {
+ 	struct wpa_supplicant *wpa_s = retrieveIfacePtr();
++	if (!wpa_s->driver->driver_cmd) {
++		// No private driver lib (plain nl80211): the interface's own
++		// address, as the driver reported it, is the real answer.
++		return {std::vector<uint8_t>(
++				wpa_s->own_addr, wpa_s->own_addr + ETH_ALEN),
++			ndk::ScopedAStatus::ok()};
++	}
+ 	std::vector<char> cmd(
+ 		kGetMacAddress, kGetMacAddress + sizeof(kGetMacAddress));
+ 	char driver_cmd_reply_buf[4096] = {};
+@@ -1443,12 +1450,24 @@ ndk::ScopedAStatus StaIface::setCountryCodeInternal(
+ 	if (code.size() != 2) {
+ 		return createStatus(SupplicantStatusCode::FAILURE_UNKNOWN);
+ 	}
++	if (!wpa_s->driver->driver_cmd) {
++		// No private driver lib (plain nl80211): ask the driver for the
++		// regulatory domain itself (NL80211_CMD_REQ_SET_REG), and only
++		// report success if that worked.
++		if (!wpa_s->driver->set_country ||
++		    wpa_drv_set_country(
++			    wpa_s, std::string(std::begin(code), std::end(code))
++					   .c_str())) {
++			return createStatus(SupplicantStatusCode::FAILURE_UNKNOWN);
++		}
++	} else {
+ 	ndk::ScopedAStatus status = doOneArgDriverCommand(
+ 		wpa_s, kSetCountryCode,
+ 		std::string(std::begin(code), std::end(code)));
+ 	if (!status.isOk()) {
+ 		return status;
+ 	}
++	}
+ 	struct p2p_data *p2p = wpa_s->global->p2p;
+ 	if (p2p) {
+ 		char country[3];
+-- 
+2.53.0
+

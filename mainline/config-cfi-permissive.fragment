@@ -1,0 +1,7 @@
+# Opt-in (EXTRA_FRAGMENTS=cfi-permissive, #364): kCFI (-fsanitize=kcfi) in
+# permissive mode: a type mismatch on an indirect call logs "CFI failure at
+# ..." instead of panicking. Test builds only: never ship permissive as a
+# hardening claim. CFI_ICALL_NORMALIZE_INTEGERS follows from RUST=y.
+# Combine with scs for the full set: EXTRA_FRAGMENTS="scs cfi-permissive".
+CONFIG_CFI=y
+CONFIG_CFI_PERMISSIVE=y

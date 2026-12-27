@@ -1,0 +1,2 @@
+Capturing sample: 1 ch, 48000 hz, 16 bit
+Captured 241920 frames

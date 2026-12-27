@@ -7,8 +7,8 @@ Subject: [PATCH] arm64: dts: qcom: sm6125-motorola-doha: front camera rotation
 The binding's rotation is the correction counter-clockwise. A frame of the
 S5K2X5 is upright after a quarter turn counter-clockwise, text reading the
 right way round (observed on a lit frame, docs/clean-room/camera-raw.md),
-so the value is 90, not 270. The stock camera config has mount angle 270 for
-the front camera, which is Android's clockwise orientation of the same
+so the value is 90, not 270. The stock camera config has mount angle 270
+for the front camera, which is Android's clockwise orientation of the same
 thing; libcamera's Android HAL reports 360 - rotation, so with 270 here
 Android got 90 and turned the preview upside down.
 

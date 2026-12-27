@@ -1,0 +1,9 @@
+# Opt-in (EXTRA_FRAGMENTS=cfi, #364): kCFI (-fsanitize=kcfi) enforcing: a type
+# mismatch on an indirect call panics (or oopses, see oops=panic) instead of
+# logging. Symbol names checked against v7.4 arch/Kconfig: CONFIG_CFI is the
+# kCFI option (CFI_CLANG is only a transitional alias), CFI_PERMISSIVE
+# depends on it. Needs an image that booted clean with cfi-permissive first
+# (docs/mainline/HARDENING.md). Never together with cfi-permissive: build.sh
+# refuses the pair. Combine with scs: EXTRA_FRAGMENTS="scs cfi".
+CONFIG_CFI=y
+# CONFIG_CFI_PERMISSIVE is not set

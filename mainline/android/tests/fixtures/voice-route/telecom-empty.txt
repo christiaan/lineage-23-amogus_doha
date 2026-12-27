@@ -1,0 +1,17 @@
+# structure from a real Android 17 dumpsys telecom (user-br-20261115, no call); call lines synthetic from source (Call.toString)
+Init Path: On mainline
+TelecomUI package: com.android.server.telecomui
+CallsManager: 
+  mCalls: 
+  mCallAudioManager:
+    All calls:
+    Active dialing, or connecting calls:
+    Ringing calls:
+    Holding calls:
+    Foreground call:
+    null
+    CallAudioModeStateMachine:
+      History:
+  mTtyManager:
+    mCurrentTtyMode: 0
+  mInCallController:

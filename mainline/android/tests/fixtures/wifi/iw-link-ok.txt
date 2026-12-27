@@ -1,0 +1,2 @@
+ freq: 2437.0
+ rx bitrate: 26.0 MBit/s MCS 3

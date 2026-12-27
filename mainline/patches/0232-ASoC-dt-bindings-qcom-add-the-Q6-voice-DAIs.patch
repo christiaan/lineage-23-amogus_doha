@@ -1,0 +1,81 @@
+From a0c5b3a728919961ff0f8c9452c5c36817e94106 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 19:37:53 +0000
+Subject: [PATCH 232/233] ASoC: dt-bindings: qcom: add the Q6 voice DAIs
+
+The q6voice-dais node of sm6125.dtsi (patch 0111) has no binding, so
+dtbs_check warns about it (DTBS-CHECK.md, #232). The driver (patch
+0099, Gerhold's msm8916-mainline q6voice series) reads two things from
+the node: "#sound-dai-cells" = 1 (the DAI ids of
+dt-bindings/sound/qcom,q6voice.h, CS_VOICE and VOICEMMODE1) and the
+boolean "qcom,cvd-v2.3" (patch 0105, CVD 2.3 session sequence). The
+address and size cells are in the node as for the other q6 dais nodes.
+The patch headers of 0094-0102 only link the msm8916-mainline and
+msm8953-mainline git trees, so there is no binding on the lists to
+follow: this one is written from the DT usage.
+
+Checked with dt-validate on the example against the 7.4 schema.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/sound/qcom,q6voice-dais.yaml     | 51 +++++++++++++++++++
+ 1 file changed, 51 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/sound/qcom,q6voice-dais.yaml
+
+diff --git a/Documentation/devicetree/bindings/sound/qcom,q6voice-dais.yaml b/Documentation/devicetree/bindings/sound/qcom,q6voice-dais.yaml
+new file mode 100644
+index 0000000..9bcdef0
+--- /dev/null
++++ b/Documentation/devicetree/bindings/sound/qcom,q6voice-dais.yaml
+@@ -0,0 +1,51 @@
++# SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/sound/qcom,q6voice-dais.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Qualcomm Q6 voice call DAIs
++
++maintainers:
++  - Christiaan <christiaan@baartse.nl>
++
++description:
++  The digital audio interfaces of a voice call on the Q6 DSP, a child of the
++  Q6MVM APR service. The DAI ids are in dt-bindings/sound/qcom,q6voice.h.
++
++properties:
++  compatible:
++    enum:
++      - qcom,q6voice-dais
++
++  qcom,cvd-v2.3:
++    type: boolean
++    description:
++      The voice firmware on the DSP is Core Voice Driver version 2.3 (the
++      ADSP log says "cvd_version:2.3"), which needs a different session
++      initialization sequence than the default version 2.1.
++
++  "#sound-dai-cells":
++    const: 1
++
++  "#address-cells":
++    const: 1
++
++  "#size-cells":
++    const: 0
++
++required:
++  - compatible
++  - "#sound-dai-cells"
++
++additionalProperties: false
++
++examples:
++  - |
++    dais {
++        compatible = "qcom,q6voice-dais";
++        qcom,cvd-v2.3;
++        #address-cells = <1>;
++        #size-cells = <0>;
++        #sound-dai-cells = <1>;
++    };

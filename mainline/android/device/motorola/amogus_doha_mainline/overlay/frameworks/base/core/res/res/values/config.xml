@@ -29,6 +29,12 @@
          flag is slot-count independent. -->
     <bool name="config_hotswapCapable">true</bool>
 
+    <!-- Headphone jack (#224): the kernel reports plugs as input switches
+         (SW_HEADPHONE_INSERT and so on, card Motorola-doha) and has no
+         "switch" class with an h2w node, which is what the AOSP default
+         (false) listens to. As in the regular build. -->
+    <bool name="config_useDevInputEventForAudioJack">true</bool>
+
     <!-- GNSS (#227): no carrier or SUPL parameters. The clean-room GNSS HAL
          is standalone (no A-GNSS), so nothing may ask for the mobile_supl
          network or send position data over mobile data. -->
@@ -68,11 +74,83 @@
          Without these the time and the icons sit in the rounded corners. -->
     <string name="config_mainBuiltInDisplayCutout" translatable="false">M -85,0 L -84,72.5 L 85,72.5 L 85,0 Z</string>
     <dimen name="status_bar_height">80.0px</dimen>
-    <dimen name="status_bar_height_portrait">80.0px</dimen>
+    <!-- status_bar_height_portrait is in overlay-framework (an RRO):
+         vendor/lineage's static overlay sets it too and wins over this one. -->
+    <dimen name="quick_qs_offset_height">122.0px</dimen>
 
     <!-- Emergency calls are blocked in these images (the radio service's
          emergency call guard, #295), so don't show "Emergency calls only":
          show "No service". Delete this line (or set false) once emergency
          calls work. -->
     <bool name="config_dohaNoEmergencyCallsOnlyText">true</bool>
+    <!-- Notification LED (#236): the one white PMI632 LED (white:status), driven by the lights HAL.
+         AOSP's default false hides the "pulse notification light" setting
+         and leaves it off, so no notification ever blinks the LED. -->
+    <bool name="config_intrusiveNotificationLed">true</bool>
+
+    <!-- Parity with the LineageOS 24.0 build (docs/mainline/LINEAGE-PARITY.md).
+         Wake the screen when a charger or cable is plugged in or pulled out
+         (device/qcom/common). It is also the default of LineageOS's "wake on
+         plug" setting. The kernel already wakes from suspend for this (#244). -->
+    <bool name="config_unplugTurnsOnScreen">true</bool>
+    <!-- The "Adaptive battery" setting (device/motorola/common). -->
+    <bool name="config_smart_battery_available">true</bool>
+    <!-- MMS user agent and profile, as the LineageOS build has them
+         (device/motorola/common); AOSP's are empty. -->
+    <string name="config_mms_user_agent" translatable="false">Android-Mms/2.0</string>
+    <string name="config_mms_user_agent_profile_url" translatable="false">http://www.google.com/oha/rdf/ua-profile-kila.xml</string>
+    <!-- Adaptive brightness (#225), the curve the LineageOS build really
+         uses (FrameworksResCommon_Sys wins over Motorola's nits arrays):
+         lux to brightness 0..255, linear on the same 1..4095 panel. The
+         lowest point, 10 at 0 lux, is the floor a wrong or stuck reading
+         can give (level 185 of 4095). docs/mainline/SENSORS.md, section 8. -->
+    <bool name="config_automatic_brightness_available">true</bool>
+    <integer-array name="config_autoBrightnessLevels">
+        <item>10</item>
+        <item>30</item>
+        <item>60</item>
+        <item>100</item>
+        <item>150</item>
+        <item>210</item>
+        <item>255</item>
+    </integer-array>
+    <integer-array name="config_autoBrightnessLcdBacklightValues">
+        <item>10</item>
+        <item>20</item>
+        <item>40</item>
+        <item>70</item>
+        <item>110</item>
+        <item>160</item>
+        <item>200</item>
+        <item>255</item>
+    </integer-array>
+    <!-- The slider's minimum as LineageOS has it (device/motorola/common).
+         Level 57 here (drm_hwcomposer starts at 1 %), 32 on LineageOS. -->
+    <integer name="config_screenBrightnessSettingMinimum">2</integer>
+    <!-- Vibration of a key press and a long press: 40 ms, as the LineageOS
+         build has them (device/motorola/common). Android uses these only
+         for an effect the vibrator HAL can't play itself. LineageOS's HAL
+         can't play any; the open HAL here plays click (12 ms) and heavy
+         click (20 ms) itself, so for keys these take effect only once it
+         stops doing that (docs/mainline/HAPTICS.md). The accessibility
+         shortcut uses the long press pattern directly. -->
+    <integer-array name="config_longPressVibePattern">
+        <item>0</item>
+        <item>40</item>
+        <item>0</item>
+        <item>0</item>
+    </integer-array>
+    <integer-array name="config_virtualKeyVibePattern">
+        <item>0</item>
+        <item>40</item>
+        <item>0</item>
+        <item>0</item>
+    </integer-array>
+    <!-- "Wake screen for notifications" (ambient display), on until the user
+         turns it off, as in the LineageOS build. No always-on display: the composer
+         has no doze mode, so the panel would stay fully on and the phone
+         awake. SystemUI's doze_display_state_supported stays false for the
+         same reason; it then uses the normal "on" state for a pulse. -->
+    <string name="config_dozeComponent" translatable="false">com.android.systemui/com.android.systemui.doze.DozeService</string>
+    <bool name="config_dozeEnabled">true</bool>
 </resources>

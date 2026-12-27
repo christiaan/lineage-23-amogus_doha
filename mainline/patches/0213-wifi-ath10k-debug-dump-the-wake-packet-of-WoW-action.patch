@@ -1,0 +1,147 @@
+From b66f29353b9431a355c801250c56a40bdb415cd4 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 06:15:39 +0000
+Subject: [PATCH 213/213] wifi: ath10k: debug: dump the wake packet of WoW
+ action-frame and pattern wakes
+
+DEBUG ONLY, not for upstream as is. #256 run C had 11 real Wi-Fi wakes (8 x
+reason 38 action frame, 3 x pattern match) and no way to tell which action
+category or which frame caused them. Parse the optional byte array TLV
+after WMI_TLV_TAG_STRUCT_WOW_EVENT_INFO (the wake packet, if the firmware
+delivers one; the data_len of 108/116 seen on pattern wakes suggests it
+does) and, for reasons 9 and 38, print its first 128 bytes (hex-encoded by
+hand because %*ph stops at 64) at debug level (ATH10K_DBG_WOW, 0x00800000
+in ath10k_core.debug_mask, needs CONFIG_ATH10K_DEBUG), so a normal build
+stays quiet. If the event has no packet TLV, log reason, data_len and flag
+instead so an unplugged run still shows what the firmware gave us. Reason
+38 is not in the wmi_wow_wake_reason enum (firmware value,
+ACTION_FRAME_RECV in qcacld); add it.
+
+Review fixes: the dump was dev_info_ratelimited on every reason 9/38
+wake whatever the debug mask; now ath10k_dbg(ATH10K_DBG_WOW), with the
+hex encoding done only when the mask bit is set. The single ratelimited
+"wow wakeup host reason" line from earlier patches stays. Include
+<linux/hex.h> for bin2hex (7.4 does not get it indirectly). The packet
+length is bounded: ath10k_wmi_tlv_iter rejects a TLV longer than the
+rest of the skb.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/ath/ath10k/wmi-tlv.c | 12 +++++++++++
+ drivers/net/wireless/ath/ath10k/wmi.c     | 25 +++++++++++++++++++++++
+ drivers/net/wireless/ath/ath10k/wmi.h     |  6 ++++++
+ drivers/net/wireless/ath/ath10k/wow.h     |  1 +
+ 4 files changed, 44 insertions(+)
+
+diff --git a/drivers/net/wireless/ath/ath10k/wmi-tlv.c b/drivers/net/wireless/ath/ath10k/wmi-tlv.c
+index 8da7c623a..93e644260 100644
+--- a/drivers/net/wireless/ath/ath10k/wmi-tlv.c
++++ b/drivers/net/wireless/ath/ath10k/wmi-tlv.c
+@@ -1709,6 +1709,7 @@ ath10k_wmi_tlv_op_pull_wow_ev(struct ath10k *ar, struct sk_buff *skb,
+ {
+ 	const void **tb;
+ 	const struct wmi_tlv_wow_event_info *ev;
++	const void *data;
+ 	int ret;
+ 
+ 	tb = ath10k_wmi_tlv_parse_alloc(ar, skb->data, skb->len, GFP_ATOMIC);
+@@ -1729,6 +1730,17 @@ ath10k_wmi_tlv_op_pull_wow_ev(struct ath10k *ar, struct sk_buff *skb,
+ 	arg->wake_reason = __le32_to_cpu(ev->wake_reason);
+ 	arg->data_len = __le32_to_cpu(ev->data_len);
+ 
++	/* The wake packet, if the firmware sends one, is an array of
++	 * bytes after the event info. The parser only keeps the data
++	 * pointer, so the length comes from the TLV header before it.
++	 */
++	data = tb[WMI_TLV_TAG_ARRAY_BYTE];
++	if (data) {
++		arg->wake_data = data;
++		arg->wake_data_len =
++			__le16_to_cpu(((const struct wmi_tlv *)data - 1)->len);
++	}
++
+ 	kfree(tb);
+ 	return 0;
+ }
+diff --git a/drivers/net/wireless/ath/ath10k/wmi.c b/drivers/net/wireless/ath/ath10k/wmi.c
+index b2eb49d45..f4629f608 100644
+--- a/drivers/net/wireless/ath/ath10k/wmi.c
++++ b/drivers/net/wireless/ath/ath10k/wmi.c
+@@ -8,6 +8,7 @@
+ 
+ #include <linux/skbuff.h>
+ #include <linux/ctype.h>
++#include <linux/hex.h>
+ 
+ #include "core.h"
+ #include "htc.h"
+@@ -4691,6 +4692,30 @@ void ath10k_wmi_event_wow_wakeup_host(struct ath10k *ar, struct sk_buff *skb)
+ 			     wow_reason(ev.wake_reason), ev.wake_reason,
+ 			     ev.vdev_id, ev.data_len);
+ 
++	/* DEBUG ONLY: show which frame woke the host. Silent unless
++	 * ath10k_core.debug_mask has ATH10K_DBG_WOW (0x00800000) set
++	 * (needs CONFIG_ATH10K_DEBUG); the reason line above stays.
++	 */
++	if (ev.wake_reason == WOW_REASON_PATTERN_MATCH_FOUND ||
++	    ev.wake_reason == WOW_REASON_ACTION_FRAME_RECV) {
++		if (ev.wake_data && ev.wake_data_len) {
++			/* %*ph handles at most 64 bytes, so hex-encode by hand. */
++			char hex[ATH10K_WOW_DUMP_MAX * 2 + 1];
++			u32 n = min_t(u32, ev.wake_data_len, ATH10K_WOW_DUMP_MAX);
++
++			if (ath10k_debug_mask & ATH10K_DBG_WOW) {
++				*bin2hex(hex, ev.wake_data, n) = '\0';
++				ath10k_dbg(ar, ATH10K_DBG_WOW,
++					   "wow wake packet (%u bytes, first %u): %s\n",
++					   ev.wake_data_len, n, hex);
++			}
++		} else {
++			ath10k_dbg(ar, ATH10K_DBG_WOW,
++				   "wow wake packet: none in event (reason %d data_len %u flag 0x%x)\n",
++				   ev.wake_reason, ev.data_len, ev.flag);
++		}
++	}
++
+ 	/* The frame or event that woke us is handled by the network stack
+ 	 * and by userspace after the resume. Nothing else holds the system
+ 	 * up until then, so without a wakeup event it can suspend again
+diff --git a/drivers/net/wireless/ath/ath10k/wmi.h b/drivers/net/wireless/ath/ath10k/wmi.h
+index 1502f52e5..da2b2d83b 100644
+--- a/drivers/net/wireless/ath/ath10k/wmi.h
++++ b/drivers/net/wireless/ath/ath10k/wmi.h
+@@ -7086,6 +7086,10 @@ enum wmi_wow_wake_reason {
+ 	WOW_REASON_DFS_PHYERR_RADADR_EVENT,
+ 	WOW_REASON_BEACON_RECV,
+ 	WOW_REASON_CLIENT_KICKOUT_EVENT,
++	/* Not in the list above; value from the firmware (qcacld calls it
++	 * WOW_REASON_ACTION_FRAME_RECV).
++	 */
++	WOW_REASON_ACTION_FRAME_RECV = 38,
+ 	WOW_REASON_DEBUG_TEST = 0xFF,
+ };
+ 
+@@ -7134,6 +7138,8 @@ struct wmi_wow_ev_arg {
+ 	u32 flag;
+ 	enum wmi_wow_wake_reason wake_reason;
+ 	u32 data_len;
++	const u8 *wake_data;	/* in the skb, NULL if the event has none */
++	u32 wake_data_len;
+ };
+ 
+ #define WOW_MIN_PATTERN_SIZE	1
+diff --git a/drivers/net/wireless/ath/ath10k/wow.h b/drivers/net/wireless/ath/ath10k/wow.h
+index 25a010ebb..05634ea4e 100644
+--- a/drivers/net/wireless/ath/ath10k/wow.h
++++ b/drivers/net/wireless/ath/ath10k/wow.h
+@@ -9,6 +9,7 @@
+  * or an event, so that userspace can handle it before the next suspend.
+  */
+ #define ATH10K_WOW_WAKEUP_HOLD_MS 2000
++#define ATH10K_WOW_DUMP_MAX 128
+ 
+ struct ath10k_wow {
+ 	u32 max_num_patterns;
+-- 
+2.53.0
+

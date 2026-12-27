@@ -1,0 +1,2 @@
+[    0.000000] Booting Linux
+[    5.123456] init: sys.boot_completed

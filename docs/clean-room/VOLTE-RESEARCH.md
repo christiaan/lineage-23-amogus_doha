@@ -1,5 +1,9 @@
 # Calls (VoLTE) on a mainline doha: research
 
+> **Status 2026-12-24:** VoLTE is required again (#87 line 4); the current plan is `docs/mainline/VOLTE-PLAN.md`.
+>
+> **Status 2026-12-22:** history. The owner chose 2G CS calls (level A, #240, 2026-12-15) and parked VoLTE/IMS; selecting a carrier MBN via PDC writes modem config and needs his explicit OK. The "calls need VoLTE" premise below is why the research was done, not the current plan.
+
 Labels: *(observed)* = seen on our phone today (2026-12-01, test unit, no SIM, read-only); *(spec)* = vendor documentation; *(report)* = third-party claim, link given. Reports are not verified by us.
 
 ## Question

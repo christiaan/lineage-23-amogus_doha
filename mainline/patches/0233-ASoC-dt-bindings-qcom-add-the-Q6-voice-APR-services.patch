@@ -1,0 +1,131 @@
+From 1949e185a402c8cd4b73a7093d80b7c46dd1cb37 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 19:37:53 +0000
+Subject: [PATCH 233/233] ASoC: dt-bindings: qcom: add the Q6 voice APR
+ services
+
+sm6125.dtsi (patch 0111) puts qcom,q6mvm, qcom,q6cvs and qcom,q6cvp
+under apr service@9, @a and @b, but qcom,apr.yaml only lists q6core,
+q6asm, q6afe, q6adm, q6apm and q6prm, so dtbs_check printed "'qcom,q6mvm'
+is not one of [...]" for each (DTBS-CHECK.md, #232). Add the three to
+the service compatible enum and describe them in qcom,q6voice.yaml
+like the other service bindings: the common APR service properties,
+and a "dais" child (qcom,q6voice-dais) only on q6mvm, where the
+driver (patch 0095) populates it.
+
+Verified both ways with dt-validate: an apr-v2 node with the three
+services fails against the old schema with the enum message and passes
+with this one; an unknown property in "dais" is rejected. The services
+are the original authors' drivers (0095-0097, msm8916-mainline), whose
+patch headers have no lore Link, so no earlier binding was found.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../bindings/soc/qcom/qcom,apr.yaml           |  3 +
+ .../bindings/sound/qcom,q6voice.yaml          | 83 +++++++++++++++++++
+ 2 files changed, 86 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/sound/qcom,q6voice.yaml
+
+diff --git a/Documentation/devicetree/bindings/soc/qcom/qcom,apr.yaml b/Documentation/devicetree/bindings/soc/qcom/qcom,apr.yaml
+index 01250b5..ab8ca88 100644
+--- a/Documentation/devicetree/bindings/soc/qcom/qcom,apr.yaml
++++ b/Documentation/devicetree/bindings/soc/qcom/qcom,apr.yaml
+@@ -105,6 +105,9 @@ patternProperties:
+           - qcom,q6adm
+           - qcom,q6apm
+           - qcom,q6prm
++          - qcom,q6mvm
++          - qcom,q6cvs
++          - qcom,q6cvp
+ 
+ required:
+   - compatible
+diff --git a/Documentation/devicetree/bindings/sound/qcom,q6voice.yaml b/Documentation/devicetree/bindings/sound/qcom,q6voice.yaml
+new file mode 100644
+index 0000000..63061ae
+--- /dev/null
++++ b/Documentation/devicetree/bindings/sound/qcom,q6voice.yaml
+@@ -0,0 +1,83 @@
++# SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/sound/qcom,q6voice.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Qualcomm Voice services (Q6MVM, Q6CVS, Q6CVP)
++
++maintainers:
++  - Christiaan <christiaan@baartse.nl>
++
++description:
++  The three APR services of the Q6 voice stack on the ADSP. Q6MVM is the
++  multimode voice manager (APR service 9) and carries the voice DAIs, Q6CVS
++  is the core voice stream (service 10) and Q6CVP the core voice processor
++  (service 11). They have no properties of their own beyond the common APR
++  service ones.
++
++allOf:
++  - $ref: /schemas/soc/qcom/qcom,apr-services.yaml#
++
++properties:
++  compatible:
++    enum:
++      - qcom,q6cvp
++      - qcom,q6cvs
++      - qcom,q6mvm
++
++  dais:
++    type: object
++    $ref: /schemas/sound/qcom,q6voice-dais.yaml#
++    unevaluatedProperties: false
++    description: Qualcomm DSP voice call DAIs
++
++required:
++  - compatible
++
++if:
++  properties:
++    compatible:
++      not:
++        contains:
++          const: qcom,q6mvm
++then:
++  properties:
++    dais: false
++
++unevaluatedProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/soc/qcom,apr.h>
++
++    apr {
++        #address-cells = <1>;
++        #size-cells = <0>;
++
++        service@9 {
++            compatible = "qcom,q6mvm";
++            reg = <APR_SVC_ADSP_MVM>;
++            qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
++
++            dais {
++                compatible = "qcom,q6voice-dais";
++                qcom,cvd-v2.3;
++                #address-cells = <1>;
++                #size-cells = <0>;
++                #sound-dai-cells = <1>;
++            };
++        };
++
++        service@a {
++            compatible = "qcom,q6cvs";
++            reg = <APR_SVC_ADSP_CVS>;
++            qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
++        };
++
++        service@b {
++            compatible = "qcom,q6cvp";
++            reg = <APR_SVC_ADSP_CVP>;
++            qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
++        };
++    };

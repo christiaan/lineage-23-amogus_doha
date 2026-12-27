@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 17:40:16 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: 1.5 A also from an OCP
+ type-C charger
+
+With wall_charge on, the only sources that get more than 500 mA are a DCP
+and a type-C charger without data lines. A 65 W USB PD charger (C-to-C
+cable) is neither: the PMIC's BC1.2 detection reports OCP, "other charging
+port", which means fixed voltages on D+ and D-, and it advertises 3 A on
+CC (regs: apsd=02 snk=02 cable=04, in all 69 samples). It would stay at
+500 mA.
+
+Take OCP as FLOAT: only with 1.5 or 3 A on CC, and not over an A-to-C
+cable, whose resistor says nothing about the charger. Downstream also takes
+OCP with default USB current on CC, at 1 A. That is left at 500 mA: some of
+these chargers give only 0.5 or 1 A.
+
+A PC that is awake holds D+ and D- low, so it should read as SDP or CDP. A
+laptop or hub that charges while it sleeps may read as OCP. 1.5 A is then
+still within what it offers on CC, which is checked every 5 s and at each
+change. If it wakes up and becomes a USB host, dwc3 reports the bus reset
+and the charger goes back to 500 mA.
+
+Only the readings are from hardware; not run at 1.5 A yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 23 +++++++++++++++-------
+ 1 file changed, 16 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index 558c56b8e..71333b16f 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -114,6 +114,7 @@
+ #define  USBIN_APSD_QC2			BIT(5)
+ #define  USBIN_APSD_FLOAT		BIT(4)
+ #define  USBIN_APSD_DCP			BIT(3)
++#define  USBIN_APSD_OCP			BIT(1)	/* "other": resistors on D+/D- */
+ #define  USBIN_APSD_MASK		GENMASK(6, 0)
+ #define USBIN_INT_RT_STS		0x310
+ #define  USBIN_UV_RT_STS		BIT(2)
+@@ -241,15 +242,15 @@ enum {
+  * of them, the lowest that every source counted as one can give:
+  *  - a BC1.2 dedicated charging port (D+ and D- shorted): a device may take
+  *    1.5 A; doha's stock driver takes 2 A (DCP_CURRENT_UA);
+- *  - a type-C source that advertises 1.5 or 3 A on CC and has no data lines
+- *    (stock: 1.5 or 3 A).
++ *  - a type-C source that advertises 1.5 or 3 A on CC and has no data lines,
++ *    or a charger's fixed voltages on them (stock: 1.5 or 3 A).
+  * A charger rated below it (old 1 A ones) is held by the hardware's AICL,
+  * which lowers the current when VBUS sags to the threshold (4.4 V, the
+  * PMIC's default, also stock's), so no raise unless AICL reads back as on.
+  *
+  * Everything else stays at 500 mA: SDP and CDP (a PC, whatever its CC pin
+- * advertises), "other" chargers with resistors on D+/D-, no or unknown
+- * result, a registered USB host (usb_host), VBUS outside 4.3..5.6 V.
++ * advertises), "other" chargers without 1.5 or 3 A on CC (stock: 1 A), no or
++ * unknown result, a registered USB host (usb_host), VBUS outside 4.3..5.6 V.
+  *
+  * The battery then gets at most 1.5 A (0.375 C) and only from 15 to 45 C,
+  * where stock's zone allows 3 A; in the colder and warmer zones, where stock
+@@ -688,7 +689,7 @@ enum pmi632_source {
+ 	SRC_NONE,	/* no VBUS */
+ 	SRC_USB,	/* a PC, or anything not known to be a wall charger */
+ 	SRC_DCP,	/* BC1.2 dedicated charging port, QC chargers included */
+-	SRC_TYPEC,	/* type-C source without data lines, 1.5 or 3 A */
++	SRC_TYPEC,	/* type-C charger advertising 1.5 or 3 A, not a DCP */
+ };
+ 
+ static const char *const pmi632_source_names[] = {
+@@ -1036,8 +1037,16 @@ static enum pmi632_source pmi632_get_source(struct pmi632_chg *chg)
+ 	    res == (USBIN_APSD_DCP | USBIN_APSD_QC2) ||
+ 	    res == (USBIN_APSD_DCP | USBIN_APSD_QC3))
+ 		return SRC_DCP;
+-	/* An A-to-C cable's resistor says nothing about the charger */
+-	if (res == USBIN_APSD_FLOAT && snk != TYPEC_SNK_RP_STD &&
++	/*
++	 * No data lines, or a charger's own voltages on them (OCP; a 65 W PD
++	 * charger reads so): only with 1.5 or 3 A on CC, which the source then
++	 * offers whatever the data lines say. Not over an A-to-C cable: its
++	 * resistor says nothing about the charger. A laptop or hub may read as
++	 * OCP too, in a charge-while-asleep mode. If it becomes a USB host
++	 * later, its bus reset sets usb_host above.
++	 */
++	if ((res == USBIN_APSD_FLOAT || res == USBIN_APSD_OCP) &&
++	    snk != TYPEC_SNK_RP_STD &&
+ 	    !(cable & TYPEC_LEGACY_CABLE_MASK))
+ 		return SRC_TYPEC;
+ 	return SRC_USB;
+-- 
+2.53.0
+

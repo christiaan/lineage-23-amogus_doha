@@ -1,0 +1,215 @@
+From e9cd6c01e52944186c0dcaac225d7b7d66810ebe Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 25 Dec 2026 20:22:47 +0000
+Subject: [PATCH] net: ipa: bound the pipeline clear wait and pass command
+ timeouts up
+
+ipa_cmd_pipeline_clear_wait() waits for the tagged status packet that
+the pipeline clear sends to the AP LAN RX endpoint, with no timeout. It
+runs from ipa_endpoint_modem_exception_reset_all(), i.e. from the SSR
+notifier on every modem stop or crash. On doha two reboots of p1236
+hung for good behind that notifier (see the previous patch), and this
+wait is one of the two candidates the logs can't tell apart.
+
+Wait at most GSI_TRANS_TIMEOUT (1 s), as Vladimir Lypak's 2021 RFC did,
+log it with the caller, and return -ETIMEDOUT. A packet that arrives
+later completes ipa->completion with nobody waiting; the next pipeline
+clear reinitializes it before it sends anything, so the only cost is
+that a very late packet could end a later clear early, which is no worse
+than the state the timeout already reports.
+
+Also return gsi_trans_commit_wait()'s result from the functions that
+issue immediate commands (filter and route table reset, hash flush,
+table and memory setup, modem memory zeroing, exception endpoint reset)
+instead of 0. Their callers already handle errors: ipa_table_reset()
+and ipa_modem_crashed() log and carry on, ipa_setup() fails. The
+exception reset skips the pipeline clear wait when its commands timed
+out, because then the tagged packet can't come either. So a stalled
+command channel costs about one second per command group (five on the
+modem crash path) instead of a hang.
+
+Link: https://lkml.indiana.edu/2109.2/04403.html
+Link: https://lkml.iu.edu/hypermail/linux/kernel/2110.2/02216.html
+Refs #252, #87
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/ipa/ipa_cmd.c      | 20 ++++++++++++++++++--
+ drivers/net/ipa/ipa_cmd.h      |  5 ++++-
+ drivers/net/ipa/ipa_endpoint.c | 12 ++++++++----
+ drivers/net/ipa/ipa_mem.c      |  9 +++++----
+ drivers/net/ipa/ipa_table.c    | 16 ++++------------
+ 5 files changed, 39 insertions(+), 23 deletions(-)
+
+diff --git a/drivers/net/ipa/ipa_cmd.c b/drivers/net/ipa/ipa_cmd.c
+index 984311a9a..a3ee8530b 100644
+--- a/drivers/net/ipa/ipa_cmd.c
++++ b/drivers/net/ipa/ipa_cmd.c
+@@ -8,6 +8,7 @@
+ #include <linux/bits.h>
+ #include <linux/device.h>
+ #include <linux/dma-direction.h>
++#include <linux/jiffies.h>
+ #include <linux/types.h>
+ 
+ #include "gsi.h"
+@@ -614,9 +615,24 @@ u32 ipa_cmd_pipeline_clear_count(void)
+ 	return 4;
+ }
+ 
+-void ipa_cmd_pipeline_clear_wait(struct ipa *ipa)
++int ipa_cmd_pipeline_clear_wait(struct ipa *ipa)
+ {
+-	wait_for_completion(&ipa->completion);
++	unsigned long timeout = msecs_to_jiffies(GSI_TRANS_TIMEOUT);
++
++	/* The completion is signaled by the tagged status packet the
++	 * pipeline clear sends to the AP LAN RX endpoint.  If that never
++	 * comes, report it rather than block (e.g. a modem stop) forever.
++	 * A late packet completes ipa->completion with nobody waiting;
++	 * the next pipeline clear reinitializes it before it starts.
++	 */
++	if (!wait_for_completion_timeout(&ipa->completion, timeout)) {
++		dev_err(ipa->dev,
++			"pipeline clear: no tagged status after %u ms, from %ps\n",
++			GSI_TRANS_TIMEOUT, __builtin_return_address(0));
++		return -ETIMEDOUT;
++	}
++
++	return 0;
+ }
+ 
+ /* Allocate a transaction for the command TX endpoint */
+diff --git a/drivers/net/ipa/ipa_cmd.h b/drivers/net/ipa/ipa_cmd.h
+index 2077fdbad..9ec38138c 100644
+--- a/drivers/net/ipa/ipa_cmd.h
++++ b/drivers/net/ipa/ipa_cmd.h
+@@ -137,8 +137,11 @@ u32 ipa_cmd_pipeline_clear_count(void);
+ /**
+  * ipa_cmd_pipeline_clear_wait() - Wait pipeline clear to complete
+  * @ipa:	- IPA pointer
++ *
++ * Return:	0 if the pipeline cleared, or -ETIMEDOUT after
++ *		GSI_TRANS_TIMEOUT milliseconds
+  */
+-void ipa_cmd_pipeline_clear_wait(struct ipa *ipa);
++int ipa_cmd_pipeline_clear_wait(struct ipa *ipa);
+ 
+ /**
+  * ipa_cmd_trans_alloc() - Allocate a transaction for the command TX endpoint
+diff --git a/drivers/net/ipa/ipa_endpoint.c b/drivers/net/ipa/ipa_endpoint.c
+index 0bd9b9fbb..4e12e9ecb 100644
+--- a/drivers/net/ipa/ipa_endpoint.c
++++ b/drivers/net/ipa/ipa_endpoint.c
+@@ -602,6 +602,7 @@ int ipa_endpoint_modem_exception_reset_all(struct ipa *ipa)
+ 	struct gsi_trans *trans;
+ 	u32 endpoint_id;
+ 	u32 count;
++	int ret;
+ 
+ 	/* We need one command per modem TX endpoint, plus the commands
+ 	 * that clear the pipeline.
+@@ -636,11 +637,14 @@ int ipa_endpoint_modem_exception_reset_all(struct ipa *ipa)
+ 
+ 	ipa_cmd_pipeline_clear_add(trans);
+ 
+-	gsi_trans_commit_wait(trans);
+-
+-	ipa_cmd_pipeline_clear_wait(ipa);
++	/* If the commands themselves didn't complete, the tagged status
++	 * packet that ends the pipeline clear won't come either.
++	 */
++	ret = gsi_trans_commit_wait(trans);
++	if (ret)
++		return ret;
+ 
+-	return 0;
++	return ipa_cmd_pipeline_clear_wait(ipa);
+ }
+ 
+ static void ipa_endpoint_init_cfg(struct ipa_endpoint *endpoint)
+diff --git a/drivers/net/ipa/ipa_mem.c b/drivers/net/ipa/ipa_mem.c
+index 078d32a18..4b8f80d91 100644
+--- a/drivers/net/ipa/ipa_mem.c
++++ b/drivers/net/ipa/ipa_mem.c
+@@ -84,6 +84,7 @@ int ipa_mem_setup(struct ipa *ipa)
+ 	u32 offset;
+ 	u16 size;
+ 	u32 val;
++	int ret;
+ 
+ 	/* Get a transaction to define the header memory region and to zero
+ 	 * the processing context and modem memory regions.
+@@ -111,7 +112,9 @@ int ipa_mem_setup(struct ipa *ipa)
+ 	ipa_mem_zero_region_add(trans, IPA_MEM_AP_PROC_CTX);
+ 	ipa_mem_zero_region_add(trans, IPA_MEM_MODEM);
+ 
+-	gsi_trans_commit_wait(trans);
++	ret = gsi_trans_commit_wait(trans);
++	if (ret)
++		return ret;
+ 
+ 	/* Tell the hardware where the processing context area is located */
+ 	mem = ipa_mem_find(ipa, IPA_MEM_MODEM_PROC_CTX);
+@@ -431,9 +434,7 @@ int ipa_mem_zero_modem(struct ipa *ipa)
+ 	ipa_mem_zero_region_add(trans, IPA_MEM_MODEM_PROC_CTX);
+ 	ipa_mem_zero_region_add(trans, IPA_MEM_MODEM);
+ 
+-	gsi_trans_commit_wait(trans);
+-
+-	return 0;
++	return gsi_trans_commit_wait(trans);
+ }
+ 
+ /**
+diff --git a/drivers/net/ipa/ipa_table.c b/drivers/net/ipa/ipa_table.c
+index 4e4a3f8aa..0fc81101b 100644
+--- a/drivers/net/ipa/ipa_table.c
++++ b/drivers/net/ipa/ipa_table.c
+@@ -258,9 +258,7 @@ ipa_filter_reset_table(struct ipa *ipa, bool hashed, bool ipv6, bool modem)
+ 		ipa_table_reset_add(trans, true, hashed, ipv6, endpoint_id, 1);
+ 	}
+ 
+-	gsi_trans_commit_wait(trans);
+-
+-	return 0;
++	return gsi_trans_commit_wait(trans);
+ }
+ 
+ /* Theoretically, each filter table could have more filter slots to
+@@ -321,9 +319,7 @@ static int ipa_route_reset(struct ipa *ipa, bool modem)
+ 		ipa_table_reset_add(trans, false, true, true, first, count);
+ 	}
+ 
+-	gsi_trans_commit_wait(trans);
+-
+-	return 0;
++	return gsi_trans_commit_wait(trans);
+ }
+ 
+ void ipa_table_reset(struct ipa *ipa, bool modem)
+@@ -378,9 +374,7 @@ int ipa_table_hash_flush(struct ipa *ipa)
+ 
+ 	ipa_cmd_register_write_add(trans, reg_offset(reg), val, val, false);
+ 
+-	gsi_trans_commit_wait(trans);
+-
+-	return 0;
++	return gsi_trans_commit_wait(trans);
+ }
+ 
+ static void ipa_table_init_add(struct gsi_trans *trans, bool filter, bool ipv6)
+@@ -479,9 +473,7 @@ int ipa_table_setup(struct ipa *ipa)
+ 	ipa_table_init_add(trans, true, false);
+ 	ipa_table_init_add(trans, true, true);
+ 
+-	gsi_trans_commit_wait(trans);
+-
+-	return 0;
++	return gsi_trans_commit_wait(trans);
+ }
+ 
+ /**
+-- 
+2.53.0
+

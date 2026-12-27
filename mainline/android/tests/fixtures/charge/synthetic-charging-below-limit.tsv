@@ -1,0 +1,5 @@
+# SYNTHETIC, not from hardware: hand-made rows in the p1223c-2 column format for charge-check.sh selftest (#302). Charging below 4.2 V: current flows, voltage rises.
+uptime	adb	status	charge_control	behaviour	start_thr	end_thr	limit	online	voltage_now	current_now	capacity	health
+0	ok	Charging	on	-	-	-	-	1	3900000	500000	60	Good
+10	ok	Charging	on	-	-	-	-	1	3920000	500000	61	Good
+20	ok	Charging	on	-	-	-	-	1	3941000	498000	61	Good

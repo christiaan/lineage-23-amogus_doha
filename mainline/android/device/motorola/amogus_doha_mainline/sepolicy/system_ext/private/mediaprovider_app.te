@@ -1,0 +1,11 @@
+# NTFS microSD cards (#367, #231). MediaProvider scans /storage/<uuid> and
+# lstat()s every entry; ntfs-3g shows Windows junctions ("Documents and
+# Settings", "Program Files/WindowsApps/...") as symlinks, labelled fuseblk
+# like the rest of the card. AOSP allows only fuseblk dir and file, so the scan
+# logged 492 getattr denials on a Windows system drive (p1222e-p302):
+#   avc: denied { getattr } comm="pool-4-thread-3" dev="mmcblk1p1"
+#   scontext=u:r:mediaprovider_app tcontext=u:object_r:fuseblk:s0 tclass=lnk_file
+# getattr only: it can see the entry is a link, not read or follow it.
+# In system_ext's private policy because the vendor policy can't name
+# mediaprovider_app.
+allow mediaprovider_app fuseblk:lnk_file getattr;

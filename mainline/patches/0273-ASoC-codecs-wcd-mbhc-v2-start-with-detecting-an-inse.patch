@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 16:51:22 +0000
+Subject: [PATCH] ASoC: codecs: wcd-mbhc-v2: start with detecting an insertion
+
+MECH_DETECTION_TYPE says whether the next mechanical interrupt is for an
+insertion or a removal, and the work toggles it at each one. It is never
+initialised. If the sound card goes away with a plug in the jack, for
+example because the DSP restarts, the register cache keeps "removal"
+while the new instance starts with no plug. The plug is then not
+reported, and its removal only sets the type right again and isn't
+reported either: user space keeps playing to an empty jack.
+
+Set it to insertion when the detection starts, with the detection off as
+after a reset, so that a plug that is in raises the interrupt.
+
+Found by reading the code, not seen on hardware.
+
+Fixes: 0e5c9e7ff899 ("ASoC: codecs: wcd: add multi button Headset detection support")
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/soc/codecs/wcd-mbhc-v2.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/sound/soc/codecs/wcd-mbhc-v2.c b/sound/soc/codecs/wcd-mbhc-v2.c
+index 850be84d6..59940c7b7 100644
+--- a/sound/soc/codecs/wcd-mbhc-v2.c
++++ b/sound/soc/codecs/wcd-mbhc-v2.c
+@@ -775,6 +775,14 @@ static int wcd_mbhc_initialise(struct wcd_mbhc *mbhc)
+ 	else
+ 		mbhc->swap_thr = GND_MIC_SWAP_THRESHOLD;
+ 
++	/*
++	 * Wait for an insertion, as after a reset. The registers can still be
++	 * from before the component was removed, with a plug in and waiting for
++	 * its removal, but current_plug is none now.
++	 */
++	wcd_mbhc_write_field(mbhc, WCD_MBHC_L_DET_EN, 0);
++	wcd_mbhc_write_field(mbhc, WCD_MBHC_MECH_DETECTION_TYPE, 1);
++
+ 	/* setup HS detection */
+ 	if (mbhc->mbhc_cb->hph_pull_up_control_v2)
+ 		mbhc->mbhc_cb->hph_pull_up_control_v2(component,
+-- 
+2.53.0
+

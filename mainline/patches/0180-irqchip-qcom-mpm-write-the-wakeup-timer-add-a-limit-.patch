@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 16 Dec 2026 17:49:49 +0000
+Subject: [PATCH] irqchip/qcom-mpm: write the wakeup timer, add a limit for
+ tests
+
+The vMPM starts with a 64-bit timer that the driver never writes, so the
+RPM would program whatever the boot loader left there. 4.14 writes it
+before every system sleep. Write "never", which is right for suspend:
+the RTC wakes through pin 86. (4.14 writes the memory-mapped timer's
+compare value instead, the next broadcast tick, which in suspend is no
+earlier.)
+
+For tests, wake_limit_s=<seconds> writes now + limit instead and wakes
+the system when the RPM reports back after it, a wakeup that needs no pin
+map (4.14 has the same as sleep_time_override). Also log the enabled and
+pending pins for each wakeup from the RPM.
+
+Only runs when the MPM's power domain goes off, which nothing does until
+the system domain (later patch) is switched on.
+
+Untested on hardware (doha #232): builds without warnings.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/irqchip/irq-qcom-mpm.c | 57 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 57 insertions(+)
+
+diff --git a/drivers/irqchip/irq-qcom-mpm.c b/drivers/irqchip/irq-qcom-mpm.c
+index 86cc3589c..694655f51 100644
+--- a/drivers/irqchip/irq-qcom-mpm.c
++++ b/drivers/irqchip/irq-qcom-mpm.c
+@@ -21,6 +21,9 @@
+ #include <linux/slab.h>
+ #include <linux/soc/qcom/irq.h>
+ #include <linux/spinlock.h>
++#include <linux/suspend.h>
++
++#include <clocksource/arm_arch_timer.h>
+ 
+ /*
+  * This is the driver for Qualcomm MPM (MSM Power Manager) interrupt controller,
+@@ -63,6 +66,10 @@
+  *
+  */
+ 
++/* The two timer words come before the registers below */
++#define MPM_TIMER_LO		0x0
++#define MPM_TIMER_HI		0x4
++
+ #define MPM_REG_ENABLE		0
+ #define MPM_REG_FALLING_EDGE	1
+ #define MPM_REG_RISING_EDGE	2
+@@ -85,8 +92,15 @@ struct qcom_mpm_priv {
+ 	unsigned int reg_stride;
+ 	struct irq_domain *domain;
+ 	struct generic_pm_domain genpd;
++	u64 wake_at;		/* counter value of the test limit, 0: none */
++	unsigned int notified;	/* times the RPM was told we go to sleep */
+ };
+ 
++/* doha #232 test: wake up after this long even if no wakeup interrupt comes */
++static unsigned int wake_limit_s;
++module_param(wake_limit_s, uint, 0644);
++MODULE_PARM_DESC(wake_limit_s, "Wake the system after this many seconds in suspend (0: no limit)");
++
+ static u32 qcom_mpm_read(struct qcom_mpm_priv *priv, unsigned int reg,
+ 			 unsigned int index)
+ {
+@@ -261,6 +275,34 @@ static const struct irq_domain_ops qcom_mpm_ops = {
+ 	.translate	= irq_domain_translate_twocell,
+ };
+ 
++/*
++ * The RPM copies this compare value (19.2 MHz system counter) to the MPM,
++ * where it's the only timer that can wake the SoC: the CPU and memory-mapped
++ * timers stop with XO. The boot loader's value could be anything, so it must
++ * be written every time.
++ *
++ * Only right in system suspend, where no kernel timer runs: then "never" is
++ * correct and the RTC wakes through a pin. For CPU idle it'd have to be the
++ * next hrtimer, see the "Program wakeup timer" patch on the list (not merged).
++ */
++static void mpm_write_timer(struct qcom_mpm_priv *priv)
++{
++	unsigned int limit = READ_ONCE(wake_limit_s);
++	u64 wake = U64_MAX;
++
++	priv->wake_at = 0;
++	if (limit) {
++		wake = arch_timer_read_counter() + (u64)limit * arch_timer_get_rate();
++		priv->wake_at = wake;
++	}
++
++	writel_relaxed(lower_32_bits(wake), priv->base + MPM_TIMER_LO);
++	writel_relaxed(upper_32_bits(wake), priv->base + MPM_TIMER_HI);
++
++	/* Ensure the write is completed */
++	wmb();
++}
++
+ /* Triggered by RPM when system resumes from deep sleep */
+ static irqreturn_t qcom_mpm_handler(int irq, void *dev_id)
+ {
+@@ -270,6 +312,15 @@ static irqreturn_t qcom_mpm_handler(int irq, void *dev_id)
+ 	unsigned long flags;
+ 	int i, j;
+ 
++	/* The RPM may wake us a little early: allow a second */
++	if (priv->wake_at &&
++	    arch_timer_read_counter() + arch_timer_get_rate() >= priv->wake_at) {
++		priv->wake_at = 0;
++		pr_info("mpm: woken by the %u s limit\n", wake_limit_s);
++		pm_system_wakeup();
++		ret = IRQ_HANDLED;
++	}
++
+ 	for (i = 0; i < priv->reg_stride; i++) {
+ 		raw_spin_lock_irqsave(&priv->lock, flags);
+ 		enable = qcom_mpm_read(priv, MPM_REG_ENABLE, i);
+@@ -277,6 +328,9 @@ static irqreturn_t qcom_mpm_handler(int irq, void *dev_id)
+ 		pending &= enable;
+ 		raw_spin_unlock_irqrestore(&priv->lock, flags);
+ 
++		pr_info("mpm: sleep %u, word %d: enabled %08lx, pending %08lx\n",
++			priv->notified, i, enable, pending);
++
+ 		for_each_set_bit(j, &pending, 32) {
+ 			unsigned int pin = 32 * i + j;
+ 			struct irq_desc *desc = irq_resolve_mapping(priv->domain, pin);
+@@ -301,12 +355,15 @@ static int mpm_pd_power_off(struct generic_pm_domain *genpd)
+ 	for (i = 0; i < priv->reg_stride; i++)
+ 		qcom_mpm_write(priv, MPM_REG_STATUS, i, 0);
+ 
++	mpm_write_timer(priv);
++
+ 	/* Notify RPM to write vMPM into HW */
+ 	ret = mbox_send_message(priv->mbox_chan, NULL);
+ 	if (ret < 0)
+ 		return ret;
+ 
+ 	mbox_client_txdone(priv->mbox_chan, 0);
++	priv->notified++;
+ 
+ 	return 0;
+ }
+-- 
+2.53.0
+

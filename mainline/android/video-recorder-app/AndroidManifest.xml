@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Test app for #238: camera2 + MediaRecorder, no AndroidX. See README.md. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.doha.videorecorder">
+
+    <uses-sdk android:minSdkVersion="35" android:targetSdkVersion="37" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+
+    <application android:label="DohaVideoRecorder" android:allowBackup="false">
+        <activity android:name=".RecordActivity"
+            android:exported="true"
+            android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize|density"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask" />
+    </application>
+</manifest>

@@ -4,6 +4,10 @@ Date: Tue, 28 Apr 2020 16:11:12 +0200
 Subject: [PATCH 096/115] ASoC: qdsp6: Add driver for Q6 Core Voice Processor
  (q6cvp)
 
+Add the Q6 Core Voice Processor (CVP) service driver. It configures the
+voice processing (volume, mute, topology) of a voice session through the
+ADSP, on top of the shared q6voice session management.
+
 Signed-off-by: Stephan Gerhold <stephan@gerhold.net>
 (cherry picked from commit d04fd7b3a87367c039034969004c34772ad19381)
 Link: https://github.com/msm8916-mainline/linux
@@ -187,7 +191,7 @@ index 000000000..3549d3f14
 +
 +MODULE_AUTHOR("Stephan Gerhold <stephan@gerhold.net>");
 +MODULE_DESCRIPTION("Q6 Core Voice Processor");
-+MODULE_LICENSE("GPL v2");
++MODULE_LICENSE("GPL");
 diff --git a/sound/soc/qcom/qdsp6/q6cvp.h b/sound/soc/qcom/qdsp6/q6cvp.h
 new file mode 100644
 index 000000000..2381a3cfe

@@ -1,0 +1,61 @@
+From 4c9e0fe480e6f002b6eec4a2ac65a36c63c4c672 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Tue, 22 Dec 2026 20:00:00 +0000
+Subject: [PATCH] hwrng: qcom: register the qcom,prng-ee block as a hwrng
+
+On SM6125 (doha) the only RNG node is rng@1b53000, "qcom,prng-ee".
+qcom_rng_probe() binds it but registers nothing, because the prng-ee
+match data has hwrng_support = false: it prints "TRNG support not
+detected" and returns 0. Since the crypto_rng interface was removed
+from this driver, a prng-ee node gives Linux no RNG at all, so
+/dev/hw_random has no source (rng_current is "none", read gives
+ENODEV) and Android's prng_seeder parks itself at every boot
+("Hanging forever because setup failed: Timed out initializing
+conditioner", #87, p1223i-1 with CONFIG_HW_RANDOM_QCOM=y).
+
+The prng-ee block is readable from Linux: the vendor kernel of this
+phone (msm-4.14 trinket.dtsi, qrng@1b53000 "qcom,msm-rng",
+"qcom,no-qrng-config", clock GCC_PRNG_AHB_CLK) registers it as a hwrng
+and reads PRNG_STATUS/PRNG_DATA_OUT directly, leaving the config
+registers to TrustZone. The hwrng path here does exactly that: enable
+the "core" clock, poll PRNG_STATUS, read PRNG_DATA_OUT. It never writes
+PRNG_CONFIG or PRNG_LFSR_CFG.
+
+Upstream has not vouched for the PRNG block's entropy (hwrng support
+was added for the newer SP800-90B "qcom,trng" only), so this patch does
+not decide how much the kernel credits: the doha command line sets
+rng_core.default_quality=0, which mixes the output into the input pool
+without crediting it. prng_seeder only needs a readable /dev/hw_random.
+
+Also affects the ACPI QCOM8160 id, which shares the prng-ee data.
+Needs an image test.
+---
+ drivers/char/hw_random/qcom-rng.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/char/hw_random/qcom-rng.c b/drivers/char/hw_random/qcom-rng.c
+index 6040f24..fcb2fbe 100644
+--- a/drivers/char/hw_random/qcom-rng.c
++++ b/drivers/char/hw_random/qcom-rng.c
+@@ -133,8 +133,17 @@ static struct qcom_rng_match_data qcom_prng_match_data = {
+ 	.hwrng_support = false,
+ };
+ 
++/*
++ * The "-ee" block is the execution-environment view of the PRNG: TrustZone
++ * owns PRNG_CONFIG and PRNG_LFSR_CFG and has already enabled the core, so
++ * this driver only enables the clock and reads PRNG_STATUS/PRNG_DATA_OUT,
++ * which is all the hwrng path does. The downstream msm-rng driver of the
++ * SM6125 vendor kernel ("qcom,no-qrng-config") registers the same block as
++ * a hwrng the same way. How much entropy to credit is left to
++ * rng_core.default_quality on the command line.
++ */
+ static struct qcom_rng_match_data qcom_prng_ee_match_data = {
+-	.hwrng_support = false,
++	.hwrng_support = true,
+ };
+ 
+ static struct qcom_rng_match_data qcom_trng_match_data = {
+-- 
+2.53.0
+

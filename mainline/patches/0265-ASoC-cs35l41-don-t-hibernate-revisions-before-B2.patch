@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Sat, 26 Dec 2026 13:50:09 +0000
+Subject: [PATCH] ASoC: cs35l41: don't hibernate revisions before B2
+
+On doha (two CS35L41 rev B0) the speaker works once after boot and then
+stays silent until a reboot (doha #366):
+
+  cs35l41 1-0041: Wake failed, re-enter hibernate: -42
+  cs35l41 1-0041: Timed out waking device
+  cs35l41 1-0041: Enable(1) failed: -110
+
+Runtime suspend puts the amplifier into hibernation 3 s after a stream if
+its DSP firmware is running. The wake command is then acknowledged on I2C,
+but the firmware never reports the PAUSED state: the mailbox status stays
+0. A system suspend is not needed for this. It also happens 19 s after the
+first stream of a boot that had not suspended yet.
+
+Cirrus's own out-of-tree driver never hibernates these parts: it sets
+CS35L41_HIBERNATE_INCOMPATIBLE for revisions A0 and B0, and allows
+hibernation only on B2, and only if the device tree asks for it. The
+driver that Motorola shipped on doha knows only A0 and B0 and has no
+hibernate commands at all. The 2019 firmware that goes with it (v0.3.0)
+may not know them either, but that has not been checked.
+
+So only hibernate revision B2. On older ones runtime suspend now does
+nothing, as it already does when no firmware is running. The output stage
+and the boost converter are still switched off at the end of each stream
+(GLOBAL_EN), and the firmware is paused. That is also the idle state of
+the vendor driver. It costs the difference between that state and
+hibernation in idle current, which has not been measured.
+
+A failed wake on a B2 part is still not recovered. That would need a chip
+reset and a new firmware download from the resume callback, and can't be
+tested on doha.
+
+Not tested on hardware (doha #366): the cs35l41 objects build without
+warnings (W=1 KCFLAGS=-Werror, p1240k config).
+
+Link: https://android.googlesource.com/kernel/google-modules/amplifiers/+/refs/heads/android-gs-shusky-udc-d1/cs35l41/cs35l41.c
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ sound/soc/codecs/cs35l41.c | 9 +++++++--
+ sound/soc/codecs/cs35l41.h | 1 +
+ 2 files changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/codecs/cs35l41.c b/sound/soc/codecs/cs35l41.c
+index 0e40444a1..525d6e4b1 100644
+--- a/sound/soc/codecs/cs35l41.c
++++ b/sound/soc/codecs/cs35l41.c
+@@ -1289,6 +1289,9 @@ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *
+ 		goto err;
+ 	}
+ 
++	/* Revisions before B2 can enter hibernation but do not come back */
++	cs35l41->can_hibernate = reg_revid == CS35L41_REVID_B2;
++
+ 	cs35l41_test_key_unlock(cs35l41->dev, cs35l41->regmap);
+ 
+ 	ret = cs35l41_register_errata_patch(cs35l41->dev, cs35l41->regmap, reg_revid);
+@@ -1399,7 +1402,8 @@ static int cs35l41_runtime_suspend(struct device *dev)
+ 
+ 	dev_dbg(cs35l41->dev, "Runtime suspend\n");
+ 
+-	if (!cs35l41->dsp.preloaded || !cs35l41->dsp.cs_dsp.running)
++	if (!cs35l41->can_hibernate || !cs35l41->dsp.preloaded ||
++	    !cs35l41->dsp.cs_dsp.running)
+ 		return 0;
+ 
+ 	wm_adsp_hibernate(&cs35l41->dsp, true);
+@@ -1418,7 +1422,8 @@ static int cs35l41_runtime_resume(struct device *dev)
+ 
+ 	dev_dbg(cs35l41->dev, "Runtime resume\n");
+ 
+-	if (!cs35l41->dsp.preloaded || !cs35l41->dsp.cs_dsp.running)
++	if (!cs35l41->can_hibernate || !cs35l41->dsp.preloaded ||
++	    !cs35l41->dsp.cs_dsp.running)
+ 		return 0;
+ 
+ 	regcache_cache_only(cs35l41->regmap, false);
+diff --git a/sound/soc/codecs/cs35l41.h b/sound/soc/codecs/cs35l41.h
+index c85cbc1dd..90ee730e1 100644
+--- a/sound/soc/codecs/cs35l41.h
++++ b/sound/soc/codecs/cs35l41.h
+@@ -31,6 +31,7 @@ struct cs35l41_private {
+ 	struct regmap *regmap;
+ 	struct regulator_bulk_data supplies[CS35L41_NUM_SUPPLIES];
+ 	int irq;
++	bool can_hibernate;
+ 	/* GPIO for /RST */
+ 	struct gpio_desc *reset_gpio;
+ };
+-- 
+2.53.0
+

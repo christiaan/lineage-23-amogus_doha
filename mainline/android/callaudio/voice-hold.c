@@ -46,6 +46,26 @@ static void set_int(struct snd_pcm_hw_params *p, int var, unsigned int value)
 	i->integer = 1;
 }
 
+/* digits only, 1..maxlen of them: strtol/atoi accept signs, blanks and
+ * "../" must not reach the device path */
+static int number(const char *s, size_t maxlen, long *out)
+{
+	size_t n = strlen(s), i;
+	long v = 0;
+
+	if (n == 0 || n > maxlen)
+		return -1;
+	for (i = 0; i < n; i++) {
+		if (s[i] < '0' || s[i] > '9')
+			return -1;
+		v = v * 10 + (s[i] - '0');
+	}
+	*out = v;
+	return 0;
+}
+
+/* Returns the fd, kept open on purpose: the PCM stays prepared while it is
+ * open. On an error the fd is closed. */
 static int hold(const char *card, const char *device, char direction)
 {
 	struct snd_pcm_hw_params p;
@@ -75,6 +95,7 @@ static int hold(const char *card, const char *device, char direction)
 	set_int(&p, SNDRV_PCM_HW_PARAM_PERIODS, 2);
 	if (ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &p) < 0) {
 		fprintf(stderr, "hw_params %s: %s\n", path, strerror(errno));
+		close(fd);
 		return -1;
 	}
 	return fd;
@@ -82,11 +103,14 @@ static int hold(const char *card, const char *device, char direction)
 
 int main(int argc, char **argv)
 {
-	int seconds = argc == 4 ? atoi(argv[3]) : 0;
-	int playback, capture, sig;
+	long seconds = 0, card, device;
+	int playback, capture, sig = 0, err;
+	pid_t parent = getppid();
 	sigset_t set;
 
-	if (seconds <= 0) {
+	/* at most 86400 s (a day), 7 digits at most, digits only */
+	if (argc != 4 || number(argv[1], 3, &card) || number(argv[2], 3, &device) ||
+	    number(argv[3], 7, &seconds) || seconds <= 0 || seconds > 86400) {
 		fprintf(stderr, "usage: %s CARD DEVICE SECONDS\n", argv[0]);
 		return 2;
 	}
@@ -97,13 +121,18 @@ int main(int argc, char **argv)
 	sigaddset(&set, SIGALRM);
 	sigprocmask(SIG_BLOCK, &set, NULL);
 	prctl(PR_SET_PDEATHSIG, SIGTERM);
+	/* the parent may have died before the prctl: no signal will come */
+	if (getppid() != parent)
+		return 1;
 
 	playback = hold(argv[1], argv[2], 'p');
 	if (playback < 0)
 		return 1;
 	capture = hold(argv[1], argv[2], 'c');
-	if (capture < 0)
+	if (capture < 0) {
+		close(playback);
 		return 1;
+	}
 	if (ioctl(playback, SNDRV_PCM_IOCTL_PREPARE) < 0) {
 		perror("prepare playback");
 		return 1;
@@ -115,8 +144,12 @@ int main(int argc, char **argv)
 	printf("ready\n");
 	fflush(stdout);
 
-	alarm(seconds);
-	sigwait(&set, &sig);
+	alarm((unsigned int)seconds);
+	/* sigwait returns an error number (not -1) and leaves sig alone */
+	while ((err = sigwait(&set, &sig)) != 0) {
+		if (err != EINTR)
+			return 1;
+	}
 	printf("%s\n", sig == SIGALRM ? "timeout" : "stopped");
 	return 0;
 }

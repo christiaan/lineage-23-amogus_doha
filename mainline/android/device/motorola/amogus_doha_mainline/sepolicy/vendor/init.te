@@ -3,3 +3,7 @@
 # vendor_configs_file (p253i: avc denied mounton on that type), and the
 # stock policy lets init mount only on vendor_file directories.
 allow init vendor_configs_file:file mounton;
+
+# Deep sleep gates (#232): init.doha.rc writes the three module parameters
+# at boot (sysfs_doha_deepsleep, genfs_contexts).
+allow init sysfs_doha_deepsleep:file w_file_perms;

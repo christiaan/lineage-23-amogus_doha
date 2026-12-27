@@ -12,7 +12,7 @@ trinket's differences: TEST_CTL_U bit 0 cleared instead of set, the
 APB clock, and the XO clock registered as critical. GDSC wait values
 and resets come from QCS615 (not in the downstream clock driver).
 
-Link: Forgejo christiaan/doha_android#223
+Forgejo: christiaan/doha_android#223
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  drivers/clk/qcom/Kconfig          |  11 +

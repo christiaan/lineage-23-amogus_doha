@@ -1,0 +1,18 @@
+    Latest received frame:
+      Dumping camera metadata array: 44 / 44 entries, 56 / 56 bytes of extra data.
+        Version: 1, Flags: 00000000
+        android.colorCorrection.aberrationMode (00003): byte[1]
+          [OFF ]
+        android.control.aeAntibandingMode (10000): byte[1]
+          [OFF ]
+        android.control.aeExposureCompensation (10001): int32[1]
+          [0 ]
+        android.control.aeLock (10002): byte[1]
+          [OFF ]
+        android.control.aeMode (10003): byte[1]
+          [ON ]
+        android.control.aeTargetFpsRange (10005): int32[2]
+          [15 30 ]
+        android.control.aePrecaptureTrigger (10006): byte[1]
+          [IDLE ]
+        android.control.afMode (10007): byte[1]

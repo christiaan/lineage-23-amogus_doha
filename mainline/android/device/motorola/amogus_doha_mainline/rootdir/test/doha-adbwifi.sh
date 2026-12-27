@@ -38,26 +38,34 @@
 #                   wakes the host, which answers it (no GTK rekey offload).
 #
 # Wakelock: "adbwifi" in /sys/power/wake_lock while /proc/net/tcp or tcp6
-# has a socket with local port 5555 (15B3) in state 01 (ESTABLISHED);
-# released 60 s after the last one is gone. The sleeps count
+# has a socket in state 01 (ESTABLISHED) whose local address is wlan0's
+# current IPv4 or IPv6 address (also the IPv4-mapped form adbd's dual-stack
+# socket shows in tcp6) and local port 5555 (15B3); a session over rmnet,
+# USB or lo doesn't count. Released 60 s after the last one is gone.
+#
+# Firewall (#254): adbd listens on every interface, rmnet_data* (mobile
+# data) included. While this runs, chain doha_adb in filter INPUT
+# (iptables and ip6tables) drops TCP port 5555 from every interface but
+# wlan0 and lo. Needs no sepolicy: the script runs in the permissive su
+# domain (doha-test.rc, test product only), like iw. It is re-checked every
+# 10 s because netd may rebuild the filter table after this started; "off"
+# removes it. Without an iptables binary only the log line "no iptables"
+# shows, and the host-side no-mobile-data checks stay the guard. Adb over
+# a USB network function (ncm/rndis) on port 5555 is dropped too. The sleeps count
 # CLOCK_MONOTONIC (stopped in suspend); the timeout uses /proc/uptime
 # (CLOCK_BOOTTIME), as doha_timeout.sh does.
 IDLE=${DOHA_ADBWIFI_IDLE:-60}
+# Digits only, at most 5: the phone's shell arithmetic and [ -ge ] are 32-bit
+# signed (#256), and a text or huge value would make the release test fail
+# for good, keeping the wakelock held. Anything else falls back to 60.
+case $IDLE in ''|*[!0-9]*|??????*) IDLE=60 ;; esac
 LOCK=adbwifi
-WL=/sys/power/wake_lock
-WUL=/sys/power/wake_unlock
+WL=${DOHA_SYS:-/sys}/power/wake_lock
+WUL=${DOHA_SYS:-/sys}/power/wake_unlock
 
-log() { echo "doha-adbwifi: $*" > /dev/kmsg 2> /dev/null; }
-now() { read up _ < /proc/uptime; echo "${up%.*}"; }
-phy() { cat /sys/class/net/wlan0/phy80211/name 2> /dev/null; }
-
-if [ "$1" = off ]; then
-	p=$(phy)
-	[ -n "$p" ] && iw phy "$p" wowlan disable
-	echo $LOCK > $WUL 2> /dev/null
-	log "off"
-	exit 0
-fi
+log() { echo "doha-adbwifi: $*" >> "${DOHA_KMSG:-/dev/kmsg}" 2> /dev/null; }
+now() { read up _ < "${DOHA_PROC:-/proc}/uptime"; echo "${up%.*}"; }
+phy() { cat "${DOHA_SYS:-/sys}/class/net/wlan0/phy80211/name" 2> /dev/null; }
 
 ipv4() { ip -4 addr show wlan0 2> /dev/null | sed -n 's/^ *inet \([0-9.]*\)\/.*/\1/p' | head -n 1; }
 
@@ -76,12 +84,87 @@ arm() { # ipv4 address
 	fi
 }
 
-# 1 if an adb TCP session is open, over IPv4 or IPv6. Line format:
+# wlan0's IPv6 addresses as /proc/net/tcp6 shows them (32 hex digits, four
+# little-endian 32-bit words, upper case), one per line.
+ipv6hex() {
+	local a g h t hn tn zeros hi lo hex
+	for a in $(ip -6 addr show wlan0 2> /dev/null | sed -n 's/^ *inet6 \([0-9a-fA-F:]*\)\/.*/\1/p'); do
+		case $a in *::*) h=${a%%::*}; t=${a#*::} ;; *) h=$a; t= ;; esac
+		set -- $(echo "$h" | tr ':' ' '); hn=$#; h=$*
+		set -- $(echo "$t" | tr ':' ' '); tn=$#; t=$*
+		zeros=
+		while [ $((hn + tn)) -lt 8 ]; do zeros="$zeros 0"; hn=$((hn + 1)); done
+		set -- $h $zeros $t
+		[ $# -eq 8 ] || continue
+		# 1-4 hex digits per group: a longer one would overflow the phone's
+		# 32-bit $((0x..)) (#256) and give a wrong word; skip the address.
+		for g in "$@"; do
+			case $g in ''|*[!0-9a-fA-F]*|?????*) continue 2 ;; esac
+		done
+		hex=
+		while [ $# -gt 0 ]; do
+			hi=$((0x$1)); lo=$((0x$2)); shift 2
+			hex=$hex$(printf '%02X%02X%02X%02X' $((lo & 255)) $((lo >> 8)) $((hi & 255)) $((hi >> 8)))
+		done
+		echo "$hex"
+	done
+}
+
+# 1 if an adb TCP session is open on wlan0's own address: local port 5555
+# and local address = wlan0's IPv4 (tcp), its IPv4-mapped form or one of its
+# IPv6 addresses (tcp6). Line format:
 # "  sl: local_addr:PORT rem_addr:PORT st ..." (hex, upper case)
 adb_open() {
-	grep -qE '^ *[0-9]+: [0-9A-F]+:15B3 [0-9A-F]+:[0-9A-F]{4} 01 ' \
-		/proc/net/tcp /proc/net/tcp6 2> /dev/null
+	local v4 a4 alt6
+	v4=$(ipv4)
+	alt6=$(ipv6hex | tr '\n' '|')
+	if [ -n "$v4" ]; then
+		a4=$(echo "$v4" | sed 's/\./ /g' | { read a b c d; printf '%02X%02X%02X%02X' $d $c $b $a; })
+		grep -qE "^ *[0-9]+: $a4:15B3 [0-9A-F]+:[0-9A-F]{4} 01 " \
+			"${DOHA_PROC:-/proc}/net/tcp" 2> /dev/null && return 0
+		alt6=${alt6}0000000000000000FFFF0000$a4
+	fi
+	alt6=${alt6%|}
+	[ -n "$alt6" ] || return 1
+	grep -qE "^ *[0-9]+: ($alt6):15B3 [0-9A-F]+:[0-9A-F]{4} 01 " \
+		"${DOHA_PROC:-/proc}/net/tcp6" 2> /dev/null
 }
+
+# Port 5555 only from wlan0 (and lo): chain doha_adb, hooked from INPUT.
+FWJ="-p tcp --dport 5555 -j doha_adb"
+fw_on() {
+	local t
+	for t in iptables ip6tables; do
+		command -v $t > /dev/null 2>&1 || { log "no $t, port 5555 not restricted"; continue; }
+		$t -w 5 -C INPUT $FWJ 2> /dev/null && continue
+		$t -w 5 -N doha_adb 2> /dev/null
+		if $t -w 5 -F doha_adb && $t -w 5 -A doha_adb -i lo -j RETURN &&
+			$t -w 5 -A doha_adb -i wlan0 -j RETURN && $t -w 5 -A doha_adb -j DROP &&
+			$t -w 5 -I INPUT 1 $FWJ; then
+			log "$t: port 5555 dropped except wlan0/lo"
+		else
+			log "$t: restricting port 5555 failed"
+		fi
+	done
+}
+fw_off() {
+	local t
+	for t in iptables ip6tables; do
+		command -v $t > /dev/null 2>&1 || continue
+		while $t -w 5 -D INPUT $FWJ 2> /dev/null; do :; done
+		$t -w 5 -F doha_adb 2> /dev/null
+		$t -w 5 -X doha_adb 2> /dev/null
+	done
+}
+
+if [ "$1" = off ]; then
+	p=$(phy)
+	[ -n "$p" ] && iw phy "$p" wowlan disable
+	echo $LOCK > $WUL 2> /dev/null
+	fw_off
+	log "off"
+	exit 0
+fi
 
 # A previous instance killed while holding the lock (init restarts the
 # service) would leave it held for good: start from released.
@@ -90,6 +173,7 @@ held=0
 last=$(now)
 armed_ip=
 next_arm=0
+next_fw=0
 log "start (idle $IDLE s)"
 while :; do
 	ip=$(ipv4)
@@ -101,6 +185,10 @@ while :; do
 		else
 			next_arm=$(( $(now) + 10 ))
 		fi
+	fi
+	if [ $(now) -ge $next_fw ]; then
+		fw_on
+		next_fw=$(( $(now) + 10 ))
 	fi
 	if adb_open; then
 		last=$(now)

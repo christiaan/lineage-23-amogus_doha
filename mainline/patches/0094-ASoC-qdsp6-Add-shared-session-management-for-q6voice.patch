@@ -4,6 +4,10 @@ Date: Tue, 28 Apr 2020 16:08:46 +0200
 Subject: [PATCH 094/115] ASoC: qdsp6: Add shared session management for
  q6voice services
 
+Add the shared session management used by the Q6 voice services
+(the CVP and CVS drivers that follow), so they share one voice session
+on the ADSP and are set up and torn down together.
+
 Signed-off-by: Stephan Gerhold <stephan@gerhold.net>
 (cherry picked from commit a7f55b13fcdd40101c65625550d02a0d3cf75db7)
 Link: https://github.com/msm8916-mainline/linux
@@ -321,7 +325,7 @@ index 000000000..f821d619e
 +
 +MODULE_AUTHOR("Stephan Gerhold <stephan@gerhold.net>");
 +MODULE_DESCRIPTION("Q6Voice common session management");
-+MODULE_LICENSE("GPL v2");
++MODULE_LICENSE("GPL");
 diff --git a/sound/soc/qcom/qdsp6/q6voice-common.h b/sound/soc/qcom/qdsp6/q6voice-common.h
 new file mode 100644
 index 000000000..6fb3c9560

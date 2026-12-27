@@ -9,7 +9,7 @@ One mode, the only one the stock camera software used: 4000x3000 RAW10,
 analogue gain, vertical blanking and the test pattern work as in the
 S5K2X5 driver, whose code this is.
 
-Observed (docs/clean-room/camera-raw-rear.md): chip ID 0x08d1 at 0x0000,
+Observed (docs/clean-room/camera-raw-rear.md, private): chip ID 0x08d1 at 0x0000,
 the power sequence (reset low, analogue, digital and I/O supplies, reset
 released, MCLK at 24 MHz; off in the reverse order), the frame and line
 length, and the register tables.
@@ -23,9 +23,9 @@ Derived, not known:
   exposure margin and the test pattern register (MIPI CCS 0x0600);
 - the pixel array size around the mode's window.
 
-The register settings are in s5kgm1-regs.h, which must not be
-published; this commit contains none of them. The focus actuator (a
-DW9767) is not part of this.
+The register settings are in s5kgm1-regs.h, which is not published, so
+this driver does not build without it. The focus actuator (a DW9767) is
+not part of this.
 
 Not tested on hardware yet.
 

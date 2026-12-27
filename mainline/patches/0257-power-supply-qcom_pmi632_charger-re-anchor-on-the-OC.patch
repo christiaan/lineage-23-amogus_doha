@@ -1,0 +1,156 @@
+From 837935bf2c64f2c93cb2a69a4cf173bdc7af1a59 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 25 Dec 2026 16:19:58 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: re-anchor on the OCV
+ after sleep
+
+Counting the time in suspend still drifts: the S2 average at a resume
+poll is a sample of the sleep current, and any offset or burst in it is
+counted for the whole sleep. The two anchors the counter has don't help
+on battery. QG takes an S3 good OCV only below its 15 mA S3 entry
+current, and the unplugged sleep current with Wi-Fi WoW, Bluetooth and
+the 60 s MPM wakes is about 40 mA, so neither unplugged run on
+2026-12-24 had a single one. The rest re-anchor needs 5 min awake at
+rest, and a sleeping phone is awake for about 2.5 s per wake (#302).
+
+A poll that counted time in suspend has what that re-anchor lacks: the
+S2 averages (V and I over the same ~80 s FIFO) are then a light load,
+mostly sleep, so S2 avg V - S2 avg I x R is close to the OCV. So on
+battery, not in a hold, with |S2 avg I| below 60 mA, such polls gather
+their time in suspend, and once 5 min has gathered the count moves 1/8
+of the way to that OCV's level from the table. A heavier S2 current, a
+USB input or a hold clears the gathered time. With the 60 s wake cycle
+that is one re-anchor per 5-8 min asleep, each logged with its OCV, S2
+averages and the level before and after, for the validation runs.
+
+R is 150 mOhm, the guess the start estimate already uses, as the new
+read-write parameter ocv_r_mohm (at most 1000), so the night runs can
+try other values without a rebuild. At 40 mA a 100 mOhm error in R is
+4 mV: 1-2 points outside the 3.80-3.83 V plateau and 3-4 in it, and the
+1/8 steps keep every move small. An S2 average that holds an awake
+burst reads the OCV low, which errs towards a low level.
+
+Reads QG only, as before: no register writes, no change to charging.
+
+Refs #302, #87
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 59 +++++++++++++++++++++-
+ 1 file changed, 58 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index 4339cd2d5..6bb8bc9b6 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -398,6 +398,30 @@ static const struct {
+ #define CC_REST_UA		20000
+ #define CC_REST_POLLS		30
+ #define CC_REST_DIV		8
++/*
++ * Resume re-anchor (#302). On battery QG takes no S3 good OCV: the sleep
++ * current with Wi-Fi, Bluetooth and the 60 s wakes (about 40 mA) stays
++ * above its 15 mA S3 entry current, so neither 2026-12-24 run on battery
++ * had one. The rest re-anchor above needs 5 min at rest awake, which a
++ * sleeping phone never is. But at a poll that counted time in suspend,
++ * the S2 averages are a light load over the last FIFO, mostly sleep, and
++ * give the OCV as S2 avg V - S2 avg I x ocv_r_mohm. So on battery
++ * (Discharging), not in a hold, with |S2 avg I| below CC_RESUME_REST_UA,
++ * such polls gather their time in suspend; any poll outside those limits
++ * clears it. Once CC_RESUME_SLEEP_MS has gathered, the count moves
++ * 1/CC_REST_DIV of the way to that OCV's level, and gathering starts
++ * again. With 60 s wakes that is about once per 5-8 min asleep. The R is
++ * a guess (CC_R_MOHM; 250-460 mOhm measured under heavy load, p302z):
++ * 100 mOhm off at 40 mA is 4 mV, 1-2 points outside the 3.80-3.83 V
++ * plateau and 3-4 in it, and the 1/8 steps keep each move small.
++ */
++#define CC_RESUME_REST_UA	60000
++#define CC_RESUME_SLEEP_MS	(5 * 60 * 1000)
++#define CC_R_MAX_MOHM		1000
++static unsigned int ocv_r_mohm = CC_R_MOHM;
++module_param(ocv_r_mohm, uint, 0644);
++MODULE_PARM_DESC(ocv_r_mohm,
++		 "Battery resistance for the resume OCV estimate, mOhm (default 150, at most 1000)");
+ /*
+  * PON OCV check at the start (#302 comment 12650): S7 is used only if it is
+  * within CC_START_TOL_UV + |avg I| x CC_R_TOL_MOHM of the S2 estimate, in
+@@ -578,6 +602,7 @@ struct pmi632_chg {
+ 	s64 cc_last_bt_ns;	/* ktime_get_boottime_ns() of the last poll */
+ 	s64 cc_sleep_ms;	/* time in suspend not counted yet */
+ 	s64 cc_poll_bt_ns;	/* ktime_get_boottime_ns() of the last poll run, any outcome */
++	s64 cc_rest_sleep_ms;	/* quiet time in suspend, see CC_RESUME_REST_UA */
+ 	int cc_last_ua;		/* S2 average current at the last poll */
+ 	int cc_rest;		/* polls in a row at rest */
+ 	int cc_s3_raw;		/* S3 good OCV raw at the last poll, -1: not read yet */
+@@ -1729,6 +1754,7 @@ static void pmi632_cc_start(struct pmi632_chg *chg, int avg_uv, int ua,
+ 	chg->cc_hold = false;
+ 	chg->cc_adj_nah = 0;
+ 	chg->cc_sleep_ms = 0;
++	chg->cc_rest_sleep_ms = 0;
+ 	chg->cc_anchor_ns = ktime_get_boottime_ns();
+ 	if (pmi632_qg_read16(chg, QG_S3_GOOD_OCV_V, false, &raw))
+ 		chg->cc_s3_raw = -1;
+@@ -1755,6 +1781,26 @@ static void pmi632_cc_stop(struct pmi632_chg *chg, const char *why)
+ 	chg->cc_adj_nah = 0;
+ }
+ 
++/* Under lock: see CC_RESUME_REST_UA. avg_uv and ua are valid S2 averages. */
++static void pmi632_cc_resume_anchor(struct pmi632_chg *chg, int avg_uv, int ua)
++{
++	int r = min_t(unsigned int, READ_ONCE(ocv_r_mohm), CC_R_MAX_MOHM);
++	/* ua < 0 while discharging: the OCV is above the loaded voltage */
++	int ocv = avg_uv - (int)div_s64((s64)ua * r, 1000);
++	int pct, old = pmi632_cc_pct(chg);
++	s64 asleep = chg->cc_rest_sleep_ms;
++
++	chg->cc_rest_sleep_ms = 0;
++	if (!pmi632_uv_plausible(ocv))
++		return;
++	pct = pmi632_capacity(ocv);
++	chg->cc_nah += div_s64(pmi632_cc_nah(pct) - chg->cc_nah, CC_REST_DIV);
++	chg->cc_nah = clamp_t(s64, chg->cc_nah, 0, BAT_DESIGN_NAH);
++	dev_info(chg->dev, "coulomb counter: resume OCV %d uV = %d %% (S2 avg %d uV at %d uA, %lld s asleep), %d %% -> %d %%\n",
++		 ocv, pct, avg_uv, ua, div_s64(asleep, MSEC_PER_SEC), old,
++		 pmi632_cc_pct(chg));
++}
++
+ /*
+  * One poll of the coulomb counter (see CC_PERIOD). Reads QG and ADC5 only.
+  *
+@@ -1775,7 +1821,7 @@ static void pmi632_cc_stop(struct pmi632_chg *chg, const char *why)
+ static void pmi632_cc_update(struct pmi632_chg *chg)
+ {
+ 	s64 now = ktime_get_ns(), bt = ktime_get_boottime_ns(), dt_ms, slept_ms;
+-	s64 target;
++	s64 target, slept = 0;
+ 	int ua, last_ua, avg_uv = 0, raw, uv, ret, status;
+ 
+ 	if (!chg->qg_na_per_lsb)
+@@ -1887,6 +1933,7 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 	chg->cc_sleep_ms += slept_ms;
+ 	if (chg->cc_sleep_ms) {
+ 		chg->cc_nah += div_s64((s64)ua * chg->cc_sleep_ms, 3600);
++		slept = chg->cc_sleep_ms;
+ 		chg->cc_sleep_ms = 0;
+ 	}
+ 	/* a taken saved level, at most one point per poll */
+@@ -1945,6 +1992,16 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 		chg->cc_nah += div_s64(target - chg->cc_nah, CC_REST_DIV);
+ 	}
+ 
++	/* see CC_RESUME_REST_UA */
++	if (ret || chg->cc_hold || status != POWER_SUPPLY_STATUS_DISCHARGING ||
++	    abs(ua) >= CC_RESUME_REST_UA) {
++		chg->cc_rest_sleep_ms = 0;
++	} else if (slept) {
++		chg->cc_rest_sleep_ms += slept;
++		if (chg->cc_rest_sleep_ms >= CC_RESUME_SLEEP_MS)
++			pmi632_cc_resume_anchor(chg, avg_uv, ua);
++	}
++
+ 	chg->cc_nah = clamp_t(s64, chg->cc_nah, 0, BAT_DESIGN_NAH);
+ stamp:
+ 	chg->cc_last_ns = now;
+-- 
+2.53.0
+

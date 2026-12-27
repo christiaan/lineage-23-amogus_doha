@@ -9,7 +9,7 @@ the #127 observation method (`docs/clean-room/camera-raw.md`, private) by a
 documenter, never be copied into patches by the implementer.
 
 Trees: downstream DT `~/android/doha-kernel/arch/arm64/boot/dts/qcom/trinket-doha-camera-overlay.dtsi`
-(`DT` below), mainline `~/android/doha-mainline-kernel` (7.4-rc5, `ML`),
+(`DT` below), mainline `~/android/doha-mainline-kernel` (v7.4, `ML`),
 `~/android/doha-24.0/out/target/product/amogus_doha/vendor/etc/camera/camera_config_doha.xml` (`XML`).
 
 ## 1. Per camera

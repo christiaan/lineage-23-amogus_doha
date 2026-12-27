@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 24 Dec 2026 10:00:00 +0000
+Subject: [PATCH] wifi: ath10k: snoc: wait for FW_READY before power-up after a
+ modem restart
+
+After a modem restart the WLAN firmware re-announces its QMI service
+and the driver redoes the MSA/BDF handshake, but the firmware only
+accepts WLAN_CFG once it has sent FW_READY_IND, about 4 s after the
+modem is up on SM6125 (doha). Wi-Fi turned on in that window fails:
+
+  ath10k_snoc c800000.wifi: config request rejected: 90
+  ath10k_snoc c800000.wifi: failed to send qmi config: -22
+  ath10k_snoc c800000.wifi: failed to enable wcn3990: -22
+
+(90 = QMI_ERR_INCOMPATIBLE_STATE_V01; doha_android #328, run
+p1226-ssr1). Downstream icnss refuses wlan_enable until ICNSS_FW_READY
+and only probes the host driver from the FW_READY event.
+
+Track "firmware down" (set at FW_DOWN_IND, cleared at FW_READY_IND)
+and let hif_power_up() wait for it to clear, up to 10 s.
+
+The FW_READY handler must then not restart a device that such a
+power-up has just started. ath10k_start() takes conf_mutex and sets
+state ON before it calls hif_power_up(), so the handler's "device off"
+check (patch 0175) sees ON and would queue a recovery, whether the
+power-up waited for this FW_READY or simply ran after it while the
+handler blocked on conf_mutex. A flag set around the wait cannot tell
+these apart: the handler can test it before the power-up sets it, or
+after the power-up has cleared it. Use a generation count instead:
+
+- The handler (the only writer; it runs on the ordered QMI event
+  workqueue) bumps fw_ready_gen, then clears FW_DOWN with
+  smp_mb__before_atomic() between the two, then wakes waiters.
+- hif_power_up(), once it sees FW_DOWN clear, issues smp_rmb() and
+  reads fw_ready_gen, so it gets the generation of the instance that
+  cleared FW_DOWN or a newer one, never an older one. When the
+  power-up succeeds it stores that value in fw_up_gen. ath10k_start()
+  holds conf_mutex across the whole power-up.
+- In the "registered" branch the handler takes conf_mutex and skips the
+  recovery if the state is ON and fw_up_gen equals its own generation:
+  the device was started from scratch against this firmware instance,
+  and ath10k_core_start() and hif_start() have cleared CRASH_FLUSH and
+  RECOVERY. A device started before the firmware went down holds an
+  older generation and is recovered as before; a power-up that read
+  FW_DOWN clear just before an FW_DOWN_IND holds the older generation
+  too, so the following FW_READY still recovers it.
+
+The wait fails at once with -ENODEV when the modem was stopped on
+purpose (MODEM_STOPPED: set at a non-crash BEFORE_SHUTDOWN, cleared at
+BEFORE_POWERUP), and a waiter is woken when that flag is set, so a
+modem left stopped doesn't hold rtnl, the wiphy lock and conf_mutex for
+10 s on every Wi-Fi on. A crashed modem that remoteproc doesn't restart
+still costs the full 10 s per attempt.
+
+On timeout hif_power_up() returns -ETIMEDOUT and ath10k_start() fails
+and sets state OFF. For a normal Wi-Fi on, the user's request fails
+and can be retried. In the recovery path (state RESTARTING to
+RESTARTED, a second FW_DOWN during a restart) mac80211's restart fails
+and it tears the interfaces down; either way the late FW_READY then
+finds the device OFF, clears the crash flags, and the next Wi-Fi on
+starts cleanly.
+
+Candidate: compile-tested only (W=1, clang), not run on hardware.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/net/wireless/ath/ath10k/snoc.c | 100 ++++++++++++++++++++++++-
+ drivers/net/wireless/ath/ath10k/snoc.h |   7 ++
+ 2 files changed, 106 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/ath/ath10k/snoc.c b/drivers/net/wireless/ath/ath10k/snoc.c
+index ca840d4be..561aabf86 100644
+--- a/drivers/net/wireless/ath/ath10k/snoc.c
++++ b/drivers/net/wireless/ath/ath10k/snoc.c
+@@ -29,6 +29,8 @@
+ #define ATH10K_SNOC_RX_POST_RETRY_MS 50
+ #define CE_POLL_PIPE 4
+ #define ATH10K_SNOC_WAKE_IRQ 2
++/* modem up to FW_READY took ~3.9 s on doha (p1226-ssr1) */
++#define ATH10K_SNOC_FW_READY_TIMEOUT (10 * HZ)
+ 
+ static char *const ce_name[] = {
+ 	"WLAN_CE_0",
+@@ -1100,14 +1102,77 @@ static void ath10k_snoc_hif_power_down(struct ath10k *ar)
+ 	ath10k_hw_power_off(ar);
+ }
+ 
++/*
++ * After a modem restart the WLAN firmware (on the modem) re-announces its
++ * QMI service well before it is ready: it rejects WLAN_CFG with
++ * QMI_ERR_INCOMPATIBLE_STATE (90) until it sends FW_READY_IND, seconds
++ * later. Wi-Fi turned on in that window fails with "failed to send qmi
++ * config: -22". Wait for FW_READY instead, like downstream icnss gates
++ * wlan_enable on ICNSS_FW_READY.
++ *
++ * On success, *gen is the FW_READY generation of the firmware instance
++ * this power-up runs against (see ath10k_snoc_fw_indication()).
++ */
++static int ath10k_snoc_wait_fw_ready(struct ath10k *ar, u32 *gen)
++{
++	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
++
++	if (!test_bit(ATH10K_SNOC_FLAG_FW_DOWN, &ar_snoc->flags))
++		goto ready;
++
++	/* Stopped on purpose and not restarting: no FW_READY will come. */
++	if (test_bit(ATH10K_SNOC_FLAG_MODEM_STOPPED, &ar_snoc->flags)) {
++		ath10k_err(ar, "firmware down and modem stopped\n");
++		return -ENODEV;
++	}
++
++	ath10k_info(ar, "waiting for firmware ready after modem restart\n");
++	/* the flags, not the return value, say why the wait ended */
++	wait_event_timeout(ar_snoc->fw_ready_wq,
++			   !test_bit(ATH10K_SNOC_FLAG_FW_DOWN, &ar_snoc->flags) ||
++			   test_bit(ATH10K_SNOC_FLAG_MODEM_STOPPED,
++				    &ar_snoc->flags) ||
++			   test_bit(ATH10K_SNOC_FLAG_UNREGISTERING,
++				    &ar_snoc->flags),
++			   ATH10K_SNOC_FW_READY_TIMEOUT);
++	if (test_bit(ATH10K_SNOC_FLAG_UNREGISTERING, &ar_snoc->flags))
++		return -ESHUTDOWN;
++	if (!test_bit(ATH10K_SNOC_FLAG_FW_DOWN, &ar_snoc->flags))
++		goto ready;
++	if (test_bit(ATH10K_SNOC_FLAG_MODEM_STOPPED, &ar_snoc->flags)) {
++		ath10k_err(ar, "modem stopped while waiting for firmware\n");
++		return -ENODEV;
++	}
++	ath10k_err(ar, "firmware not ready %lu s after modem restart\n",
++		   (unsigned long)(ATH10K_SNOC_FW_READY_TIMEOUT / HZ));
++	return -ETIMEDOUT;
++
++ready:
++	/*
++	 * FW_DOWN was seen clear: read the generation only now. Pairs with
++	 * the smp_mb__before_atomic() in the FW_READY handler, which bumps
++	 * the generation before it clears FW_DOWN, so this reads the
++	 * generation of the instance that cleared it (or a newer one).
++	 */
++	smp_rmb();
++	*gen = READ_ONCE(ar_snoc->fw_ready_gen);
++	return 0;
++}
++
+ static int ath10k_snoc_hif_power_up(struct ath10k *ar,
+ 				    enum ath10k_firmware_mode fw_mode)
+ {
++	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
++	u32 gen;
+ 	int ret;
+ 
+ 	ath10k_dbg(ar, ATH10K_DBG_SNOC, "%s:WCN3990 driver state = %d\n",
+ 		   __func__, ar->state);
+ 
++	ret = ath10k_snoc_wait_fw_ready(ar, &gen);
++	if (ret)
++		return ret;
++
+ 	ret = ath10k_hw_power_on(ar);
+ 	if (ret) {
+ 		ath10k_err(ar, "failed to power on device: %d\n", ret);
+@@ -1129,6 +1194,7 @@ static int ath10k_snoc_hif_power_up(struct ath10k *ar,
+ 	}
+ 
+ 	ath10k_ce_enable_interrupts(ar);
++	WRITE_ONCE(ar_snoc->fw_up_gen, gen);
+ 
+ 	return 0;
+ 
+@@ -1382,6 +1448,7 @@ int ath10k_snoc_fw_indication(struct ath10k *ar, u64 type)
+ {
+ 	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
+ 	struct ath10k_bus_params bus_params = {};
++	u32 gen;
+ 	int ret;
+ 
+ 	if (test_bit(ATH10K_SNOC_FLAG_UNREGISTERING, &ar_snoc->flags))
+@@ -1389,8 +1456,22 @@ int ath10k_snoc_fw_indication(struct ath10k *ar, u64 type)
+ 
+ 	switch (type) {
+ 	case ATH10K_QMI_EVENT_FW_READY_IND:
++		/*
++		 * Only this handler (on the ordered QMI event workqueue)
++		 * writes the generation.
++		 */
++		gen = ar_snoc->fw_ready_gen + 1;
++		WRITE_ONCE(ar_snoc->fw_ready_gen, gen);
++		/*
++		 * Order the generation before the FW_DOWN clear; pairs with
++		 * the smp_rmb() in ath10k_snoc_wait_fw_ready().
++		 */
++		smp_mb__before_atomic();
++		clear_bit(ATH10K_SNOC_FLAG_FW_DOWN, &ar_snoc->flags);
++		wake_up(&ar_snoc->fw_ready_wq);
++
+ 		if (test_bit(ATH10K_SNOC_FLAG_REGISTERED, &ar_snoc->flags)) {
+-			bool off;
++			bool off, started;
+ 
+ 			/*
+ 			 * The firmware came back (modem restart) while the
+@@ -1399,9 +1480,17 @@ int ath10k_snoc_fw_indication(struct ath10k *ar, u64 type)
+ 			 * crash flags set. Then the next hif_start() would not
+ 			 * re-enable the CE interrupts and Wi-Fi on fails with
+ 			 * htt connect -110. Clear the flags here instead.
++			 *
++			 * If a power-up completed against this firmware
++			 * instance (it waited for FW_READY above, or ran
++			 * after it while this handler waited for conf_mutex),
++			 * the device was started from scratch: a recovery
++			 * would restart a healthy device. ath10k_core_start()
++			 * and hif_start() already cleared the crash flags.
+ 			 */
+ 			mutex_lock(&ar->conf_mutex);
+ 			off = ar->state == ATH10K_STATE_OFF;
++			started = !off && READ_ONCE(ar_snoc->fw_up_gen) == gen;
+ 			if (off) {
+ 				clear_bit(ATH10K_SNOC_FLAG_RECOVERY,
+ 					  &ar_snoc->flags);
+@@ -1414,6 +1503,10 @@ int ath10k_snoc_fw_indication(struct ath10k *ar, u64 type)
+ 				ath10k_info(ar, "firmware ready, device off: recovery not needed\n");
+ 				break;
+ 			}
++			if (started) {
++				ath10k_info(ar, "firmware ready, device started after it: recovery not needed\n");
++				break;
++			}
+ 
+ 			ath10k_core_start_recovery(ar);
+ 			break;
+@@ -1430,6 +1523,7 @@ int ath10k_snoc_fw_indication(struct ath10k *ar, u64 type)
+ 		set_bit(ATH10K_SNOC_FLAG_REGISTERED, &ar_snoc->flags);
+ 		break;
+ 	case ATH10K_QMI_EVENT_FW_DOWN_IND:
++		set_bit(ATH10K_SNOC_FLAG_FW_DOWN, &ar_snoc->flags);
+ 		set_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags);
+ 		set_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags);
+ 		break;
+@@ -1569,6 +1663,8 @@ static int ath10k_snoc_modem_notify(struct notifier_block *nb, unsigned long act
+ 			   notify_data->crashed ? "crashed" : "stopping");
+ 		assign_bit(ATH10K_SNOC_FLAG_MODEM_STOPPED, &ar_snoc->flags,
+ 			   !notify_data->crashed);
++		/* a power-up waiting for FW_READY gives up */
++		wake_up(&ar_snoc->fw_ready_wq);
+ 		break;
+ 
+ 	case QCOM_SSR_AFTER_SHUTDOWN:
+@@ -1796,6 +1892,7 @@ static int ath10k_snoc_probe(struct platform_device *pdev)
+ 	ar_snoc->dev = pdev;
+ 	platform_set_drvdata(pdev, ar);
+ 	ar_snoc->ar = ar;
++	init_waitqueue_head(&ar_snoc->fw_ready_wq);
+ 	ar_snoc->ce.bus_ops = &ath10k_snoc_bus_ops;
+ 	ar->ce_priv = &ar_snoc->ce;
+ 	msa_size = drv_data->msa_size;
+@@ -1932,6 +2029,7 @@ static int ath10k_snoc_free_resources(struct ath10k *ar)
+ 	ath10k_dbg(ar, ATH10K_DBG_SNOC, "snoc free resources\n");
+ 
+ 	set_bit(ATH10K_SNOC_FLAG_UNREGISTERING, &ar_snoc->flags);
++	wake_up(&ar_snoc->fw_ready_wq);
+ 
+ 	ath10k_core_unregister(ar);
+ 	ath10k_fw_deinit(ar);
+diff --git a/drivers/net/wireless/ath/ath10k/snoc.h b/drivers/net/wireless/ath/ath10k/snoc.h
+index 17d0cb90e..1e4d3d2f7 100644
+--- a/drivers/net/wireless/ath/ath10k/snoc.h
++++ b/drivers/net/wireless/ath/ath10k/snoc.h
+@@ -8,6 +8,7 @@
+ #define _SNOC_H_
+ 
+ #include <linux/notifier.h>
++#include <linux/wait.h>
+ 
+ #include "hw.h"
+ #include "ce.h"
+@@ -51,6 +52,7 @@ enum ath10k_snoc_flags {
+ 	ATH10K_SNOC_FLAG_MODEM_STOPPED,
+ 	ATH10K_SNOC_FLAG_RECOVERY,
+ 	ATH10K_SNOC_FLAG_CE_IRQS_ON,
++	ATH10K_SNOC_FLAG_FW_DOWN,
+ 	ATH10K_SNOC_FLAG_8BIT_HOST_CAP_QUIRK,
+ 	ATH10K_SNOC_FLAG_SKIP_HOST_CAP_QUIRK,
+ };
+@@ -86,6 +88,11 @@ struct ath10k_snoc {
+ 	struct notifier_block nb;
+ 	void *notifier;
+ 	unsigned long flags;
++	wait_queue_head_t fw_ready_wq;
++	/* bumped at each FW_READY_IND */
++	u32 fw_ready_gen;
++	/* fw_ready_gen the last successful hif_power_up() ran against */
++	u32 fw_up_gen;
+ 	bool xo_cal_supported;
+ 	u32 xo_cal_data;
+ 	DECLARE_BITMAP(pending_ce_irqs, CE_COUNT_MAX);
+-- 
+2.53.0
+

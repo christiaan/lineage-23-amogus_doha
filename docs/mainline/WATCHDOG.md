@@ -5,6 +5,15 @@ bring-up timer (`doha_timeout`, #212) is a process and dies with the rest.
 Since image p1219a the SM6125's own watchdog resets it. Part of #87; no
 ticket of its own. **Built, not tested on the phone yet** (test below).
 
+`doha_timeout.sh` replaces a timeout that is not a plain whole number (no leading 0, under 9 digits) of at least
+60 s (`androidboot.doha.timeout`, the argument) by the default 1800 s
+(`DOHA_TIMEOUT_DEFAULT`): it logs `doha_timeout: bad timeout ..., using the
+default 1800 s` to kmsg and arms the timer anyway (#252). Without the guard
+mksh (Android's sh) and bash read garbage or a negative number as 0 and
+reboot at once, wiping `/data`. Never "not arming": with no timer a hung
+phone needs a human to power-cycle it. Host selftest:
+`tests/doha-timeout-selftest.sh` (needs an image test for the device shell).
+
 ## Hardware
 
 | | Value | Source |
@@ -36,13 +45,30 @@ panics the kernel, for a backtrace in pstore if it still takes interrupts.
 |---|---|
 | Kernel or all of userspace stuck, awake | reset within 30 s |
 | Panic | `panic=10`: normal restart after 10 s (was 30, which the bite would have beaten); the bite is the backup |
-| Reboot or shutdown that hangs | reset (init keeps `watchdogd` running) |
+| Reboot or shutdown that hangs | **not shown to reset**: Android 17's init kills `watchdogd` at shutdown, the counter stays armed ("watchdog did not stop!"), yet the two hung reboots of p1236 got no bark or bite in 290 s (#252). See "Hung reboot" below |
 | Framework hang, adb gone, black screen, USB dead | **not covered**, `watchdogd` still runs; that's the bring-up timer's job |
 | Suspend (s2idle), any length | counter off, can't fire |
 | Hang after the driver's late suspend step or before its early resume step | **not covered**, counter off. Same for a phone that never wakes up |
 | Hang before `on init` (kernel boot, first-stage mount) | **not covered**: the watchdog isn't on yet |
 | Long boot, formatting `/data` | safe: `watchdogd` runs next to init |
 | fastboot, LineageOS | not affected, a reset turns it off |
+
+A third, separate piece is `doha_usb_wd`, a phone-side init service
+(`init.doha.rc`, script `doha_usb_wd.sh`). It is neither the hardware
+watchdog nor the bring-up timer: it only puts the USB functions back when
+the host stops sending a heartbeat during a `usb-host-check.sh` mode
+switch, so a mode without working adb does not need a replug. When it
+fires it sets `vendor.usb.config` (the way the gadget HAL does) back to
+the functions in `vendor.doha.usb_wd.restore`, with adb always added; it
+waits up to 10 s per step for `sys.usb.state` to follow. The host drives it
+through two properties: `vendor.doha.usb_wd.hb` (each change restarts the
+count of `vendor.doha.usb_wd.secs` ticks, default 180) and
+`vendor.doha.usb_wd.cancel` (1: exit without touching USB). Limits: it does
+not reset the phone, and a long suspend delays the restore. If
+`vendor.doha.usb.unbind` is `hung` (the UDC unbind is stuck holding the
+gadget configfs lock) it does not touch `vendor.usb.config`, which would
+block init; it sets `vendor.doha.usb_wd.state` to `hung-return` and ends,
+and the test image returns to LineageOS. See [USB.md](USB.md).
 
 The kernel can also feed a watchdog that the bootloader left on
 (`CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED`, on). Ours is off, so this does
@@ -132,3 +158,32 @@ the four provoked ones. That does **not** prove the watchdog: those resets seem
 to come 20-22 s after the hang, while the bite was due at 25-30 s, and no bark
 was logged. Something else, such as a bus timeout in the firmware, may have
 reset the phone. Step 3 above is still needed.
+
+## Hung reboot: safety net in the kernel (#252, p1238k)
+
+Two `adb reboot`s of p1236 hung for good in IPA's `.shutdown`
+(`ipa_remove`), behind a modem stop or crash notifier that never returned
+(`~/doha/mainline/logs/reboot-hang-analysis.md`, #252 comment 22151). The
+trigger was fixed in userspace (qod 182da62, `rmnet_ipa0` up), and p1237
+then did 5 of 5 clean reboots. From kernel p1238k on:
+
+- 0259-0261 bound every IPA wait on the modem stop/crash and teardown path
+  to 1 s (`gsi_trans_commit_wait`, the channel quiesce in `gsi_channel_stop`,
+  `ipa_cmd_pipeline_clear_wait`), each with a `dev_err` naming the channel,
+  the command opcodes or the caller. A repeat costs about 5 s of stuck
+  commands and a log line instead of a 15 s power-key hold. A transaction
+  that times out stays committed with its TREs and payloads reserved (only
+  the waiter's reference is dropped), so a late completion frees it
+  normally; TX work a timed-out stop left behind is not reported to the
+  network stack's BQL afterwards (`dql_completed()` would BUG on a new
+  netdev after a modem restart).
+- `CONFIG_DETECT_HUNG_TASK=y`, 60 s, no panic (`config-android.fragment`),
+  with `init.doha.rc` writing `hung_task_timeout_secs` 60 after AOSP's
+  init.rc writes 0. Any task blocked 60 s puts its stack in pstore, so an
+  unbounded wait elsewhere names itself in the next hang's log.
+  Look for "blocked for more than 60 seconds" and the IPA lines
+  "timed out after 1000 ms", "last transaction not done after 1000 ms"
+  and "pipeline clear: no tagged status".
+
+The watchdog bite after a hung reboot is still unproven (step 3).
+

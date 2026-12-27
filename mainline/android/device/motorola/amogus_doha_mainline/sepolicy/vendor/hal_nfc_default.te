@@ -1,0 +1,22 @@
+# NXP NFC HAL (#235, hardware/nxp/nfc/snxxx) in AOSP's domain for an NFC
+# HAL. hal_nfc already may read and write nfc_device (/dev/nq-nci) and
+# register android.hardware.nfc.INfc/default.
+
+# Its extension service, vendor.nxp.nxpnfc_aidl.INxpNfc/default: main()
+# aborts when registering it fails.
+type hal_nxpnfc_service, hal_service_type, service_manager_type;
+add_service(hal_nfc_default, hal_nxpnfc_service)
+
+# /data/vendor/nfc (init.doha.rc): config state files it keeps between boots.
+allow hal_nfc_default nfc_vendor_data_file:dir create_dir_perms;
+allow hal_nfc_default nfc_vendor_data_file:file create_file_perms;
+
+# The NFC service app (com.android.nfc, domain nfc) looks in /data/vendor/nfc
+# on start (owner nfc, 0770 in init.doha.rc) and logged
+#   avc: denied { search } for comm="com.android.nfc" name="nfc" dev="mmcblk0p80"
+#   scontext=u:r:nfc:s0 tcontext=u:object_r:nfc_vendor_data_file:s0 tclass=dir
+# 15 times in p1222d (#231). Relabelling the directory nfc_data_file (the type
+# nfc already owns) fails secilc's neverallow check: hal_nfc_default, a vendor
+# domain, may not write a core data type. So allow the one step the app does:
+# search the directory. No file access, no create.
+allow nfc nfc_vendor_data_file:dir search;

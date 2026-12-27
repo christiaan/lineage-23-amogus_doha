@@ -1,0 +1,8 @@
+[   11.293556] init: [libfs_mgr] mmd is recommended to set up zram over swapon_all command with fstab entry.
+[   12.886613] init: [libfs_mgr] Invalid f2fs superblock on '/dev/block/by-name/userdata'
+[   12.895138] init: [libfs_mgr] mount_with_alternatives(): skipping mount due to invalid magic, mountpoint=/data blk_dev=/dev/block/mmcblk0p80 rec[5].fs_type=f2fs
+[   12.902409] init: [libfs_mgr] fs_mgr_mount_all(): /dev/block/mmcblk0p80 is wiped and /data f2fs is formattable. Format it.
+[   12.906787] init: [libfs_mgr] fs_mgr_do_format: Format /dev/block/by-name/userdata as 'f2fs'
+[   12.951134] make_f2fs: 
+[   12.953752] make_f2fs:     F2FS-tools: mkfs.f2fs Ver: 1.16.0 (2023-04-11)
+[   12.958559] make_f2fs: 
