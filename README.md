@@ -100,6 +100,20 @@ microSD, and "Wake screen for notifications", which is on by default now.
 
 **Know before you use it:**
 
+- **Installing on slot B can hard-brick the phone if slot B's firmware is
+  missing, broken or incompatible.** The active slot also selects the
+  bootloader and the rest of the boot firmware (`xbl`, `tz`, `rpm`, `abl`,
+  `hyp`, ...), not only Android. If the early bootloader in slot B doesn't
+  start, there is no fastboot either, and we know of no reliable way to
+  recover this phone from that (EDL mode needs files we don't have). It hasn't
+  happened to us, but our phone had identical firmware in both slots; yours
+  may not. **Never run `fastboot set_active b` by hand**: it skips the checks
+  in `mainline/android/install-slotb.sh`. Those compare the firmware hashes
+  you give it for both slots, so make that list from your own phone. If
+  fastboot ever prints "There is risk of bricking HW", stop and don't repeat
+  the command. For now we advise against installing on slot B on any phone but
+  ours. The kernel-only boot (section 4 of "How you can help") doesn't switch
+  slots or flash anything. Details: `SLOT-SWITCH-252.md`.
 - **You can't call emergency services (112, 911) with this. Never rely on it
   as your only phone.** A guard in the radio service refuses emergency numbers
   and every number of up to 6 digits, on purpose, so that a test can't reach
@@ -238,9 +252,9 @@ ways to run the full image, and both **erase userdata**:
   and vendor, then `fastboot boot`s the mainline kernel; the active slot stays
   A, so a plain reboot returns to your installed ROM (whose data is gone);
 - the installation (`mainline/android/install-slotb.sh`) also flashes
-  `boot_b` and makes slot B active. Read `SLOT-SWITCH-252.md` first: switching
-  slots with different firmware in A and B can hard-brick the phone, which is
-  why the script compares them.
+  `boot_b` and makes slot B active. **This can hard-brick the phone** if slot
+  B's firmware isn't good; we advise against it for now. See "Know before you
+  use it" above and `SLOT-SWITCH-252.md`.
 
 Only do this on a phone whose data you don't need. The build makes enforcing
 images by default and then insists on a bring-up timer (`SELINUX`,
