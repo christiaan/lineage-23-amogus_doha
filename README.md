@@ -52,10 +52,12 @@ want to test, help, or read how it is done.
 
 ## Download
 
-<!-- RELEASE: put the link to the first mainline pre-release, its version and its sha256 here. -->
+**[Alpha 2 (image p1265)](https://github.com/christiaan/lineage-23-amogus_doha/releases/tag/mainline-alpha.2)**,
+2027-01-01, a pre-release: `doha-mainline-alpha.2-p1265.zip`, sha256
+`5a03f66062d547ba56440e7c217160c35e0b7416edb8a092da26bca609d6790f`. It is the first
+public one. Read [Read this first](#read-this-first) before you download it.
 
-**There is no package to download yet.** When there is one, it will be linked here
-and marked as a pre-release. Mainline packages have `mainline` in their name.
+Mainline packages have `mainline` in their name and are always marked as pre-release.
 
 The Updater app of the regular ROM doesn't look at this branch or at pre-releases, so
 a phone with the regular ROM is never offered this version.
@@ -218,8 +220,8 @@ together)**:
 | 1 | graphics processor |
 | 1 | front camera: code by Samsung for the processor inside the sensor |
 
-They belong to their makers, and we know of no licence that lets us or you pass these
-files on. The regular ROM contains them too, among many more (Samsung's code
+They belong to their makers, and we know of no licence for passing them on. Our
+packages contain them all the same, as do those of the regular ROM, among many more (Samsung's code
 as part of its camera library). The build takes them from the public vendor trees
 that the regular ROM uses.
 
@@ -331,8 +333,8 @@ minutes). In this copy four fail, all known: `smoke-test-serial-selftest` tests 
 script that isn't here, `rc-lint/product` doesn't know recovery's own SELinux names,
 and two scripts (`deepsleep-check.sh`, `volte-probe.sh`) aren't on its list.
 
-**Keep an image you build to yourself**: it contains the nine files above. Whoever does
-pass one on has to offer the kernel source with it (GPL).
+**Passing on an image you built?** It contains the nine files above, and you have to
+offer the kernel source with it (GPL).
 
 ## Helping and reporting
 
