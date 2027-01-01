@@ -46,9 +46,11 @@ want to test, help, or read how it is done.
    it, also when you set a PIN. The regular ROM has the same problem.
 5. **Android was tested on one single phone**: an XT2019-1 sold in Europe, with the
    Tianma screen, FocalTech touch and FPC fingerprint sensor, and Motorola's last
-   firmware (ending in 4-1-7). On a phone with the Himax screen only the kernel was
-   tried, never Android. The dual-SIM XT2019-2 was never tried. The installer doesn't
-   refuse these other variants, so you would be the first.
+   firmware (ending in 4-1-7). On a second phone, with the Himax screen, we tested
+   only the kernel, from memory: screen, touch, sleep and vibration worked, but sound
+   didn't in that test. Android itself has never run on a Himax phone. The dual-SIM
+   XT2019-2 was never tried. The installer doesn't refuse these other variants, so
+   you would be the first.
 
 ## Download
 
