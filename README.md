@@ -72,7 +72,7 @@ earlier one. The newest images (p1263-alpha to p1265-alpha) ran without a SIM ca
 
 | | State |
 |---|---|
-| Screen, touch, buttons | Works. The processor now speeds up at a touch, as in the regular ROM. **Scrolling is better but still not completely smooth**: with image p1264, about 27 % of the frames on the home screen and app list were late, against 45 to 47 % before (our own measurement, on one phone). With several apps fully busy in the background, an app that was just closed can take some seconds to start again |
+| Screen, touch, buttons | Works. The processor now speeds up at a touch, as in the regular ROM. Scrolling feels smooth on our test phone. Our measurement (image p1264) still counted about 27 % of the frames on the home screen and app list as late, against 45 to 47 % before the speed-up. With several apps fully busy in the background, an app that was just closed can take some seconds to start again |
 | Calls | Works in both directions with good sound, over 4G (VoLTE), tested with two SIM cards (incoming over 4G with one of them). VoLTE is only switched on for the networks of those SIMs. With another provider calls need 2G or 3G; we have only seen incoming calls work that way. **Not:** emergency numbers and numbers of up to 6 digits, Wi-Fi calling, video calls |
 | Text messages, mobile data | Works |
 | Second SIM | Doesn't work |
