@@ -13,6 +13,9 @@ allow vendor_init block_device:lnk_file unlink;
 # init.doha.rc turns the hung task detector back on after AOSP's init.rc
 # writes 0 (#252); AOSP lets only init and llkd write proc_hung_task.
 allow vendor_init proc_hung_task:file w_file_perms;
+# and makes an RCU stall panic (#998). genfs_contexts gives that sysctl the
+# label of panic_on_oops; AOSP lets only init write it.
+allow vendor_init proc_panic:file w_file_perms;
 # PRODUCT_VENDOR_PROPERTIES: vendor.minigbm.debug
 set_prop(vendor_init, vendor_graphics_prop)
 

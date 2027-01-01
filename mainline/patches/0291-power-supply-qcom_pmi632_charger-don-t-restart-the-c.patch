@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 14:27:02 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: don't restart the charge
+ right after Full
+
+On doha the charger went back to charging one or two minutes after Full,
+over and over: 125 times in 21 hours (doha_android#302, log
+of 2026-12-29/30), with the battery at rest between 4.186 and 4.201 V. Each
+restart holds the battery at 4.22 V again, which wears it for nothing, and
+flips the status between Full and Charging. It also resets the 5 minutes
+of rest the level correction at Full waits for.
+
+The charger restarts by itself once VBAT falls below a threshold register
+that this driver never set. The value found there isn't logged, but it has
+to be about the 4.2 V float voltage. Set it to 0.1 V below the float
+voltage, the usual distance for a one-cell charger. After a full charge the
+battery should rest above that for days on the cable.
+
+This only makes the charger start later. The float voltage, the currents,
+the end of the charge and the timers don't change. The register comes from
+downstream's smb5 driver, which writes it for boards that recharge by
+voltage; doha's stock kernel recharges by level instead, so it was never
+used on this phone. It is therefore only written if the charger is set to
+recharge by voltage and the value found is a plausible battery voltage,
+and a failed write is logged but doesn't stop charging. The regs attribute
+shows it.
+
+Not run on the phone yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 64 ++++++++++++++++++++++
+ 1 file changed, 64 insertions(+)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index 71333b16f..fe9091626 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -80,6 +80,8 @@
+ #define CHGR_INT_RT_STS			0x010
+ #define CHGR_INT_LATCHED_STS		0x018
+ #define CHGR_CFG2			0x051	/* enable source/polarity */
++#define  CHGR_RECHG_MASK		GENMASK(2, 1)
++#define  CHGR_RECHG_VBAT		BIT(2)
+ #define CHGR_CHARGING_ENABLE_CMD	0x042
+ #define  CHGR_CHARGING_ENABLE_BIT	BIT(0)
+ #define CHGR_CHARGING_PAUSE_CMD		0x043
+@@ -91,6 +93,8 @@
+ #define CHGR_ITERM_LO_LSB		0x06a
+ #define CHGR_TERM_CFG			0x06c
+ #define CHGR_FLOAT_VOLTAGE_CFG		0x070
++#define CHGR_RECHG_VBAT_MSB		0x07e	/* u16 BE, QG_V_NV_PER_LSB */
++#define CHGR_RECHG_VBAT_LSB		0x07f
+ #define CHGR_JEITA_EN_CFG		0x090
+ #define CHGR_SAFETY_TIMER_EN_CFG	0x0a0
+ #define CHGR_SAFETY_TIMER_CFG		0x0a2
+@@ -320,6 +324,20 @@ enum {
+ #define VBAT_OV_MARGIN_UV	100000
+ #define VBAT_OV_FAULT_UV	4450000
+ #define VBAT_OV_RESUME_CHECKS	3
++/*
++ * After Full the charger starts again by itself once VBAT is below its
++ * recharge threshold. Nobody set that here, and with the value found on doha
++ * it restarted for hours after Full, every 1 to 2 minutes at first (#302,
++ * 2026-12-29: 125 times in 21 h), with VBAT at rest anywhere from 4.186 to
++ * 4.201 V. So put the threshold RECHG_BELOW_FV_UV below the float voltage.
++ * This can only make the charger start later, never charge higher or for
++ * longer. The register and its scale are from downstream smb5 (qcom,auto-
++ * recharge-vbat-mv, which doha's DT doesn't use), so it is only written if
++ * the charger recharges by VBAT and the value found is a battery voltage.
++ */
++#define RECHG_BELOW_FV_UV	100000
++#define RECHG_FOUND_MIN_UV	3300000
++#define RECHG_FOUND_MAX_UV	4600000
+ 
+ #define MONITOR_PERIOD		msecs_to_jiffies(5000)
+ #define NOTIFY_PERIOD		msecs_to_jiffies(60000)
+@@ -730,6 +748,7 @@ struct pmi632_chg {
+ 	bool vbat_high;		/* paused: battery above the float voltage */
+ 	int vbat_ok_checks;	/* checks in a row at or below it since */
+ 	bool applied;		/* our limits have been written since "on" */
++	int rechg_fv_uv;	/* float voltage the recharge threshold was set for, 0: none */
+ 	enum pmi632_source source;	/* at the last check */
+ 	time64_t source_since;	/* boottime it was first seen */
+ 	bool usb_host;		/* a host reset or configured us since the plug-in */
+@@ -1180,6 +1199,47 @@ static int pmi632_apply(struct pmi632_chg *chg, const struct pmi632_zone *z)
+ 	return ret;
+ }
+ 
++/*
++ * Called with chg->lock held, after pmi632_apply() succeeded: the recharge
++ * threshold, once per "on" and float voltage (see RECHG_BELOW_FV_UV). Not
++ * a limit, so a failure is only logged and charging goes on as before.
++ */
++static void pmi632_set_recharge(struct pmi632_chg *chg, int fv)
++{
++	int found, uv = fv - RECHG_BELOW_FV_UV;
++	unsigned int cfg, hi, lo, raw;
++	int ret;
++
++	if (chg->rechg_fv_uv == fv)
++		return;
++	chg->rechg_fv_uv = fv;
++	ret = pmi632_read(chg, CHGR_CFG2, &cfg);
++	if (!ret)
++		ret = pmi632_read(chg, CHGR_RECHG_VBAT_MSB, &hi);
++	if (!ret)
++		ret = pmi632_read(chg, CHGR_RECHG_VBAT_LSB, &lo);
++	if (ret) {
++		dev_warn(chg->dev, "recharge threshold unreadable (%d)\n", ret);
++		return;
++	}
++	found = (int)div_s64((hi << 8 | lo) * QG_V_NV_PER_LSB, 1000);
++	if ((cfg & CHGR_RECHG_MASK) != CHGR_RECHG_VBAT ||
++	    found < RECHG_FOUND_MIN_UV || found > RECHG_FOUND_MAX_UV) {
++		dev_warn(chg->dev, "recharge threshold left alone: cfg2 %#x, %d uV\n",
++			 cfg, found);
++		return;
++	}
++	raw = (unsigned int)div_s64(uv * 1000LL, QG_V_NV_PER_LSB);
++	/* between the two writes it is at most 50 mV above uv, below fv */
++	ret = pmi632_write_check(chg, CHGR_RECHG_VBAT_MSB, 0xff, raw >> 8);
++	if (!ret)
++		ret = pmi632_write_check(chg, CHGR_RECHG_VBAT_LSB, 0xff, raw & 0xff);
++	if (ret)
++		dev_warn(chg->dev, "recharge threshold not set (%d)\n", ret);
++	else
++		dev_info(chg->dev, "recharge below %d uV (was %d uV)\n", uv, found);
++}
++
+ /*
+  * Called with chg->lock held, only from pmi632_check() right after
+  * pmi632_apply() succeeded, or after pmi632_charge_off() succeeded for a
+@@ -1318,6 +1378,7 @@ static bool pmi632_check(struct pmi632_chg *chg)
+ 		return true;
+ 	}
+ 	chg->applied = true;
++	pmi632_set_recharge(chg, min3(chg->fv_uv, z->fv_uv, FV_MAX_UV));
+ 	chg->paused = false;
+ 	chg->reason[0] = 0;
+ 	/* All checks passed and charging is enabled (read back): pet */
+@@ -1444,6 +1505,7 @@ static int pmi632_control_on(struct pmi632_chg *chg)
+ 	chg->vbat_high = false;
+ 	chg->vbat_ok_checks = 0;
+ 	chg->applied = false;
++	chg->rechg_fv_uv = 0;
+ 	chg->source = SRC_NONE;		/* settle anew, at 500 mA */
+ 	chg->source_since = ktime_get_boottime_seconds();
+ 	chg->icl_ua = ICL_UA;
+@@ -1561,6 +1623,8 @@ static ssize_t regs_show(struct device *dev, struct device_attribute *attr,
+ 		{ "usb_lat", USBIN_INT_LATCHED_STS },
+ 		{ "fcc", CHGR_FAST_CHARGE_CURRENT_CFG },
+ 		{ "fv", CHGR_FLOAT_VOLTAGE_CFG },
++		{ "rechg_hi", CHGR_RECHG_VBAT_MSB },
++		{ "rechg_lo", CHGR_RECHG_VBAT_LSB },
+ 		{ "jeita", CHGR_JEITA_EN_CFG },
+ 		{ "tmr_en", CHGR_SAFETY_TIMER_EN_CFG },
+ 		{ "tmr", CHGR_SAFETY_TIMER_CFG },
+-- 
+2.53.0
+

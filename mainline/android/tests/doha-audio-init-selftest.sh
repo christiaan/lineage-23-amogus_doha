@@ -292,7 +292,7 @@ doha_expect card1_capfail_wins "$(mixer)" capfail
 # setup sets spkprot=pending and mixer=ok but does not open the route; the
 # route opens on ready ONLY; every refusal state (and dspon, and an unknown
 # one) keeps it off (p1228: calfail after an ADSP restart opened it); it
-# opens after GATE_TICKS ticks only when no state ever comes (apply not run)
+# stays closed as long as no state comes (apply not run)
 clr; P_SPK=pending STOP_AT=1 run
 doha_expect gate_pending_set "$(lastprop spkprot)" "vendor.doha.audio.spkprot pending"
 doha_expect gate_mixer_ok_without_route "$(mixer)|$(cat "$t/ctl/$ROUTE")" "ok|Off"
@@ -328,6 +328,18 @@ clr; P_SPK=pending STOP_AT=4 run
 doha_expect gate_timeout_stays_off "$(cat "$t/ctl/$ROUTE")" Off
 doha_expect gate_timeout_never_written_on "$(grep -c "^${RW}1" "$t/mix")" 0
 doha_expect gate_timeout_errored "$(grep -c 'ERROR: no speaker protection state' "$t/out")" 1
+# the state comes after the timeout: init formats /data for ~100 s at the first
+# start and runs apply only then (p1262). ready opens the route, nothing else does
+for st in ready calfail; do
+	echo "echo \"\$(cat \"\$TD/p/vendor.doha.audio.spkprot_gen\"):$st\" > \"\$TD/p/vendor.doha.audio.spkprot_final\"" > "$t/ev_late_$st.sh"
+done
+clr; P_SPK=pending EVENTS="8:late_ready" STOP_AT=8 run
+doha_expect gate_late_still_off "$(cat "$t/ctl/$ROUTE")" Off
+clr; P_SPK=pending EVENTS="8:late_ready" STOP_AT=12 run
+doha_expect gate_late_ready_opens "$(cat "$t/ctl/$ROUTE")|$(grep -c "^${RW}1" "$t/mix")" "On|1"
+doha_expect gate_late_errored_once "$(grep -c 'ERROR: no speaker protection state' "$t/out")" 1
+clr; P_SPK=pending EVENTS="8:late_calfail" STOP_AT=12 run
+doha_expect gate_late_calfail_off "$(cat "$t/ctl/$ROUTE")|$(grep -c "^${RW}1" "$t/mix")" "Off|0"
 clr; P_SPK= STOP_AT=4 run
 doha_expect gate_empty_timeout_stays_off "$(cat "$t/ctl/$ROUTE")" Off
 # cap failure or ASP failure: never opened by the gate, whatever the state

@@ -87,6 +87,9 @@ regulatory.db.
   (`qcom,calibration-variant` in the doha DT). The partition also
   holds the board files of other trinket phones (`rav`, `sofia*`,
   `bdwlan.<board id>`), which aren't used.
+  Since #1091 the Android image has no `board-2.bin`: `board.bin` is a link to
+  `bdwlan_doha_ipa.bin` on the phone's own modem partition. ath10k takes that
+  when there is no `board-2.bin`, and sends the same bytes (`FIRMWARE.md`).
 
 ## Changes
 
@@ -638,6 +641,8 @@ session was held, and the wakelock was released 60 s after disconnect.
 
 - No ARP/NS offload and no GTK rekey offload in mainline ath10k: ARP and
   EAPOL wakes are patterns, and every such frame wakes the phone.
+- Since patch 0295 ath10k also wakes for any unicast to the phone, with or
+  without this helper; see "Wi-Fi while the phone sleeps".
 - The ARP and EAPOL patterns are armed but have not fired on hardware yet
   (run 7 skipped the ARP phase); only the adb port pattern is tested.
 - The adb pattern is IPv4 only (IPv6 would be `56+15:b3`, not armed).
@@ -734,7 +739,7 @@ Wi-Fi, phone only (cable unplugged), `sleep-check.sh` from `sleep-256`
   `wow wake packet (N bytes, first M): <hex>`. If the firmware sends no
   packet TLV it prints `wow wake packet: none in event (reason .. data_len
   .. flag ..)` instead (not known which until the run). How to read it in
-  the next unplugged run on the owner's network: `dmesg | grep 'wow wake
+  the next unplugged run on a home network: `dmesg | grep 'wow wake
   packet'`. Hex is the 802.11 frame for reason 38 (frame control `d0 00`
   is an action frame; byte 24 is the category, 25 the action code:
   0 spectrum, 1 QoS, 4 public, 8 SA query, 10 WNM, 17 WMM, 21 VHT) and
@@ -795,6 +800,199 @@ Phone steps (timer image, hardware rules in the orchestrator skill):
    PATTERN_MATCH_FOUND (9)` and `wow wake packet (...)`; decode with
    `wow-packet-decode.py`: ethertype ARP (0806), EAPOL (888e), TCP port 5555.
    A wake by the RTC alarm instead means the pattern did not match.
+
+## Wi-Fi while the phone sleeps (#1031, #1041, desk, 2026-12-30)
+
+Desk work: kernel patches 0295 to 0297, two config changes and one overlay.
+Compiled, and the pattern code checked on the host against made-up frames.
+**Not run on a phone yet**; the test is at the end of this section.
+
+### What was wrong
+
+| | Regular build (qcacld-3.0) | Mainline before this |
+|---|---|---|
+| Unicast to the phone | wakes (a pattern on its MAC address, set by the driver) | doesn't wake |
+| ARP and neighbour solicitations | answered by the WLAN firmware | lost: once a neighbour entry has expired, nobody reaches the phone |
+| Group rekey | answered by the firmware | not answered; the AP then drops the phone |
+| Connection lost | wakes | doesn't wake |
+| Looking for a network, screen off | scheduled scan in firmware (PNO) | not at all |
+| Awake during a scan or a connect | the driver holds a wake lock | nothing does |
+| Router advertisements | wake at most once per 600 s, or APF | don't wake |
+
+**Android sets up no wake triggers.** wificond and the framework have no
+WoWLAN code; they expect the driver to do it, as qcacld does. The only thing
+is `wowlan_triggers=magic_pkt` in AOSP's wpa_supplicant template, and
+wpa_supplicant has no trigger for packet patterns. APF, Android's own filter,
+only decides what may *not* wake the phone, and has to run in the WLAN
+firmware; our HAL keeps the program in memory and does nothing with it.
+
+**"PNO is not available"** (#1031) is two settings, not the kernel check:
+`WifiScanningServiceImpl` uses scheduled scans if
+`config_wifi_background_scan_support` is true, otherwise "software PNO" if
+`config_wifiSwPnoEnabled` *and* the DeviceConfig flag
+`wifi/software_pno_enabled` are true. All three are false by default and we set
+none. The first one can't just be turned on: ath10k has no `sched_scan_start`.
+It fills in `max # sched scan SSIDs: 16` for net detect (a WoWLAN trigger), so
+the `iw phy` line promises something `NL80211_CMD_START_SCHED_SCAN` can't do.
+
+### What was changed
+
+- **0295**: at each suspend ath10k adds patterns for every connected WCN3990
+  station: its own MAC address as destination (IPv4, IPv6 and the EAPOL frames
+  of a rekey), ARP requests for its IPv4 addresses, and the solicited-node
+  groups of its IPv6 addresses. mDNS, SSDP, router advertisements and ARP for
+  others don't wake. It reads the addresses at suspend, so there's no daemon,
+  no polling and no sepolicy, and it follows address changes, random MAC
+  addresses and reconnects. Patterns set with `iw` (`doha-adbwifi`) stay and
+  come first. Off switch, for comparing: `echo 0 >
+  /sys/module/ath10k_core/parameters/wow_station_wake` (until reboot).
+- **0296**: stay awake 10 s from the start of a scan, when connecting to an AP,
+  after the 4-way handshake (DHCP), and after a wake because the connection was
+  lost. A scan takes about 6 s here and mac80211 cancels it at suspend; the
+  framework holds no wake lock for it. qcacld takes one for 5 s, and its
+  comment gives the same reason: "eg if PNO is implemented in framework".
+- **0297**: when the AP goes silent during sleep, the firmware wakes the host with
+  `AP_ASSOC_LOST`. The beacon miss is inside that event (qcacld takes it from
+  there), but ath10k only logged the reason. So mac80211 kept a connection that
+  was gone. Now it's handled like the roam event, once the system has resumed.
+- `wpa_supplicant_overlay.conf`: `wowlan_triggers=disconnect magic_pkt`.
+  Without effect up to p1252 (seen on the phone 2026-12-30: only the magic
+  packet was set): the P2P Device interface starts second, doesn't read the
+  overlay and replaced the triggers with the template's. Fixed by
+  `patches/external/wpa_supplicant_8/0002`; compiled, not on a phone yet. On an
+  older image: `iw phy phy0 wowlan enable disconnect magic-packet`, until
+  Wi-Fi is switched off or the phone restarts.
+- `overlay-wifi` and `overlay/packages/apps/SimpleDeviceConfig`: software PNO
+  on. After a disconnect it scans at once, after 20 s and 40 s more, every 5
+  minutes for an hour, then every 20 to 30 minutes for as long as it takes
+  (AOSP stops after about 5 hours).
+
+### Not done, and why
+
+- **ARP/NS offload in ath10k**: about 150 lines after ath11k
+  (`ath11k_wmi_arp_ns_offload()`; ath10k knows the command and service IDs).
+  It would save the ARP wakes, about 2 per hour in the logs below. Not worth
+  untested firmware commands now.
+- **GTK rekey offload**: more than that: `set_rekey_data`, the offload command,
+  and reading the replay counter back at resume. It saves one wake per rekey.
+- **Scheduled scan in ath10k**: new ops, the NLO events, and mac80211 cancels
+  scheduled scans at suspend unless the `any` trigger is set, which ath10k
+  doesn't have. ath11k and ath12k have none either.
+- **Router advertisements** don't wake, as said above. If the router's lifetime
+  is short (180 s on one home network), the IPv6 default route may expire
+  after enough short wakes that all missed one (the kernel's timers stand still
+  in suspend, so asleep time doesn't count). Android can then drop the
+  connection. Step 6 of the test looks at this.
+- An AP that turns multicast into unicast sends it to our MAC address, and then
+  it does wake the phone.
+
+### What it costs (estimate)
+
+No log has unicast wakes, since that was never armed. What the logs do say:
+
+- With ARP for our address, EAPOL, TCP 5555 and disconnect armed on a
+  home network: 3 pattern wakes in 105 min (`p1219w-c-sleep`). Other runs:
+  5 in 116 min asleep (`night-1224-sleep`), and 4 in 87 min of which 3 in the
+  first two minutes (`p1232-drain-sleep2`). So about 2 per hour.
+- Without Wi-Fi wakes the phone wakes about 14 times per hour anyway (25 in
+  6374 s, SLEEP.md).
+- 36 mA asleep (#1043), 65 mA awake with the screen off and nothing to do
+  (#302).
+
+New are messages, server keepalives and connections that a server closes. My
+guess, without a measurement: 5 to 20 per hour on a phone in use. At about 5 s
+per wake, 20 per hour is 100 s awake per hour, or 0.8 mA on average at 65 mA and
+4.5 mA if a wake draws 200 mA. While disconnected, software PNO costs at most
+12 scans of about 13 s per hour.
+
+### Phone test
+
+Image with 0295 to 0297; for step 1's message also Google services or a
+messenger app. Mobile data off, or messages take that way. `doha-adbwifi` off
+(`persist.vendor.doha.adbwifi 0`; on an image older than this change also Wi-Fi
+off and on, because its `off` removed every wake trigger) and `adb disconnect` on the host, or its own
+patterns and the host's adb server do the waking. Cable out: with it in, the
+phone stays awake (USB.md). So read the results over USB afterwards, from
+`logcat -b kernel,main,system` with a large enough buffer (`logcat -G 16M`).
+
+**0. Settings** (cable in):
+
+```
+cat /sys/module/ath10k_core/parameters/wow_station_wake   # Y
+iw phy phy0 wowlan show                                   # disconnect, magic packet
+device_config get wifi software_pno_enabled               # true
+```
+
+FAIL if one differs. The last one is set at boot by SimpleDeviceConfig.
+
+**1. Reachable while asleep.** Screen off, wait 10 minutes. From another
+machine on the network, 10 times with 3 minutes in between, half of them with
+IPv6: `sudo ip neigh flush dev <if>; ping -c 5 <phone>`. Then send one message.
+- PASS: an answer within 5 s each time, and in the kernel log a `PM: suspend
+  exit` followed by `PATTERN_MATCH_FOUND (9)` for at least 8 of 10 (the phone
+  can be awake by chance). The message shows up within 10 s.
+- FAIL: a ping without an answer, or a message that waits for another wake.
+- Control: the same with `wow_station_wake` 0 for 3 pings. They should fail. If
+  they don't, the phone wasn't asleep and the test says nothing.
+
+**2. Group rekey.** Test AP with `wpa_group_rekey=60`
+(`wifi-ap/run-ap.sh`, a copy of `wpa2.conf`), 30 minutes asleep.
+- PASS: hostapd logs `group key handshake completed` for every rekey and no
+  deauthentication; afterwards one ping as in step 1 is answered (its ARP
+  request is a broadcast, so it needs the new key).
+- FAIL: a failed handshake, a disconnect, or no answer to that ping.
+
+**3. Router off and on, screen off.** Stop the test AP for 5 minutes, start it
+again, don't touch the phone. Once with a clean stop (the AP sends a
+deauthentication) and once with `docker kill` (it just goes silent).
+- PASS: hostapd sees the phone again within 6 minutes of the start, and the
+  screen was never on. The log has `Starting Software PNO`.
+- FAIL: it comes back only after the screen goes on, `PNO is not available` is
+  still logged, or scans end in a failure because of a suspend.
+- After the silent stop also check that the phone noticed: a wake with
+  `WOW_REASON_AP_ASSOC_LOST` and then, within about 5 s, a disconnect (0297). If the firmware doesn't
+  report beacon loss in WoW, it's only noticed at the next wake; write down how
+  long that took.
+
+**4. Cost.** On a normal home network, twice at least 6 hours
+unplugged, same apps, first with `wow_station_wake` 0 and then 1 (set it again
+after a reboot). Compare the number of `wow wakeup host reason` lines per hour,
+the share of time asleep (`sleep-check.sh`) and the sleep current (as for the 36
+mA in #302). Step 0's `disconnect` trigger is on in both.
+- PASS: at most 30 Wi-Fi wakes per hour, at least 90 % asleep, and at most 3 mA
+  more than with 0.
+- FAIL: above one of those. To see which frames do it, build the kernel with
+  `CONFIG_ATH10K_DEBUG=y` (off in our config, so patch 0213's packet dump prints
+  nothing), set `debug_mask` to `0x00800000` and use `wow-packet-decode.py`.
+
+**5. No regression.** During all of this no `firmware crashed` and no
+`failed to add pattern` in the kernel log. Either is a FAIL.
+
+**6. IPv6.** After step 4: `ip -6 route show table all | grep default` still
+has wlan0, and the log has no Wi-Fi disconnect without a reason from outside.
+If it does, router advertisements need a wake now and then, as in qcacld.
+
+### Sources
+
+Code read: `packages/modules/Wifi`, `system/connectivity/wificond` and
+`external/wpa_supplicant_8` in the LineageOS 24 tree; ath10k, ath11k and
+mac80211 in the 7.4 kernel; qcacld-3.0 in the public 4.14 kernel
+(`wlan_pmo_static_config.c`, `wlan_pmo_wow.c`, `wlan_cfg80211_scan.h`) with the
+regular build's `WCNSS_qcom_cfg.ini`.
+
+Read on the web: [Wi-Fi PNO scans](https://source.android.com/docs/core/connect/wifi-scan),
+[Android Packet Filter](https://source.android.com/docs/core/connect/android-packet-filter).
+
+Only seen as search results (the pages refused the request or weren't opened):
+- [ath11k WoW series](https://lore.kernel.org/all/87r18brzkq.fsf@kernel.org/T/):
+  patterns first, then ARP/NS and GTK offload, the order followed here.
+- Old Android trees did add [GTK](https://gitlab.e.foundation/e/devices/android_kernel_sony_msm8998/-/commit/92cc976b3e97897274d2a7e13822263ff369265a)
+  offload to ath10k for WCN3990. Useful if we ever want it.
+- [ChromeOS shill](https://cos.googlesource.com/third_party/platform2/+/refs/heads/release-R113/shill/doc/wifi.md)
+  arms WoWLAN from its connection manager, and lists it as not supported in
+  that release.
+- [WoWLAN in the kernel docs](https://wireless.docs.kernel.org/en/latest/en/users/documentation/wowlan.html).
+  For postmarketOS I found nothing about ath10k.
 
 ## Wi-Fi Direct (#255)
 

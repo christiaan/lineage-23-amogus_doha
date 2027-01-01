@@ -57,7 +57,7 @@ docs, pins). The `p1223d` marks on old rows are history (the earlier image).
 | `slot-helper-design-252` | #252 | slot helper design | merged (PR 460, 2026-12-24, design only); next step: nothing until phase 3 of #252 is picked | none |
 | `camera-ccm-239` | #239 | camera CCM | inconclusive test result | none |
 | `camera-modeb-347` | #347 | camera mode B (1 of 6 commits new) | needs hardware test | own image |
-| `capture2-347` | #347 | camera-raw-rear tables | waits on owner (Forgejo only, never public-sync) | none |
+| `capture2-347` | #347 | camera-raw-rear tables | waits on owner (the recordings stay private) | none |
 | `bt-sco-233` | #233 | SCO checker scripts + AUDIO.md | PR candidate, none yet | none |
 | `sensors-hal-225` | #225 | one sepolicy rule | superseded: rule dead (#225 c14250) | none |
 | `calfail-366` | #366 | CAL_* write (ancestor of calfail2) | its one commit (1106ccf) is on master; only the hardware test remains (CAL PASS on p1223c) | p1223c pin |
@@ -92,7 +92,7 @@ from each PR's latest comments. PRs 460, 461, 673 and 674 are merged and
 | PR | ticket | what | state | image |
 |---|---|---|---|---|
 | 902 | #328 | MODEM.md: SSR result p1226-ssr1, Wi-Fi after modem restart; candidate patch 0243 | review fixes pushed 12-24 (60e82b22); needs phone test | image after p1227 |
-| 900 | #366 | spkprot-play-check: mic verdict, stale-calibration check, orchestrator GO token | review fixes pushed 12-24 (131b7bf6); needs phone test | next image p1227 |
+| 900 | #366 | spkprot-play-check: mic verdict, stale-calibration check | review fixes pushed 12-24 (131b7bf6); needs phone test | next image p1227 |
 | 896 | #366 | doha-audio-init: speaker route waits for doha_spk_prot's state | review fixes pushed 12-24 (3287ffe0); needs phone test | next image p1227 |
 | 729 | #254 | draft UDC unbind on the HAL none step (reworked 12-23) | needs phone test | p1226 |
 | 675 | #232 | candidate patch 0238, PM6125 thermistors and skin thermal zone | needs phone test (pre-image review 12-24: no blockers; kernel patch) | none yet |
@@ -444,7 +444,7 @@ the item was written).
 |---|---|
 | `camera-ccm-239` | 3 commits, inconclusive test |
 | `camera-modeb-347` | 7 commits, 1 of 6 new, needs hardware test |
-| `capture2-347` | 2 commits, camera-raw tables, Forgejo only |
+| `capture2-347` | 2 commits, camera-raw tables, private |
 | `deepsleep-232` | 4 commits, patches 0178-0183, p1223e still not run as of 2026-12-23 (`~/doha/mainline/logs/` has only p1223e-{kconfig,kernel,w1}.log; no run dir; #232 c14435, c14741) |
 | `himax-237` | 1 unmerged commit, Himax loan-phone test |
 | `int-p1221v` | cumulative integration pin. Audit 2026-12-22, unmerged: none. 85c2be8/73a2fa6 (CPU colour matrix, CAMERA.md) are superseded by PR 341 (reworked 0035/0036, `ccm-239b`) and also sit on `camera-ccm-239`; 7a521ab is pins.txt only. Retire OK once the image is no longer referenced |

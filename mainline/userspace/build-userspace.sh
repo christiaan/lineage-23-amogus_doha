@@ -46,7 +46,8 @@ IMAGE=doha-aarch64-cross:12
 
 # name url commit, one per line. Shared with mainline/android/build.sh,
 # which builds qrtr, rmtfs and tqftpserv for the Android product (#184).
-PINS=$(grep -vE '^[[:space:]]*(#|$)' "$(dirname "$0")/pins.txt") ||
+# mindthegapps is only for its GAPPS=1 (#1041), and very large.
+PINS=$(grep -vE '^[[:space:]]*(#|$)|^mindthegapps ' "$(dirname "$0")/pins.txt") ||
 	{ echo "build-userspace: no pins in $(dirname "$0")/pins.txt" >&2; exit 1; }
 
 # Refuse before any clone: a line "name url " with an empty hash would

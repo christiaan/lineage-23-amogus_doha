@@ -36,7 +36,7 @@
 # LineageOS hangs on its boot animation over the /data that mainline
 # Android leaves, and then needs the owner's hands for "fastboot erase
 # userdata". Both sides are f2fs, but mainline mounts it with
-# fileencryption=aes-256-xts v2 and checkpoint=fs and has written its own
+# checkpoint=fs (up to p1261 also encrypted) and has written its own
 # keys and layout; LineageOS can mount it yet can't use it. Zeroing the
 # first 64 MiB of userdata (superblocks last, every block read back: see
 # wipe() and leftover()) destroys both f2fs superblocks (blocks 0 and 1),
@@ -406,26 +406,28 @@ fi
 # Real slot B (#252, backlog 956, SLOT-SWITCH-252.md 8.9). Recovery and the
 # BCB follow the ACTIVE slot: Qualcomm's reference abl loads boot<suffix> of
 # FindBootableSlot() for a recovery boot (doha has no recovery partition), so
-# with B active "reboot,recovery" would start B's mainline kernel, not
-# LineageOS recovery. Only then is the slot switched first. The read-only
-# "doha_slot.sh --active" decides (bounded, output through a file so a hung
-# child can't hold a pipe open); a, unknown, a missing helper, an error or a
-# timeout all carry on exactly as before (BCB, reboot,recovery): RAM boots
-# have A active, and that default path is the safety net of every
-# unattended run. Only "b" runs "a --auto" (writes the GPT only with the
+# with B active "reboot,recovery" starts mainline's own recovery (since #1080),
+# which would obey the BCB and wipe mainline's /data. So the BCB is only
+# written with A active. The read-only "doha_slot.sh --active" decides
+# (bounded, output through a file so a hung child can't hold a pipe open).
+# "a" (every RAM boot over LineageOS): BCB, reboot,recovery. Unknown, a missing
+# helper, an error or a timeout: no BCB and no wipe, stop in the bootloader
+# (SLOTUNK=1 below). Not a plain reboot: with A active LineageOS would hang on
+# mainline's /data and need the power key; from fastboot the PC can go on in
+# both cases. "b" runs "a --auto" (writes the GPT only with the
 # owner's marker): 0 switched, carry on; 5 or a timeout = the write was tried
 # and is unchecked: stop in the bootloader with no further write (as a failed
 # misc restore does) so no OS boots over a GPT the owner has to look at; any
 # other refusal (no marker, guards) = B stays active, so no BCB (it would
-# reach B's kernel, and a BCB left in misc would wipe LineageOS's /data on
-# some later recovery boot), plain reboot into B instead (SLOTB=1 below):
+# wipe mainline's /data, or LineageOS's on some later recovery boot), plain
+# reboot into B instead (SLOTB=1 below):
 # abl's tries remain the way back to A.
 SLOTH=${DOHA_RETURN_SLOT:-/vendor/bin/doha_slot.sh}
 SLOTO=${DOHA_RETURN_SLOTOUT:-/dev/doha_ret.slot}
 SLOTT1=${DOHA_RETURN_SLOT_T1:-20}
 SLOTT2=${DOHA_RETURN_SLOT_T2:-120}
 SLOTF=${DOHA_RETURN_SLOTFAIL:-/metadata/doha/slot_switch_failed}
-SLOTB=0 SLOTSTOP=0
+SLOTB=0 SLOTSTOP=0 SLOTUNK=1 # unknown until --active says a or b
 # the wake lock first, as before (master took it right after the slot-suffix
 # check): the query below can take up to SLOTT1+SLOTT2 seconds
 echo doha_return > "$WAKEF" 2> /dev/null
@@ -439,15 +441,20 @@ elif [ -f "$SLOTH" ] && command -v timeout > /dev/null 2>&1; then
     timeout -k 5 "$SLOTT1" sh "$SLOTH" --active > "$SLOTO" 2> /dev/null; arc=$?
     act=$(head -n 1 "$SLOTO" 2> /dev/null)
     if [ "$arc" = 0 ] && [ "$act" = b ]; then
+        SLOTUNK=0
         timeout -k 5 "$SLOTT2" sh "$SLOTH" a --auto > /dev/null 2>&1; src=$?
         case "$src" in
         0) msg "slot: GPT had B active, slot A made active" ;;
         3|4|1) SLOTB=1; msg "slot: GPT has B active and the switch was refused (rc $src): no BCB, plain reboot into B" ;;
         *) SLOTSTOP=1; msg "slot: switch to A failed or timed out (rc $src), GPT state unknown: bootloader, no further write" ;;
         esac
+    elif [ "$arc" = 0 ] && [ "$act" = a ]; then
+        SLOTUNK=0; msg "slot: A is active, no switch"
     else
-        msg "slot: active slot '${act:-?}' (rc $arc): no switch, carrying on"
+        msg "slot: active slot unknown ('${act:-?}', rc $arc)"
     fi
+else
+    msg "slot: active slot unknown (no $SLOTH or no timeout command)"
 fi
 UD=${DOHA_RETURN_UD:-/dev/block/by-name/userdata}
 [ $BLK "$UD" ] || UD=${DOHA_RETURN_UD2:-/dev/block/bootdevice/by-name/userdata}
@@ -471,6 +478,11 @@ fi
 if [ "$MODE" = bcb ] && [ "$SLOTB" = 1 ]; then
     msg "reason $REASON: B still active, plain reboot (no BCB, no wipe)"
     setprop sys.powerctl "reboot,$REASON-slotb"
+    exit 0
+fi
+if [ "$MODE" = bcb ] && [ "$SLOTUNK" = 1 ]; then
+    msg "reason $REASON: active slot unknown, rebooting to the bootloader (no BCB, no wipe)"
+    setprop sys.powerctl reboot,bootloader
     exit 0
 fi
 if [ "$MODE" = bcb ]; then

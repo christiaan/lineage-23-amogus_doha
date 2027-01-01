@@ -212,7 +212,9 @@ the panel re-init when SurfaceFlinger takes over, and on every wake).
 The product (`device.mk`) now copies both blobs from the vendor tree
 into the first-stage ramdisk at `/lib/firmware/qcom/sm6125/motorola/doha/`
 (the load at the first panel power-up, ~2 s, before init runs) and into
-`/vendor/firmware/qcom/sm6125/motorola/doha/`, with
+`/vendor/firmware/qcom/sm6125/motorola/doha/` (since #1091, kernel patch 0306,
+without that directory: `/lib/firmware/` and `/vendor/firmware/` themselves, as in
+the regular build), with
 `firmware_class.path=/vendor/firmware` on the command line for any load
 after first-stage init has freed the ramdisk. The drivers keep the blob
 in RAM after the first load, so blank/unblank (panel unprepare/prepare,

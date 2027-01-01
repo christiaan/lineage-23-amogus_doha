@@ -1,0 +1,384 @@
+From 0701b123b7ccb9bf17e7fb3e91fad5457f24ab5f Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 13:53:39 +0000
+Subject: [PATCH] libcamera: simple: The lens has power while streaming, frames
+ know its position
+
+Open the lens at start and close it at stop, so that it moves only while the
+camera streams and goes back to its rest afterwards (the driver does that
+when the power goes off). Before, the first focus position opened it and
+nothing closed it again.
+
+The software ISP gets its frames late: a few pictures wait in front of it, and
+with a slow ISP that is up to half a second. A search that takes the sharpness of
+the next picture for that of the new lens position measures the old one. So
+hand the IPA the lens position with the statistics of each frame, but only if
+the lens stood still for the whole exposure: from the first frame that starts
+after the start of a frame at which the lens had come to rest.
+
+A position is written only when it changes. The IPA also gets the lens
+controls at init(), to announce focus controls only for a camera with a lens.
+Without a lens nothing changes.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../internal/software_isp/software_isp.h      |   5 +-
+ include/libcamera/ipa/softisp.mojom           |   6 +-
+ src/ipa/softisp/ipa_context.h                 |   3 +
+ src/ipa/softisp/softisp.cpp                   |  14 +-
+ src/libcamera/pipeline/simple/simple.cpp      | 122 +++++++++++++++++-
+ src/libcamera/software_isp/software_isp.cpp   |  10 +-
+ 6 files changed, 145 insertions(+), 15 deletions(-)
+
+diff --git a/include/libcamera/internal/software_isp/software_isp.h b/include/libcamera/internal/software_isp/software_isp.h
+index efa4eeed..da8e19d9 100644
+--- a/include/libcamera/internal/software_isp/software_isp.h
++++ b/include/libcamera/internal/software_isp/software_isp.h
+@@ -49,7 +49,7 @@ class SoftwareIsp : public Object
+ {
+ public:
+ 	SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+-		    ControlInfoMap *ipaControls);
++		    const ControlInfoMap &lensControls, ControlInfoMap *ipaControls);
+ 	~SoftwareIsp();
+ 
+ 	int loadConfiguration([[maybe_unused]] const std::string &filename) { return 0; }
+@@ -74,7 +74,8 @@ public:
+ 			  std::vector<std::unique_ptr<FrameBuffer>> *buffers);
+ 
+ 	void processStats(const uint32_t frame, const uint32_t bufferId,
+-			  const ControlList &sensorControls);
++			  const ControlList &sensorControls,
++			  const ControlList &lensControls);
+ 
+ 	int start();
+ 	void stop();
+diff --git a/include/libcamera/ipa/softisp.mojom b/include/libcamera/ipa/softisp.mojom
+index ee03e809..5b317b0c 100644
+--- a/include/libcamera/ipa/softisp.mojom
++++ b/include/libcamera/ipa/softisp.mojom
+@@ -19,7 +19,8 @@ interface IPASoftIspInterface {
+ 	     libcamera.SharedFD fdStats,
+ 	     libcamera.SharedFD fdParams,
+ 	     libcamera.IPACameraSensorInfo sensorInfo,
+-	     libcamera.ControlInfoMap sensorControls)
++	     libcamera.ControlInfoMap sensorControls,
++	     libcamera.ControlInfoMap lensControls)
+ 		=> (int32 ret,
+ 		    libcamera.ControlInfoMap ipaControls,
+ 		    bool ccmEnabled, bool lscEnabled);
+@@ -32,7 +33,8 @@ interface IPASoftIspInterface {
+ 	[async] computeParams(uint32 frame);
+ 	[async] processStats(uint32 frame,
+ 			     uint32 bufferId,
+-			     libcamera.ControlList sensorControls);
++			     libcamera.ControlList sensorControls,
++			     libcamera.ControlList lensControls);
+ };
+ 
+ interface IPASoftIspEventInterface {
+diff --git a/src/ipa/softisp/ipa_context.h b/src/ipa/softisp/ipa_context.h
+index 308a7a6f..0a73c9a8 100644
+--- a/src/ipa/softisp/ipa_context.h
++++ b/src/ipa/softisp/ipa_context.h
+@@ -70,6 +70,9 @@ struct IPAFrameContext : public FrameContext {
+ 		double gain;
+ 	} sensor;
+ 
++	/* Where the lens stood still during the exposure, if it did */
++	std::optional<int32_t> lensPosition;
++
+ 	float gamma;
+ 	std::optional<float> contrast;
+ 	std::optional<float> saturation;
+diff --git a/src/ipa/softisp/softisp.cpp b/src/ipa/softisp/softisp.cpp
+index 3c4ea188..a9b56967 100644
+--- a/src/ipa/softisp/softisp.cpp
++++ b/src/ipa/softisp/softisp.cpp
+@@ -58,6 +58,7 @@ public:
+ 		 const SharedFD &fdParams,
+ 		 const IPACameraSensorInfo &sensorInfo,
+ 		 const ControlInfoMap &sensorControls,
++		 const ControlInfoMap &lensControls,
+ 		 ControlInfoMap *ipaControls,
+ 		 bool *ccmEnabled,
+ 		 bool *lscEnabled) override;
+@@ -70,7 +71,8 @@ public:
+ 	void queueRequest(const uint32_t frame, const ControlList &controls) override;
+ 	void computeParams(const uint32_t frame) override;
+ 	void processStats(const uint32_t frame, const uint32_t bufferId,
+-			  const ControlList &sensorControls) override;
++			  const ControlList &sensorControls,
++			  const ControlList &lensControls) override;
+ 
+ protected:
+ 	std::string logPrefix() const override;
+@@ -98,6 +100,7 @@ int IPASoftIsp::init(const IPASettings &settings,
+ 		     const SharedFD &fdParams,
+ 		     const IPACameraSensorInfo &sensorInfo,
+ 		     const ControlInfoMap &sensorControls,
++		     const ControlInfoMap &lensControls,
+ 		     ControlInfoMap *ipaControls,
+ 		     bool *ccmEnabled,
+ 		     bool *lscEnabled)
+@@ -111,6 +114,7 @@ int IPASoftIsp::init(const IPASettings &settings,
+ 
+ 	context_.sensorInfo = sensorInfo;
+ 	context_.sensorControls = sensorControls;
++	context_.lensControls = lensControls;
+ 
+ 	/* Load the tuning data file */
+ 	File file(settings.configurationFile);
+@@ -249,13 +253,19 @@ void IPASoftIsp::computeParams(const uint32_t frame)
+ 
+ void IPASoftIsp::processStats(const uint32_t frame,
+ 			      [[maybe_unused]] const uint32_t bufferId,
+-			      const ControlList &sensorControls)
++			      const ControlList &sensorControls,
++			      const ControlList &lensControls)
+ {
+ 	IPAFrameContext &frameContext = context_.frameContexts.get(frame);
+ 
+ 	std::tie(frameContext.sensor.exposure, frameContext.sensor.gain) =
+ 		agc::extractControls(sensorControls, context_.camHelper.get());
+ 
++	frameContext.lensPosition.reset();
++	if (lensControls.contains(V4L2_CID_FOCUS_ABSOLUTE))
++		frameContext.lensPosition =
++			lensControls.get(V4L2_CID_FOCUS_ABSOLUTE).get<int32_t>();
++
+ 	ControlList metadata(controls::controls);
+ 	for (const auto &algo : algorithms())
+ 		algo->process(context_, frame, frameContext, stats_, metadata);
+diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
+index 4ccf124e..a7dbff82 100644
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -368,6 +368,9 @@ public:
+ 
+ 	Rectangle scalerCrop_;
+ 
++	void startLens();
++	void stopLens();
++
+ private:
+ 	void tryPipeline(unsigned int code, const Size &size);
+ 	static std::vector<const MediaPad *> routedSourcePads(MediaPad *sink);
+@@ -379,6 +382,23 @@ private:
+ 	void ispStatsReady(uint32_t frame, uint32_t bufferId);
+ 	void metadataReady(uint32_t frame, const ControlList &metadata);
+ 	void setSensorControls(const ControlList &sensorControls, const ControlList &lensControls);
++
++	/*
++	 * How long the lens may need to come to rest after a move. The
++	 * DW9767's driver lets it ring for one period, about 7 ms, and the
++	 * module's datasheet isn't public: leave a margin.
++	 */
++	static constexpr utils::Duration kLensSettleTime = std::chrono::milliseconds(30);
++
++	void setLensPosition(int32_t position);
++	void lensFrameStart(uint32_t sequence);
++
++	/* The lens can be moved: it is open, and the camera streams */
++	bool lensActive_ = false;
++	std::optional<int32_t> lensPosition_;
++	utils::time_point lensSettled_;
++	/* The first frame of the sensor exposed with the lens at rest */
++	std::optional<uint32_t> lensSteadyFrom_;
+ };
+ 
+ class SimpleCameraConfiguration : public CameraConfiguration
+@@ -623,7 +643,10 @@ int SimpleCameraData::init()
+ 	 * Instantiate Soft ISP if this is enabled for the given driver and no converter is used.
+ 	 */
+ 	if (!converter_ && pipe->swIspEnabled()) {
+-		swIsp_ = std::make_unique<SoftwareIsp>(pipe, sensor_.get(), &controlInfo_);
++		CameraLens *lens = sensor_->focusLens();
++		swIsp_ = std::make_unique<SoftwareIsp>(pipe, sensor_.get(),
++						       lens ? lens->controls() : ControlInfoMap{},
++						       &controlInfo_);
+ 		if (!swIsp_->isValid()) {
+ 			LOG(SimplePipeline, Warning)
+ 				<< "Failed to create software ISP, disabling software debayering";
+@@ -975,6 +998,9 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
+ 			SimpleFrameInfo *info = frameInfo_.find(request->sequence());
+ 			if (info)
+ 				info->sensorFrame = buffer->metadata().sequence;
++			/* The frame after this one is being exposed already */
++			if (lensActive_ && !frameStartEmitter_)
++				lensFrameStart(buffer->metadata().sequence + 1);
+ 
+ 			/*
+ 			 * request->sequence() cannot be retrieved from `buffer' inside
+@@ -1057,8 +1083,88 @@ void SimpleCameraData::ispStatsReady(uint32_t frame, uint32_t bufferId)
+ 	if (!info)
+ 		return;
+ 
++	/*
++	 * A frame can be a few pictures old by now. If the lens has moved
++	 * since, or was moving, nothing is known about the frame's focus.
++	 */
++	ControlList lensControls;
++	if (lensActive_ && lensSteadyFrom_ &&
++	    static_cast<int32_t>(info->sensorFrame - *lensSteadyFrom_) >= 0) {
++		lensControls = ControlList(sensor_->focusLens()->controls());
++		lensControls.set(V4L2_CID_FOCUS_ABSOLUTE, *lensPosition_);
++	}
++
+ 	swIsp_->processStats(frame, bufferId,
+-			     delayedCtrls_->get(info->sensorFrame));
++			     delayedCtrls_->get(info->sensorFrame), lensControls);
++}
++
++/*
++ * The lens has power only while the camera streams: opening it moves it from
++ * its rest to the last position it was set to, closing it lets the driver take
++ * it back to rest.
++ */
++void SimpleCameraData::startLens()
++{
++	CameraLens *lens = sensor_->focusLens();
++	if (!lens || !swIsp_)
++		return;
++
++	lensPosition_.reset();
++	lensSteadyFrom_.reset();
++
++	int ret = lens->open();
++	if (ret < 0) {
++		LOG(SimplePipeline, Error)
++			<< "Can't open the lens, no focus: " << strerror(-ret);
++		return;
++	}
++
++	lensActive_ = true;
++	if (frameStartEmitter_)
++		frameStartEmitter_->frameStart.connect(this, &SimpleCameraData::lensFrameStart);
++}
++
++void SimpleCameraData::stopLens()
++{
++	if (!lensActive_)
++		return;
++
++	lensActive_ = false;
++	if (frameStartEmitter_)
++		frameStartEmitter_->frameStart.disconnect(this, &SimpleCameraData::lensFrameStart);
++	sensor_->focusLens()->close();
++}
++
++void SimpleCameraData::setLensPosition(int32_t position)
++{
++	if (!lensActive_ || lensPosition_ == position)
++		return;
++
++	int ret = sensor_->focusLens()->setFocusPosition(position);
++	if (ret < 0)
++		LOG(SimplePipeline, Error)
++			<< "Can't move the lens to " << position;
++
++	/*
++	 * Not tried again, whether it worked or not. Without lensSettled_ no
++	 * frame counts as steady, and the focus algorithm gives up.
++	 */
++	lensPosition_ = position;
++	lensSteadyFrom_.reset();
++	lensSettled_ = ret < 0 ? utils::time_point::max()
++			       : utils::clock::now() +
++				 std::chrono::duration_cast<utils::clock::duration>(kLensSettleTime);
++}
++
++/*
++ * The exposure of a frame may start as soon as the read-out of the one before
++ * it has: if the lens is at rest at the start of a frame, the next one is the
++ * first that is sharp from its first line to its last.
++ */
++void SimpleCameraData::lensFrameStart(uint32_t sequence)
++{
++	if (lensPosition_ && !lensSteadyFrom_ && utils::clock::now() >= lensSettled_)
++		lensSteadyFrom_ = sequence + 1;
+ }
+ 
+ void SimpleCameraData::metadataReady(uint32_t frame, const ControlList &metadata)
+@@ -1088,11 +1194,8 @@ void SimpleCameraData::setSensorControls(const ControlList &sensorControls, cons
+ 		sensor_->setControls(&ctrls);
+ 	}
+ 
+-	CameraLens *lens = sensor_->focusLens();
+-	if (lens && lensControls.contains(V4L2_CID_FOCUS_ABSOLUTE)) {
+-		ControlValue const &focusValue = lensControls.get(V4L2_CID_FOCUS_ABSOLUTE);
+-		lens->setFocusPosition(focusValue.get<int32_t>());
+-	}
++	if (lensControls.contains(V4L2_CID_FOCUS_ABSOLUTE))
++		setLensPosition(lensControls.get(V4L2_CID_FOCUS_ABSOLUTE).get<int32_t>());
+ }
+ 
+ /* Retrieve all source pads connected to a sink pad through active routes. */
+@@ -1770,6 +1873,9 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
+ 
+ 	video->bufferReady.connect(data, &SimpleCameraData::imageBufferReady);
+ 
++	if (data->useConversion_)
++		data->startLens();
++
+ 	data->delayedCtrls_->reset();
+ 	if (frameStartEmitter) {
+ 		ret = frameStartEmitter->setFrameStartEnabled(true);
+@@ -1828,6 +1934,8 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
+ 			data->swIsp_->stop();
+ 	}
+ 
++	data->stopLens();
++
+ 	video->streamOff();
+ 	video->releaseBuffers();
+ 
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index 433958ab..98d0e9ed 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -76,9 +76,11 @@ LOG_DEFINE_CATEGORY(SoftwareIsp)
+  * \brief Constructs SoftwareIsp object
+  * \param[in] pipe The pipeline handler in use
+  * \param[in] sensor Pointer to the CameraSensor instance owned by the pipeline handler
++ * \param[in] lensControls The controls of the focus lens, empty without one
+  * \param[out] ipaControls The IPA controls to update
+  */
+ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
++			 const ControlInfoMap &lensControls,
+ 			 ControlInfoMap *ipaControls)
+ 	: ispWorkerThread_("SWIspWorker"),
+ 	  /* The CMA heap of a phone is far too small for a few camera frames */
+@@ -162,6 +164,7 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+ 			 sharedParams_.fd(),
+ 			 sensorInfo,
+ 			 sensor->controls(),
++			 lensControls,
+ 			 ipaControls,
+ 			 &ccmEnabled_,
+ 			 &lscEnabled_);
+@@ -202,15 +205,18 @@ SoftwareIsp::~SoftwareIsp()
+  * \param[in] frame The frame number
+  * \param[in] bufferId ID of the statistics buffer
+  * \param[in] sensorControls The sensor controls
++ * \param[in] lensControls The position of the focus lens, if it stood still
++ * for the whole exposure of the frame
+  *
+  * Requests the IPA to calculate new parameters for ISP and new control
+  * values for the sensor.
+  */
+ void SoftwareIsp::processStats(const uint32_t frame, const uint32_t bufferId,
+-			       const ControlList &sensorControls)
++			       const ControlList &sensorControls,
++			       const ControlList &lensControls)
+ {
+ 	ASSERT(ipa_);
+-	ipa_->processStats(frame, bufferId, sensorControls);
++	ipa_->processStats(frame, bufferId, sensorControls, lensControls);
+ }
+ 
+ /**
+-- 
+2.53.0
+

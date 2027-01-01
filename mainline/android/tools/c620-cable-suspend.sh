@@ -225,7 +225,7 @@ until echo disconnect > $UDC/soft_connect 2>> $D/log.txt; do
 	k=$((k + 1)); [ $k -ge 5 ] && { log "soft_connect disconnect failed 5 times, stopping"; exit 3; }
 	sleep 3
 done
-sleep 2
+sleep 6    # dwc3-link is let go of 5 s after the disconnect (patch 0290)
 toff=$(now)
 log "disconnected: $(usbstate)"
 if [ $MODE = hold ]; then

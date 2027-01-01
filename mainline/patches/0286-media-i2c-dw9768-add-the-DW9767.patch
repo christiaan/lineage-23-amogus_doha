@@ -1,0 +1,328 @@
+From b612bf7befada432aafe83a964a69a767d3fc51c Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 13:08:57 +0000
+Subject: [PATCH] media: i2c: dw9768: add the DW9767
+
+The focus motor driver of the Moto G8 Plus's rear camera. No
+datasheet or register dump is public. That it has the DW9768's registers
+is a guess from three things: the vendor's open kernel driver is
+given a 10-bit position and one 16-bit write per move, the address is the
+same, and the relatives DW9763, GT9764 and GT9769 have them too.
+
+The vendor software drives it as a bidirectional motor, which would make
+position 512 the one without current. The DW9768 code starts at 0 on every
+power-up and goes back to 0 before power-down: here that is full current
+the wrong way, against the end stop. So, for this chip:
+
+- read registers 0-7 before writing anything and log them once. If the
+  control register or the position doesn't look like the family, refuse to
+  power up; the lens then stays where it is without power;
+- accept only 512 as the position after power-up. From any other one the
+  first move, or the way back before power-down, could push the lens against
+  its end stop;
+- move from there to the wanted position in steps of 16, and back before
+  power-down;
+- allow 256 to 768 only, half the current either way, and split moves of
+  more than 64.
+
+Also clear the runtime PM error after a failed power-up, for all chips. It
+would refuse every later open until the next boot, after a single I2C error.
+
+After probe and with the subdev closed the chip has no power. An open
+subdev that nobody sets a position on leaves the lens at 512.
+
+Not tested on a phone yet.
+
+Refs doha_android #347
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/media/i2c/dw9768.c | 170 +++++++++++++++++++++++++++++++++++--
+ 1 file changed, 163 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/media/i2c/dw9768.c b/drivers/media/i2c/dw9768.c
+index 8f1bb44b9..97397c036 100644
+--- a/drivers/media/i2c/dw9768.c
++++ b/drivers/media/i2c/dw9768.c
+@@ -5,6 +5,7 @@
+ #include <linux/i2c.h>
+ #include <linux/module.h>
+ #include <linux/pm_runtime.h>
++#include <linux/property.h>
+ #include <linux/regulator/consumer.h>
+ #include <media/v4l2-async.h>
+ #include <media/v4l2-ctrls.h>
+@@ -13,6 +14,7 @@
+ #include <media/v4l2-subdev.h>
+ 
+ #define DW9768_NAME				"dw9768"
++
+ #define DW9768_MAX_FOCUS_POS			(1024 - 1)
+ /*
+  * This sets the minimum granularity for the focus positions.
+@@ -92,13 +94,34 @@
+  */
+ #define DW9768_MOVE_STEPS			16
+ 
++/*
++ * The DW9767 drives the lens in both directions: the middle of the DAC's
++ * range is no current, and 0 and 1023 are full current one way and the other.
++ * Its datasheet isn't public, so keep to half the current. The stock camera
++ * of the Moto G8 Plus starts at 335.
++ */
++#define DW9767_CENTRE				512
++#define DW9767_MIN_FOCUS_POS			256
++#define DW9767_MAX_FOCUS_POS			768
++/* Longest move in one go while in use; longer ones are split */
++#define DW9767_MAX_JUMP				64
++
+ static const char * const dw9768_supply_names[] = {
+ 	"vin",	/* Digital I/O power */
+ 	"vdd",	/* Digital core power */
+ };
+ 
++struct dw9768_chip {
++	u16 min_pos;
++	u16 max_pos;
++	u16 default_pos;
++	/* The lens rests in the middle of its range, DW9767_CENTRE */
++	bool bidirectional;
++};
++
+ /* dw9768 device structure */
+ struct dw9768 {
++	const struct dw9768_chip *chip;
+ 	struct regulator_bulk_data supplies[ARRAY_SIZE(dw9768_supply_names)];
+ 	struct v4l2_ctrl_handler ctrls;
+ 	struct v4l2_ctrl *focus;
+@@ -108,6 +131,10 @@ struct dw9768 {
+ 	u32 aac_timing;
+ 	u32 clock_presc;
+ 	u32 move_delay_us;
++
++	/* Bidirectional chips only */
++	bool identified;
++	u16 pos;
+ };
+ 
+ static inline struct dw9768 *sd_to_dw9768(struct v4l2_subdev *subdev)
+@@ -216,6 +243,81 @@ static int dw9768_set_dac(struct dw9768 *dw9768, u16 val)
+ 	return i2c_smbus_write_word_swapped(client, DW9768_MSB_ADDR, val);
+ }
+ 
++/* Move from the current position in steps, with a pause between them */
++static int dw9768_ramp(struct dw9768 *dw9768, u16 target, u16 step)
++{
++	int ret;
++
++	while (dw9768->pos != target) {
++		u16 next;
++
++		if (target > dw9768->pos)
++			next = min(dw9768->pos + step, target);
++		else
++			next = max(dw9768->pos - step, target);
++
++		ret = dw9768_set_dac(dw9768, next);
++		if (ret)
++			return ret;
++		dw9768->pos = next;
++
++		if (next != target)
++			usleep_range(dw9768->move_delay_us,
++				     dw9768->move_delay_us + 1000);
++	}
++
++	return 0;
++}
++
++/*
++ * Check that the chip has the DW9768's registers and that the lens rests in the
++ * middle, before anything is written.
++ */
++static int dw9768_identify(struct dw9768 *dw9768)
++{
++	struct i2c_client *client = v4l2_get_subdevdata(&dw9768->sd);
++	u8 regs[DW9768_AAC_TIME_REG + 1];
++	unsigned int i;
++	u16 pos;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(regs); i++) {
++		ret = i2c_smbus_read_byte_data(client, i);
++		if (ret < 0) {
++			dev_err(&client->dev, "failed to read register %u: %d\n",
++				i, ret);
++			return ret;
++		}
++		regs[i] = ret;
++	}
++
++	pos = regs[DW9768_MSB_ADDR] << 8 | regs[DW9768_LSB_ADDR];
++
++	if (!dw9768->identified)
++		dev_info(&client->dev, "registers 0-7: %*ph, position %u\n",
++			 (int)sizeof(regs), regs, pos);
++
++	/*
++	 * Only the middle means no current. From any other position the first
++	 * move, or the way back before power-down, could push the lens against
++	 * its end stop.
++	 */
++	if (regs[DW9768_RING_PD_CONTROL_REG] &
++	    ~(DW9768_PD_MODE_EN | DW9768_AAC_MODE_EN) ||
++	    pos != DW9767_CENTRE)
++		goto unknown;
++
++	dw9768->identified = true;
++	dw9768->pos = pos;
++
++	return 0;
++
++unknown:
++	dev_err(&client->dev, "unknown registers (%*ph), not moving the lens\n",
++		(int)sizeof(regs), regs);
++	return -ENODEV;
++}
++
+ static int dw9768_init(struct dw9768 *dw9768)
+ {
+ 	struct i2c_client *client = v4l2_get_subdevdata(&dw9768->sd);
+@@ -263,6 +365,14 @@ static int dw9768_init(struct dw9768 *dw9768)
+ 			return ret;
+ 	}
+ 
++	if (dw9768->chip->bidirectional) {
++		ret = dw9768_ramp(dw9768, dw9768->focus->val,
++				  DW9768_MOVE_STEPS);
++		if (ret)
++			dev_err(&client->dev, "I2C failure: %d\n", ret);
++		return ret;
++	}
++
+ 	for (val = dw9768->focus->val % DW9768_MOVE_STEPS;
+ 	     val <= dw9768->focus->val;
+ 	     val += DW9768_MOVE_STEPS) {
+@@ -283,6 +393,17 @@ static int dw9768_release(struct dw9768 *dw9768)
+ 	struct i2c_client *client = v4l2_get_subdevdata(&dw9768->sd);
+ 	int ret, val;
+ 
++	if (dw9768->chip->bidirectional) {
++		ret = dw9768_ramp(dw9768, DW9767_CENTRE, DW9768_MOVE_STEPS);
++		if (ret) {
++			dev_err(&client->dev, "I2C write fail: %d\n", ret);
++			return ret;
++		}
++		usleep_range(dw9768->move_delay_us,
++			     dw9768->move_delay_us + 1000);
++		goto power_down;
++	}
++
+ 	val = round_down(dw9768->focus->val, DW9768_MOVE_STEPS);
+ 	for ( ; val >= 0; val -= DW9768_MOVE_STEPS) {
+ 		ret = dw9768_set_dac(dw9768, val);
+@@ -294,6 +415,7 @@ static int dw9768_release(struct dw9768 *dw9768)
+ 			     dw9768->move_delay_us + 1000);
+ 	}
+ 
++power_down:
+ 	ret = i2c_smbus_write_byte_data(client, DW9768_RING_PD_CONTROL_REG,
+ 					DW9768_PD_MODE_EN);
+ 	if (ret < 0)
+@@ -339,6 +461,12 @@ static int dw9768_runtime_resume(struct device *dev)
+ 	 */
+ 	usleep_range(DW9768_T_OPR_US, DW9768_T_OPR_US + 100);
+ 
++	if (dw9768->chip->bidirectional) {
++		ret = dw9768_identify(dw9768);
++		if (ret)
++			goto disable_regulator;
++	}
++
+ 	ret = dw9768_init(dw9768);
+ 	if (ret < 0)
+ 		goto disable_regulator;
+@@ -366,7 +494,10 @@ static int dw9768_set_ctrl(struct v4l2_ctrl *ctrl)
+ 	if (!pm_runtime_get_if_active(dev))
+ 		return 0;
+ 
+-	ret = dw9768_set_dac(dw9768, ctrl->val);
++	if (dw9768->chip->bidirectional)
++		ret = dw9768_ramp(dw9768, ctrl->val, DW9767_MAX_JUMP);
++	else
++		ret = dw9768_set_dac(dw9768, ctrl->val);
+ 
+ 	pm_runtime_put_autosuspend(dev);
+ 
+@@ -379,7 +510,14 @@ static const struct v4l2_ctrl_ops dw9768_ctrl_ops = {
+ 
+ static int dw9768_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+ {
+-	return pm_runtime_resume_and_get(sd->dev);
++	int ret;
++
++	ret = pm_runtime_resume_and_get(sd->dev);
++	if (ret)
++		/* Clear the error, or runtime PM refuses every later open */
++		pm_runtime_set_suspended(sd->dev);
++
++	return ret;
+ }
+ 
+ static int dw9768_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+@@ -400,12 +538,14 @@ static int dw9768_init_controls(struct dw9768 *dw9768)
+ {
+ 	struct v4l2_ctrl_handler *hdl = &dw9768->ctrls;
+ 	const struct v4l2_ctrl_ops *ops = &dw9768_ctrl_ops;
++	const struct dw9768_chip *chip = dw9768->chip;
+ 
+ 	v4l2_ctrl_handler_init(hdl, 1);
+ 
+-	dw9768->focus = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE, 0,
+-					  DW9768_MAX_FOCUS_POS,
+-					  DW9768_FOCUS_STEPS, 0);
++	dw9768->focus = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE,
++					  chip->min_pos, chip->max_pos,
++					  DW9768_FOCUS_STEPS,
++					  chip->default_pos);
+ 
+ 	if (hdl->error)
+ 		return hdl->error;
+@@ -427,6 +567,10 @@ static int dw9768_probe(struct i2c_client *client)
+ 	if (!dw9768)
+ 		return -ENOMEM;
+ 
++	dw9768->chip = device_get_match_data(dev);
++	if (!dw9768->chip)
++		return -ENODEV;
++
+ 	/* Initialize subdev */
+ 	v4l2_i2c_subdev_init(&dw9768->sd, client, &dw9768_ops);
+ 
+@@ -537,9 +681,21 @@ static void dw9768_remove(struct i2c_client *client)
+ 	}
+ }
+ 
++static const struct dw9768_chip dw9767_chip = {
++	.min_pos = DW9767_MIN_FOCUS_POS,
++	.max_pos = DW9767_MAX_FOCUS_POS,
++	.default_pos = DW9767_CENTRE,
++	.bidirectional = true,
++};
++
++static const struct dw9768_chip dw9768_chip = {
++	.max_pos = DW9768_MAX_FOCUS_POS,
++};
++
+ static const struct of_device_id dw9768_of_table[] = {
+-	{ .compatible = "dongwoon,dw9768" },
+-	{ .compatible = "giantec,gt9769" },
++	{ .compatible = "dongwoon,dw9767", .data = &dw9767_chip },
++	{ .compatible = "dongwoon,dw9768", .data = &dw9768_chip },
++	{ .compatible = "giantec,gt9769", .data = &dw9768_chip },
+ 	{}
+ };
+ MODULE_DEVICE_TABLE(of, dw9768_of_table);
+-- 
+2.53.0
+

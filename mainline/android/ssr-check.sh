@@ -4,18 +4,11 @@
 #
 #   ssr-check.sh [check]   read-only preflight (default)
 #   ssr-check.sh go [--wifi-on|--wifi-race]  preflight again, then ONE modem restart
-#   ssr-check.sh reset     clear the block left by a failed/unfinished `go`
 #   ssr-check.sh selftest  fake-adb host test, touches no phone
 #
 # `go` resets the modem (and on an unfixed kernel the whole SoC: that is
-# the #328 bug). It refuses unless the OWNER has put today's date
-# (YYYY-MM-DD, first line) into the token file
-#   ${SSR_GO_TOKEN:-$HOME/doha/mainline/ssr-go-token}
-# and the preflight passes. Never create that file yourself. The token is
-# ONE-SHOT: `go` moves it to <token>.used as soon as it is accepted. A run
-# that gets as far as the trigger leaves <token>.state; while that file
-# exists `go` refuses (even with a new token) until a PASS removes it or
-# the owner runs `ssr-check.sh reset` after reading the failure.
+# the #328 bug). Run it only when the owner said so (in the chat is enough);
+# it refuses unless the preflight passes.
 #
 # Preflight (all must pass):
 #   - 0222 present: /sys/module/ipa/parameters/ssr_debug exists (that
@@ -43,7 +36,9 @@
 # "remote processor <modem> is now up". No marker or empty dmesg is
 # INCONCLUSIVE (exit 3), never PASS. Also: the phone did not reset (adb
 # back, uptime grew), modem remoteproc running, rmnet_data* back (only if up before the trigger),
-# radio-hal-open running, service state as before, no crash markers (panic,
+# radio-hal-open running, Android's radio power state as before (#1029: twice the
+# same, SSR_RADIO_S s apart, default 3), default data SIM as
+# before, service state as before, no crash markers (panic,
 # watchdog bite, fatal error, "ssr-dbg ... clock query: off"), and mobile
 # data still off (else `svc data disable` and FAIL; never enabled here).
 # Modem always started again: on every exit path (EXIT/INT/TERM/HUP) the
@@ -89,16 +84,16 @@ RACE=0
 RACE_EN=0
 CMD=${1:-check}
 case ${2:-} in
---wifi-race) [ "$CMD" = go ] && RACE=1 || { echo "usage: $0 [check|go [--wifi-on|--wifi-race]|reset|selftest]"; exit 64; } ;;
---wifi-on) [ "$CMD" = go ] && WIFION=1 || { echo "usage: $0 [check|go [--wifi-on|--wifi-race]|reset|selftest]"; exit 64; } ;;
+--wifi-race) [ "$CMD" = go ] && RACE=1 || { echo "usage: $0 [check|go [--wifi-on|--wifi-race]|selftest]"; exit 64; } ;;
+--wifi-on) [ "$CMD" = go ] && WIFION=1 || { echo "usage: $0 [check|go [--wifi-on|--wifi-race]|selftest]"; exit 64; } ;;
 '') ;;
-*) echo "usage: $0 [check|go [--wifi-on|--wifi-race]|reset|selftest]"; exit 64 ;;
+*) echo "usage: $0 [check|go [--wifi-on|--wifi-race]|selftest]"; exit 64 ;;
 esac
-TOKEN=${SSR_GO_TOKEN:-$HOME/doha/mainline/ssr-go-token}
 TIMEOUT=${SSR_TIMEOUT:-60}
 JOIN_S=${SSR_JOIN_S:-20}; case $JOIN_S in ''|*[!0-9]*) JOIN_S=20 ;; esac
 APCONF=/data/local/tmp/wpa2.conf
 POLL=${SSR_POLL:-2}
+RADIO_S=${SSR_RADIO_S:-3}
 AT=${SSR_ADB_T:-20}
 WAITT=${SSR_WAIT_T:-60}
 RROOT=${SSR_RPROC_ROOT:-/sys/class/remoteproc}
@@ -153,6 +148,10 @@ svc_state() { A 'dumpsys telephony.registry | grep -E "mServiceState"' | grep -o
 PF_GO=0
 # SIM present? gsm.sim.state is "READY" or "ABSENT,ABSENT": absent only when
 # every slot says ABSENT or NOT_READY.
+# Android's view of the radio: 0 off, 1 on, 2 unavailable
+radio_state() { A 'dumpsys telephony.registry | grep -E "mRadioPowerState="' | grep -oE 'mRadioPowerState=[0-9]+' | tr '\n' ' '; }
+# The SIM Android uses for mobile data, -1 when none is set
+data_sub() { A 'dumpsys isub | grep "^defaultDataSubId="' | grep -oE '^defaultDataSubId=-?[0-9]+' | head -1; }
 no_sim_present() {
 	local s=$1 e
 	[ -n "$s" ] || return 1
@@ -194,18 +193,10 @@ preflight() {
 	else bad "mobile data state unknown (dumpsys or ip addr empty): treated as on"; fi
 }
 
-STATEF="$TOKEN.state"
-token_ok() {
-	if [ -e "$STATEF" ]; then
-		say "REFUSED  an earlier run did not end in PASS ($(head -1 "$STATEF" 2>/dev/null)): read its output and the phone, then run '$0 reset' (state file $STATEF)"; return 1; fi
-	[ -f "$TOKEN" ] || { say "REFUSED  no token file $TOKEN (the owner creates it, containing today's date, to allow a modem restart)"; return 1; }
-	[ "$(head -1 "$TOKEN" | tr -d ' \r')" = "$(date +%F)" ] || { say "REFUSED  token file $TOKEN does not contain today's date $(date +%F)"; return 1; }
-}
 
 WIFI0=
 RESTORED=0
 ARMED=0
-FINAL=0
 RP=
 FLAG=
 ID=
@@ -254,14 +245,8 @@ restore() {
 		say "INFO  Wi-Fi back on if it was on (was ${WIFI0:-?})"
 	fi
 }
-# state file: removed on PASS and on a refusal that changed nothing, kept otherwise
-finalize() {
-	[ "$FINAL" -eq 0 ] || return 0
-	FINAL=1
-	case $1 in 0|2) rm -f "$STATEF" ;; *) echo "run $ID ended rc=$1 on $(date '+%F %T')" > "$STATEF" ;; esac
-}
-on_exit() { restore; [ "$ARMED" -eq 0 ] || finalize 130; }
-on_sig() { restore; [ "$ARMED" -eq 0 ] || finalize "$((128+$1))"; exit "$((128+$1))"; }
+on_exit() { restore; }
+on_sig() { restore; exit "$((128+$1))"; }
 
 # lines after this run's marker (nothing when the marker is missing)
 after_marker() { awk -v m="$MARK" 'f{print} index($0,m){f=1}' ; }
@@ -296,20 +281,21 @@ sim_info() {
 }
 
 go_main() {
-	token_ok || return 2
-	mv -f "$TOKEN" "$TOKEN.used" 2>/dev/null || { say "REFUSED  cannot consume the token ($TOKEN)"; return 2; }
 	PF_GO=1; preflight
 	[ "$fails" -eq 0 ] || { say "REFUSED  preflight failed ($fails)"; return 2; }
-	local m up0 svc0 up1 i st n out after sr tr proof dn tout nm
+	local m up0 svc0 rad0 sub0 sub1 up1 i st n out after sr tr proof dn tout nm
 	adbt root >/dev/null 2>&1; timeout -k 2 "$WAITT" "$ADB" wait-for-device >/dev/null 2>&1
 	# state can change while adb restarts as root: check again right before the trigger
 	fails=0; PF_GO=1; preflight
 	[ "$fails" -eq 0 ] || { say "REFUSED  second preflight (after adb root) failed ($fails): state changed"; return 2; }
 	m=$(modem_line); RP=${m%% *}; nm=$(printf '%s' "$m" | awk '{print $2}')
-	svc0=$(svc_state); up0=$(A cat /proc/uptime | cut -d. -f1)
+	svc0=$(svc_state); rad0=$(radio_state); sub0=$(data_sub); up0=$(A cat /proc/uptime | cut -d. -f1)
 	# rmnet_data only exists with a SIM and data service: note it before the trigger
 	rn0=$(rmnet_up); sst0=$(A getprop gsm.sim.state)
 	say "INFO  interfaces before the trigger: $(net_list); rmnet_data count ${rn0:-0}; gsm.sim.state '${sst0:-?}'"
+	# a run that failed leaves this behind; as the "before" state it would let a rerun pass
+	case $rad0 in *=2*) say "REFUSED  the radio is already unavailable before the restart (${rad0% }): reboot first (#1029)"; return 2 ;; esac
+	case $sub0:$sst0 in defaultDataSubId=-1:*LOADED*) say "REFUSED  a SIM is loaded but Android has no default data SIM before the restart: reboot first (#1029)"; return 2 ;; esac
 	WIFI0=$(A 'settings get global wifi_on')
 	if [ "$WIFION" = 1 ] || [ "$RACE" = 1 ]; then
 		if [ "$WIFI0" != 1 ] || ! wifi_connected; then
@@ -324,7 +310,6 @@ go_main() {
 	FLAG="$FLAGDIR/ssr-check-$ID.flag"
 	trap 'on_exit' EXIT; trap 'on_sig 2' INT; trap 'on_sig 15' TERM; trap 'on_sig 1' HUP
 	ARMED=1
-	echo "run $ID started $(date '+%F %T')" > "$STATEF"
 	# phone-side guard BEFORE stop: if adb is lost it still starts the modem
 	local gs gout
 	gs="echo \$\$ > $FLAG; i=0; while [ -e $FLAG ] && [ \$i -lt $GUARD_S ]; do sleep 1; i=\$((i+1)); done; if [ -e $FLAG ]; then s=\$(cat $RROOT/$RP/state 2>/dev/null); [ \"\$s\" = running ] || echo start > $RROOT/$RP/state; rm -f $FLAG; fi"
@@ -396,6 +381,20 @@ go_main() {
 	if [ "${rn0:-0}" -le 0 ]; then say "INFO  rmnet: not checked (not up before trigger, SIM ${sst0:-?})"
 	elif [ "${n:-0}" -gt 0 ]; then ok "rmnet_data interfaces back ($n)"; else bad "no rmnet_data interface after ${TIMEOUT}s (was up before: $rn0)"; fi
 	if [ -n "$(A pidof radio-hal-open)" ]; then ok "radio-hal-open running"; else bad "radio-hal-open not running"; fi
+	# #1029: the modem came back but its radio stayed off, seen without a SIM
+	# too. Right after the restart Android can still show the old state, so it
+	# has to read the same twice, RADIO_S apart.
+	# One deadline for the radio, service state and data SIM waits together.
+	local rad1='' rad2='' rend=$((SECONDS+TIMEOUT))
+	while :; do
+		rad1=$(radio_state); sleep "$RADIO_S"; rad2=$(radio_state)
+		if [ -n "$rad2" ] && [ "$rad1" = "$rad2" ] && [ "$rad2" = "$rad0" ]; then break; fi
+		[ "$SECONDS" -ge "$rend" ] && break
+		sleep "$POLL"
+	done
+	if [ -z "$rad0" ] || [ -z "$rad2" ]; then inconc "radio power state unreadable (before '${rad0:-?}', after '${rad2:-?}')"
+	elif [ "$rad1" = "$rad2" ] && [ "$rad2" = "$rad0" ]; then ok "radio power state as before ($rad2; 0 off, 1 on, 2 unavailable)"
+	else bad "radio power state '$rad2' (was '$rad0') ${TIMEOUT}s after the restart: 0 off, 1 on, 2 unavailable; no reception (#1029)"; fi
 	sim_info "$sst0" "$(A getprop gsm.sim.operator.alpha)"
 	if [ "$WIFION" = 1 ] || [ "$RACE" = 1 ]; then
 		local wl; wl=$([ "$RACE" = 1 ] && echo --wifi-race || echo --wifi-on)
@@ -432,8 +431,20 @@ go_main() {
 			ok "0243 path proven: 'waiting for firmware ready', then 'device started after it'"
 		else bad "'waiting for firmware ready' not followed by 'device started after it' (0243's wait ran, but the device did not start after it)"; fi
 	fi
-	local svc1; svc1=$(svc_state)
+	# registration takes a few seconds once the radio is on
+	local svc1
+	until svc1=$(svc_state); [ "$svc1" = "$svc0" ] || [ "$SECONDS" -ge "$rend" ]; do sleep "$POLL"; done
 	if [ "$svc1" = "$svc0" ]; then ok "service state as before (${svc1:-none})"; else bad "service state changed: '$svc0' -> '$svc1' (may need more time: re-run check)"; fi
+	# #1029: if the SIM loads while the radio is unavailable, Android drops the
+	# default data SIM for good, and `svc data enable` does nothing any more
+	until sub1=$(data_sub); [ "$sub1" = "$sub0" ] || [ "$SECONDS" -ge "$rend" ]; do sleep "$POLL"; done
+	if [ -z "$sub0" ] || [ -z "$sub1" ]; then inconc "default data SIM unreadable (before '${sub0:-?}', after '${sub1:-?}')"
+	elif [ "$sub1" = "$sub0" ]; then ok "default data SIM as before ($sub1)"
+	else bad "default data SIM '$sub1' (was '$sub0'): mobile data can't be turned on (#1029)"; fi
+	# read again: the modem can crash during the waits above
+	out=$(A dmesg | after_marker); [ -z "$out" ] || after=$out
+	st=$(modem_line | awk '{print $NF}')
+	[ "$st" = running ] || bad "modem remoteproc not running at the end of the checks (state '${st:-?}')"
 	say "---- dmesg after the trigger (IPA/modem/rproc) ----"
 	printf '%s\n' "$after" | grep -iE 'ipa|modem|rproc|remoteproc|ssr' | tail -40
 	say "---- end ----"
@@ -452,16 +463,10 @@ go() {
 		restore
 		[ "$fails" -eq 0 ] || { [ "$rc" -eq 2 ] || rc=1; }
 		[ "$rc" -ne 0 ] || [ "$INCONC" -eq 0 ] || rc=3
-		finalize "$rc"
 	fi
 	case $rc in 0) res=PASS ;; 1) res=FAIL ;; 3) res=INCONCLUSIVE ;; *) res=REFUSED ;; esac
 	say "RESULT  $res (rc=$rc)"
 	return "$rc"
-}
-
-reset_state() {
-	rm -f "$STATEF" "$TOKEN.used"
-	say "INFO  cleared $STATEF (and $TOKEN.used): the owner must make a new token for the next go"
 }
 
 selftest() {
@@ -508,6 +513,8 @@ shell) shift; c="$*"
 	*"remoteproc*"*) f rproc ;;
 	*mCallState*) f call ;;
 	*mServiceState*) f svc ;;
+	*mRadioPowerState*) f radio ;;
+	*defaultDataSubId*) [ -e "$FX/triggered" ] && touch "$FX/sub_read"; f sub ;;
 	"dumpsys connectivity") f conn ;;
 	"ip addr") f ipaddr ;;
 	*"/sys/class/net"*) f nets ;;
@@ -517,7 +524,7 @@ shell) shift; c="$*"
 	"id -u") echo 0 ;;
 	"getprop gsm.sim.operator.alpha") f sim ;;
 	"getprop gsm.sim.state") f simstate ;;
-	dmesg) f dmesg | sed "s|MARKER|$(cat "$FX/marker_id" 2>/dev/null)|" ;;
+	dmesg) [ -e "$FX/late_crash" ] && [ -e "$FX/sub_read" ] && echo x > "$FX/crashed"; { f dmesg; [ -e "$FX/crashed" ] && echo '[ 30.0] remoteproc remoteproc0: crash detected in modem: type fatal error'; } | sed "s|MARKER|$(cat "$FX/marker_id" 2>/dev/null)|" ;;
 	true) echo ok ;;
 	esac ;;
 esac
@@ -530,6 +537,8 @@ X
 		echo "remoteproc0 4080000.remoteproc running" > "$d/rproc"
 		printf '  mCallState=0\n  mCallState=0\n' > "$d/call"
 		echo "mServiceState=voice mVoiceRegState=0(IN_SERVICE)" > "$d/svc"
+		echo "    mRadioPowerState=1" > "$d/radio"
+		echo "defaultDataSubId=1" > "$d/sub"
 		echo "NetworkAgentInfo{ ni{MOBILE[LTE] DISCONNECTED}" > "$d/conn"
 		printf '1: lo: <UP>\n    inet 127.0.0.1/8 scope host lo\n2: rmnet_data0: <UP>\n    inet6 fe80::1/64 scope link\n' > "$d/ipaddr"
 		printf 'lo\nrmnet_data0\nwlan0\n' > "$d/nets"
@@ -541,17 +550,15 @@ X
 		printf '[ 9.0] ssr-check: trigger deadbeef0000\n[ 9.01] remoteproc remoteproc0: stopped remote processor 4080000.remoteproc\n[ 9.02] remote processor 4080000.remoteproc is now up\n[ 9.5] MARKER\n[ 9.6] remoteproc remoteproc0: stopped remote processor 4080000.remoteproc\n[ 9.7] ipa 5840000.ipa: ssr-dbg clock query: on\n[ 9.9] remoteproc remoteproc0: remote processor 4080000.remoteproc is now up\n' > "$d/dmesg.after"
 		echo "remoteproc0 4080000.remoteproc running" > "$d/rproc.started"
 	}
-	local env_common="SSR_ADB_T=3 SSR_POLL=0.2 SSR_TIMEOUT=2 SSR_GUARD_S=3 SSR_JOIN_S=1"
-	runx() { # dir tok mode: one script run, output in $d/out, rc in $d/rc
-		local d=$1 tok=$2 mode=$3
-		env FX=$d ADB="$T/adb" SSR_GO_TOKEN=$tok SSR_FLAGDIR=$d/ph SSR_RPROC_ROOT=$d/ph/rproc $env_common bash "$here/ssr-check.sh" "$mode" ${WOPT:-} > "$d/out" 2>&1; echo $? > "$d/rc"
+	local env_common="SSR_ADB_T=3 SSR_POLL=0.2 SSR_TIMEOUT=2 SSR_GUARD_S=3 SSR_JOIN_S=1 SSR_RADIO_S=0.2"
+	runx() { # dir mode: one script run, output in $d/out, rc in $d/rc
+		local d=$1 mode=$2
+		env FX=$d ADB="$T/adb" SSR_FLAGDIR=$d/ph SSR_RPROC_ROOT=$d/ph/rproc $env_common bash "$here/ssr-check.sh" "$mode" ${WOPT:-} > "$d/out" 2>&1; echo $? > "$d/rc"
 	}
 	run() { # name want(rc 0/1/2/3) grep-pattern setup-cmds...
-		local name=$1 want=$2 pat=$3 d="$T/fx.$1" rc out tok; shift 3
+		local name=$1 want=$2 pat=$3 d="$T/fx.$1" rc out; shift 3
 		mkfix "$d"; ( cd "$d"; eval "$@" )
-		tok="$T/tok.$name"; [ -e "$d/notoken" ] || date +%F > "$tok"
-		[ -e "$d/stale" ] && echo 2000-01-01 > "$tok"
-		runx "$d" "$tok" "${MODE:-go}"; rc=$(cat "$d/rc"); out=$(cat "$d/out")
+		runx "$d" "${MODE:-go}"; rc=$(cat "$d/rc"); out=$(cat "$d/out")
 		total=$((total+1))
 		if [ "$rc" -eq "$want" ] && printf '%s\n' "$out" | grep -qE "$pat" && { [ "$want" -ne 2 ] || [ ! -e "$d/triggered" ]; }; then pass=$((pass+1)); say "ok   $name (rc=$rc)"
 		else say "FAIL $name: rc=$rc want $want, pattern '$pat'"; printf '%s\n' "$out" | tail -12; fi
@@ -561,8 +568,6 @@ X
 	run call 2 'call active' "printf 'mCallState=1\n' > call"
 	run dataon 2 'mobile data ON' "echo 'ni{MOBILE[LTE] CONNECTED}' > conn"
 	run rmnetaddr 2 'mobile data ON' "printf '2: rmnet_data1: <UP>\n    inet6 2001:db8::1/64\n' >> ipaddr"
-	run notoken 2 'no token file' 'touch notoken; rm -f ../tok.notoken'
-	run stale 2 "does not contain today" 'touch stale'
 	run modemdown 2 'modem remoteproc not running' "echo 'remoteproc0 4080000.remoteproc offline' > rproc"
 	run happy 0 'restart proven by dmesg' ':'
 	run happy_log 0 'clock query: on' ':'
@@ -571,6 +576,17 @@ X
 	run nosim_norm 0 'rmnet: not checked \(not up before trigger, SIM ABSENT' "printf 'lo\nwlan0\n' > nets; echo ABSENT,ABSENT > simstate; : > sim"
 	run normnet_listed 1 'interfaces after the restart: lo wlan0 ' "printf 'lo\nwlan0\n' > nets.after"
 	run ipaoff 1 'crash/IPA-off marker' "echo '[ 9.2] ipa: ssr-dbg clock query: off' >> dmesg.after"
+	run radio_back 0 'radio power state as before' ':'
+	run radio_unavail 1 'radio power state .mRadioPowerState=2 . .was .mRadioPowerState=1' "echo mRadioPowerState=2 > radio.after"
+	run radio_off_before 0 'radio power state as before' "echo mRadioPowerState=0 > radio"
+	run radio_unavail_before 2 'radio is already unavailable before' "echo mRadioPowerState=2 > radio"
+	run sub_lost_before 2 'no default data SIM before' "echo defaultDataSubId=-1 > sub; echo LOADED > simstate"
+	run late_crash 1 'crash/IPA-off marker' 'touch late_crash'
+	run radio_unreadable 3 'radio power state unreadable' ": > radio"
+	run sub_back 0 'default data SIM as before .defaultDataSubId=1' ':'
+	run sub_lost 1 'default data SIM .defaultDataSubId=-1. .was .defaultDataSubId=1' "echo defaultDataSubId=-1 > sub.after"
+	run sub_none_before 0 'default data SIM as before .defaultDataSubId=-1' "echo defaultDataSubId=-1 > sub"
+	run svc_lost 1 'service state changed' "echo 'mServiceState=voice mVoiceRegState=1(OUT_OF_SERVICE)' > svc.after"
 	run reset 1 'SoC reset|rebooted' 'touch gone'
 	run othersim 2 'othersim in: refused' 'echo othersim > sim'
 	run othersim_case 2 'othersim in: refused' 'echo OTHERSIM > sim'
@@ -634,10 +650,10 @@ X
 	chk guard_before_stop "[ \$(grep -n 'guard-ok' $T/fx.happy/log | head -1 | cut -d: -f1) -lt \$(grep -n 'echo stop >' $T/fx.happy/log | head -1 | cut -d: -f1) ]"
 	# 32-bit phone shell (#256): a guard length that would wrap on the phone is refused
 	for gv in 2147483648 99999999999 012 1x 0 2 99999999 3601; do
-		g=$(env FX=$T/fx.happy ADB="$T/adb" SSR_GO_TOKEN=$T/tok.happy SSR_FLAGDIR=$T/fx.happy/ph SSR_RPROC_ROOT=$T/fx.happy/ph/rproc SSR_ADB_T=3 SSR_POLL=0.2 SSR_TIMEOUT=2 SSR_GUARD_S=$gv bash "$here/ssr-check.sh" go 2>&1); grc=$?
+		g=$(env FX=$T/fx.happy ADB="$T/adb" SSR_FLAGDIR=$T/fx.happy/ph SSR_RPROC_ROOT=$T/fx.happy/ph/rproc SSR_ADB_T=3 SSR_POLL=0.2 SSR_TIMEOUT=2 SSR_GUARD_S=$gv bash "$here/ssr-check.sh" go 2>&1); grc=$?
 		chk "guard_s_refused_$gv" "[ $grc -eq 2 ] && printf '%s' '$g' | grep -q 'REFUSED  SSR_GUARD_S'"
 	done
-	g=$(env FX=$T/fx.happy ADB="$T/adb" SSR_GO_TOKEN=$T/tok.happy SSR_FLAGDIR=$T/fx.happy/ph SSR_RPROC_ROOT=$T/fx.happy/ph/rproc SSR_ADB_T=3 SSR_POLL=0.2 SSR_TIMEOUT=0123456789 SSR_GUARD_S=3 bash "$here/ssr-check.sh" go 2>&1); grc=$?
+	g=$(env FX=$T/fx.happy ADB="$T/adb" SSR_FLAGDIR=$T/fx.happy/ph SSR_RPROC_ROOT=$T/fx.happy/ph/rproc SSR_ADB_T=3 SSR_POLL=0.2 SSR_TIMEOUT=0123456789 SSR_GUARD_S=3 bash "$here/ssr-check.sh" go 2>&1); grc=$?
 	chk guard_timeout_refused "[ $grc -eq 2 ] && printf '%s' '$g' | grep -q 'REFUSED  SSR_TIMEOUT'"
 	g=$(env SSR_JOIN_S=08 ADB="$T/adb" bash "$here/ssr-check.sh" go --wifi-race 2>&1); grc=$?
 	chk join_s_leading_zero_refused "[ $grc -eq 2 ] && printf '%s' '$g' | grep -q 'REFUSED  SSR_JOIN_S'"
@@ -663,45 +679,34 @@ X
 	run data_after_v6 1 'mobile data came ON after the restart' "printf '2: rmnet_data0: <UP>\n    inet6 2001:db8::5/64 scope global\n' > ipaddr.after"
 	run data_unknown_after 1 'unknown after the restart' ": > conn.after"
 	chk happy_data_check "grep -q 'mobile data still off after the restart' $T/fx.happy/out && [ ! -e $T/fx.happy/data_disabled ]"
-	# 4 one-shot token, failed run blocks re-run until reset
-	chk token_consumed_happy "[ ! -e $T/tok.happy ] && [ -e $T/tok.happy.used ] && [ ! -e $T/tok.happy.state ]"
-	chk token_consumed_refusal_keeps_stale "[ -e $T/tok.stale ]"
-	chk failed_state_kept "[ -e $T/tok.ipaoff.state ] && [ ! -e $T/tok.ipaoff ]"
-	chk refusal_no_state "[ ! -e $T/tok.call.state ] && [ ! -e $T/tok.noguard.state ]"
-	date +%F > "$T/tok.ipaoff"; runx "$T/fx.ipaoff" "$T/tok.ipaoff" go
-	chk failed_blocks_rerun "grep -q 'earlier run did not end in PASS' $T/fx.ipaoff/out && [ \$(cat $T/fx.ipaoff/rc) = 2 ] && [ -e $T/tok.ipaoff ]"
-	runx "$T/fx.ipaoff" "$T/tok.ipaoff" reset
-	chk reset_clears "[ ! -e $T/tok.ipaoff.state ] && [ \$(cat $T/fx.ipaoff/rc) = 0 ]"
-	runx "$T/fx.happy" "$T/tok.happy" go
-	chk consumed_token_refused "grep -q 'no token file' $T/fx.happy/out"
+	# 4 a failed run doesn't block the next one
+	rm -f "$T/fx.ipaoff/triggered" "$T/fx.ipaoff/dmesg.after"; cp "$T/fx.happy/dmesg.after" "$T/fx.ipaoff/"; runx "$T/fx.ipaoff" go
+	chk rerun_after_fail "[ \$(cat $T/fx.ipaoff/rc) = 0 ]"
 	# signals during the trigger: host trap starts the modem again
 	sigcase() { # name signal want-rc
 		local name=$1 sig=$2 want=$3 d="$T/fx.$1" pid i rc
 		mkfix "$d"; touch "$d/hang"
 		echo "remoteproc0 4080000.remoteproc offline" > "$d/rproc.after"
-		date +%F > "$T/tok.$name"
-		env FX=$d ADB="$T/adb" SSR_GO_TOKEN=$T/tok.$name SSR_FLAGDIR=$d/ph SSR_RPROC_ROOT=$d/ph/rproc $env_common bash "$here/ssr-check.sh" go > "$d/out" 2>&1 &
+		env FX=$d ADB="$T/adb" SSR_FLAGDIR=$d/ph SSR_RPROC_ROOT=$d/ph/rproc $env_common bash "$here/ssr-check.sh" go > "$d/out" 2>&1 &
 		pid=$!
 		for i in $(seq 100); do [ -e "$d/triggered" ] && break; sleep 0.1; done
 		kill -"$sig" "$pid"; wait "$pid"; rc=$?
 		chk "sig_$sig rc" "[ $rc -eq $want ]"
 		chk "sig_$sig modem started again" "[ -e $d/start_written ] && ! ls $d/ph/ssr-check-*.flag >/dev/null 2>&1 && [ -e $d/ssr_debug_cleared ]"
-		chk "sig_$sig blocks re-run" "[ -e $T/tok.$name.state ]"
 	}
 	sigcase sigint INT 130; sigcase sigterm TERM 143; sigcase sighup HUP 129
 	# adb loss: the host dies (kill -9) after `stop`; the phone-side guard writes start itself
-	d="$T/fx.guardkill"; mkfix "$d"; touch "$d/hang"; date +%F > "$T/tok.guardkill"; : > "$d/ph/rproc/remoteproc0/state"
-	env FX=$d ADB="$T/adb" SSR_GO_TOKEN=$T/tok.guardkill SSR_FLAGDIR=$d/ph SSR_RPROC_ROOT=$d/ph/rproc $env_common bash "$here/ssr-check.sh" go > "$d/out" 2>&1 &
+	d="$T/fx.guardkill"; mkfix "$d"; touch "$d/hang"; : > "$d/ph/rproc/remoteproc0/state"
+	env FX=$d ADB="$T/adb" SSR_FLAGDIR=$d/ph SSR_RPROC_ROOT=$d/ph/rproc $env_common bash "$here/ssr-check.sh" go > "$d/out" 2>&1 &
 	pid=$!
 	for i in $(seq 100); do [ -e "$d/triggered" ] && break; sleep 0.1; done
 	chk guard_waits_while_flag_exists "[ ! -s $d/ph/rproc/remoteproc0/state ]"
 	kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
 	for i in $(seq 60); do [ -s "$d/ph/rproc/remoteproc0/state" ] && break; sleep 0.2; done
 	chk guard_writes_start_without_host "[ \"\$(cat $d/ph/rproc/remoteproc0/state)\" = start ] && ! ls $d/ph/ssr-check-*.flag >/dev/null 2>&1"
-	chk killed_run_blocks_rerun "[ -e $T/tok.guardkill.state ]"
 	# adb loss after the modem is back up: the guard must not write start to a running modem
-	d="$T/fx.guardup"; mkfix "$d"; touch "$d/hang"; date +%F > "$T/tok.guardup"; : > "$d/ph/rproc/remoteproc0/state"
-	env FX=$d ADB="$T/adb" SSR_GO_TOKEN=$T/tok.guardup SSR_FLAGDIR=$d/ph SSR_RPROC_ROOT=$d/ph/rproc $env_common bash "$here/ssr-check.sh" go > "$d/out" 2>&1 &
+	d="$T/fx.guardup"; mkfix "$d"; touch "$d/hang"; : > "$d/ph/rproc/remoteproc0/state"
+	env FX=$d ADB="$T/adb" SSR_FLAGDIR=$d/ph SSR_RPROC_ROOT=$d/ph/rproc $env_common bash "$here/ssr-check.sh" go > "$d/out" 2>&1 &
 	pid=$!
 	for i in $(seq 100); do [ -e "$d/triggered" ] && break; sleep 0.1; done
 	kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
@@ -715,7 +720,6 @@ X
 case $CMD in
 check) preflight; [ "$fails" -eq 0 ] && say "preflight OK" || say "preflight FAILED ($fails)"; [ "$fails" -eq 0 ] ;;
 go) go ;;
-reset) reset_state ;;
 selftest) selftest ;;
-*) say "usage: $0 [check|go [--wifi-on|--wifi-race]|reset|selftest]"; exit 64 ;;
+*) say "usage: $0 [check|go [--wifi-on|--wifi-race]|selftest]"; exit 64 ;;
 esac

@@ -216,7 +216,7 @@ can do.
 Order: `hardening-check.sh phone cfi-permissive` first (baseline: 0 CFI
 lines, tainted 0), then each row, and the same check after every row. The
 check reads the whole ring buffer, so a report from an earlier row shows
-again: note the count before each row and compare. Run every row twice, except the vibrator row (once per GO token) (the
+again: note the count before each row and compare. Run every row twice, except the vibrator row (once per go from the owner) (the
 "each path twice" rule). A row passes when its own script passes AND the
 check afterwards adds no CFI line. Save the whole `dmesg` before any reboot:
 pstore holds only a crash, and a permissive report is not one.
@@ -231,8 +231,8 @@ pstore holds only a crash, and a permissive report is not one.
 | fastrpc restart | no dedicated script. The same ADSP stop/start (if `state` is not `running` after the start, reboot) with `hexagonrpcd` and the sensor HAL up (SENSORS.md item 4: the HAL logs `SSC gone`, hexagonrpcd restarts), then `dumpsys sensorservice` still lists the sensors | unattended |
 | charger plug/unplug | `charge-check.sh run <name> [duration_s]` (read-only) while the cable is pulled and pushed in | **needs a hand** |
 | call | `callaudio/call-audio.sh start` on the phone around a call (it dials nothing); `emergency-check.sh run` only reads the radio state, it is no call | **needs a hand** (SIM, someone calls) |
-| vibrator | `vib-vts-check.sh run <name>` (VTS, each vibration 1 s or less, see HAPTICS.md; runs once per GO token, which is consumed before the push; the HAL's own timeout is the real guard, the script's exit trap only sends a best-effort `cmd vibrator_manager cancel`) | **needs the owner's GO** (vibration is felt) |
-| modem restart (extra: same SSR code) | `ssr-check.sh check`, then `go` | the owner's one-shot `ssr-go-token` |
+| vibrator | `vib-vts-check.sh run <name>` (VTS, each vibration 1 s or less, see HAPTICS.md; the HAL's own timeout is the real guard, the script's exit trap only sends a best-effort `cmd vibrator_manager cancel`) | **needs the owner's GO** (vibration is felt) |
+| modem restart (extra: same SSR code) | `ssr-check.sh check`, then `go` | the owner's go in the chat |
 
 What a CFI violation looks like in `dmesg` (7.4 `kernel/cfi.c`, "What the
 kernel prints" below, fixture `tests/hardening-fixtures/cfi.txt`):

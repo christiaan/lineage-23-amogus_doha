@@ -1,0 +1,793 @@
+From 8ebece145fa5b883582555a096794a671a8f6e3c Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 13:52:57 +0000
+Subject: [PATCH] libcamera: software_isp: Focus statistics by zone, on every
+ path
+
+The focus statistics of the previous patches only work when a whole frame
+is measured in one go, as the GPU ISP does. The CPU ISP measures line by
+line from several threads. There the pointers of the line cache are never
+set, so the first frame would write through a wild pointer.
+
+Give each thread lines of its own, and measure in the same place for both
+ISPs. Further changes:
+
+- A grid of 8x8 zones instead of one number for the whole picture, so
+  that the middle or a tapped spot can be focused on. Each zone has its
+  brightness too, to tell a sharper picture from a brighter one.
+- The filter runs on 12 bits of luminance instead of the 64 steps of the
+  histogram, which are too coarse for the low contrast of a dark or a
+  blurred picture.
+- The IPA chooses with each frame's parameters whether to measure at all,
+  with the other statistics (every 4th frame), or on every frame for a
+  scan. Frames in between have 'valid' false, as the exposure control
+  counts on every 4th frame. Off is the default, so a camera without a
+  lens doesn't pay for it; the luminance is only kept when it is on.
+- The fast shader of the GPU ISP takes its statistics in the middle half of
+  the width and height. A tap elsewhere would focus on the wrong thing, so the
+  focus gets a pass of its own over all that the picture shows.
+- The number of the frame, as the next one may have overwritten the shared
+  statistics by the time that the IPA reads them.
+
+The Sobel filter and its samples are those of Milan Zamazal's patch.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../internal/software_isp/debayer_params.h    |  11 +
+ .../internal/software_isp/swisp_stats.h       |  37 ++-
+ .../internal/software_isp/swstats_cpu.h       |  46 ++-
+ src/ipa/softisp/algorithms/af.cpp             |  15 +-
+ src/ipa/softisp/algorithms/af.h               |   3 +
+ src/libcamera/software_isp/debayer_cpu.cpp    |   3 +-
+ src/libcamera/software_isp/debayer_egl.cpp    |   8 +
+ src/libcamera/software_isp/swstats_cpu.cpp    | 262 ++++++++++++++----
+ 8 files changed, 315 insertions(+), 70 deletions(-)
+
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index 300c3f2d..820350e9 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -27,6 +27,17 @@ struct DebayerParams {
+ 	float contrastExp = 1.0;
+ 	RGB<double> gains = RGB<double>({ 1.0, 1.0, 1.0 });
+ 
++	/**
++	 * Whether to measure the focus: not at all, on the frames that have
++	 * statistics anyway, or on every frame (during a scan)
++	 */
++	enum class FocusStats : uint32_t {
++		Off,
++		WithOthers,
++		EveryFrame,
++	};
++	FocusStats focusStats = FocusStats::Off;
++
+ 	/**
+ 	 * To prevent OpenGL alignment issues, the number of bytes in each row
+ 	 * must be a multiple of 4 (the initial value of GL_UNPACK_ALIGNMENT)
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index a0f6f4a7..a91080cd 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -10,6 +10,8 @@
+ #include <array>
+ #include <stdint.h>
+ 
++#include <libcamera/geometry.h>
++
+ #include "libcamera/internal/vector.h"
+ 
+ namespace libcamera {
+@@ -27,7 +29,7 @@ namespace libcamera {
+  * - The histogram groups pixels in bins based on their luminance and counts
+  *   the number of pixels in each bin. Saturated pixels are included.
+  *
+- * - The variance value for autofocus.
++ * - The focus zones: the picture's contrast in a grid of zones, for autofocus.
+  *
+  * The value types are large enough to not overflow. Should they still overflow
+  * for some reason, no check is performed and they wrap around.
+@@ -59,9 +61,38 @@ struct SwIspStats {
+ 	 */
+ 	Histogram yHistogram;
+ 	/**
+-	 * \brief A variance value for the autofocus algorithm
++	 * \brief The grid of focus zones
++	 */
++	static constexpr unsigned int kFocusColumns = 8;
++	static constexpr unsigned int kFocusRows = 8;
++	/**
++	 * \brief Contrast and brightness of a part of the picture
++	 *
++	 * The luminance has 12 bits, black level included. The gradient is the
++	 * sum of the squares of a horizontal Sobel filter over it.
++	 */
++	struct FocusZone {
++		uint64_t gradient;
++		uint64_t luminance;
++		uint64_t samples;
++	};
++	/**
++	 * \brief The focus zones, row by row
++	 */
++	std::array<FocusZone, kFocusColumns * kFocusRows> focusZones;
++	/**
++	 * \brief The part of the input frame that the focus zones cover
++	 */
++	Rectangle focusWindow;
++	/**
++	 * \brief True if \a focusZones are of this frame. They can be without
++	 * the other statistics (\a valid)
++	 */
++	bool focusValid;
++	/**
++	 * \brief The number of the frame
+ 	 */
+-	double variance;
++	uint32_t frame;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index c569a6f0..fb00af66 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -11,6 +11,8 @@
+ 
+ #pragma once
+ 
++#include <array>
++#include <optional>
+ #include <stdint.h>
+ #include <vector>
+ 
+@@ -21,6 +23,7 @@
+ 
+ #include "libcamera/internal/bayer_format.h"
+ #include "libcamera/internal/shared_mem_object.h"
++#include "libcamera/internal/software_isp/debayer_params.h"
+ #include "libcamera/internal/software_isp/swisp_stats.h"
+ 
+ #include "benchmark.h"
+@@ -45,7 +48,9 @@ public:
+ 	const Size &patternSize() { return patternSize_; }
+ 
+ 	int configure(const StreamConfiguration &inputCfg, unsigned int statsBufferCount = 1);
+-	void setWindow(const Rectangle &window);
++	void setWindow(const Rectangle &window, const Point &origin = {});
++	void setFocusWindow(const Rectangle &window);
++	void setFocusMode(DebayerParams::FocusStats mode);
+ 	bool updating(uint32_t frame);
+ 	void startFrame(uint32_t frame);
+ 	void finishFrame(uint32_t frame, uint32_t bufferId);
+@@ -60,7 +65,7 @@ public:
+ 		    y >= (window_.y + window_.height))
+ 			return;
+ 
+-		(this->*stats0_)(src, stats_[statsBufferIndex]);
++		processStats0(y, src, statsBufferIndex);
+ 	}
+ 
+ 	void processLine2(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
+@@ -91,24 +96,45 @@ private:
+ 
+ 	int setupStandardBayerOrder(BayerFormat::Order order);
+ 	/* Bayer 8 bpp unpacked */
++	template<bool kFocus>
+ 	void statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats);
+ 	/* Bayer 10 bpp unpacked */
++	template<bool kFocus>
+ 	void statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats);
+ 	/* Bayer 12 bpp unpacked */
++	template<bool kFocus>
+ 	void statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats);
+ 	/* Bayer 10 bpp packed */
++	template<bool kFocus>
+ 	void statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats);
++	template<bool kFocus>
+ 	void statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats);
+ 	/* Bayer 12 bpp packed */
++	template<bool kFocus>
+ 	void statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats);
++	template<bool kFocus>
+ 	void statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats);
+ 
++	/* Line 0 of a pattern, with the focus statistics if they are on */
++	void processStats0(unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex)
++	{
++		if (focusMode_ == DebayerParams::FocusStats::Off) {
++			(this->*stats0_)(src, stats_[statsBufferIndex]);
++		} else {
++			(this->*stats0Focus_)(src, stats_[statsBufferIndex]);
++			processFocusLine(y, statsBufferIndex);
++		}
++	}
++
++	Rectangle alignedWindow(Rectangle window) const;
+ 	void processBayerFrame2(MappedFrameBuffer &in);
++	void processFocusLine(unsigned int y, unsigned int statsBufferIndex);
+ 
+ 	processFrameFn processFrame_;
+ 
+ 	/* Variables set by configure(), used every line */
+ 	statsProcessFn stats0_;
++	statsProcessFn stats0Focus_;
+ 	statsProcessFn stats2_;
+ 	bool swapLines_;
+ 
+@@ -126,8 +152,20 @@ private:
+ 	SharedMemObject<SwIspStats> sharedStats_;
+ 	Benchmark bench_;
+ 
+-	static constexpr unsigned int kAfCacheSize = 4;
+-	int *afCacheLines_[kAfCacheSize];
++	/* One for each thread, like stats_ */
++	struct FocusLines {
++		/* The luminance of the last line, written by stats0Focus_ */
++		std::vector<int16_t> luma;
++		/* Horizontal differences of the last three lines */
++		std::array<std::vector<int16_t>, 3> diff;
++		unsigned int count = 0;
++		unsigned int nextY = 0;
++	};
++	std::vector<FocusLines> focusLines_;
++	DebayerParams::FocusStats focusMode_ = DebayerParams::FocusStats::Off;
++	Point origin_;
++	/* Where the focus statistics are taken, if not in window_ */
++	std::optional<Rectangle> focusWindow_;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/src/ipa/softisp/algorithms/af.cpp b/src/ipa/softisp/algorithms/af.cpp
+index d6304156..5c93b72f 100644
+--- a/src/ipa/softisp/algorithms/af.cpp
++++ b/src/ipa/softisp/algorithms/af.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <libcamera/control_ids.h>
+ 
++#include "libcamera/internal/software_isp/debayer_params.h"
+ #include "libcamera/internal/software_isp/swisp_stats.h"
+ 
+ namespace libcamera {
+@@ -42,16 +43,26 @@ void Af::queueRequest(IPAContext &context,
+ 	afAlgo_.queueRequest(context.activeState.af, controls);
+ }
+ 
++void Af::prepare([[maybe_unused]] IPAContext &context,
++		 [[maybe_unused]] const uint32_t frame,
++		 [[maybe_unused]] IPAFrameContext &frameContext,
++		 DebayerParams *params)
++{
++	params->focusStats = DebayerParams::FocusStats::WithOthers;
++}
++
+ void Af::process(IPAContext &context,
+ 		 [[maybe_unused]] const uint32_t frame,
+ 		 [[maybe_unused]] IPAFrameContext &frameContext,
+ 		 const SwIspStats *stats,
+ 		 [[maybe_unused]] ControlList &metadata)
+ {
+-	if (!stats->valid)
++	if (!stats->focusValid)
+ 		return;
+ 
+-	const double variance = stats->variance;
++	double variance = 0;
++	for (const SwIspStats::FocusZone &zone : stats->focusZones)
++		variance += zone.gradient;
+ 	LOG(IPASoftIspAf, Debug) << "Focus stats: " << variance;
+ 	afAlgo_.process(context.activeState.af, variance);
+ }
+diff --git a/src/ipa/softisp/algorithms/af.h b/src/ipa/softisp/algorithms/af.h
+index ecf85a18..32f33118 100644
+--- a/src/ipa/softisp/algorithms/af.h
++++ b/src/ipa/softisp/algorithms/af.h
+@@ -29,6 +29,9 @@ public:
+ 			  const uint32_t frame,
+ 			  IPAFrameContext &frameContext,
+ 			  const ControlList &controls) override;
++	void prepare(IPAContext &context, const uint32_t frame,
++		     IPAFrameContext &frameContext,
++		     DebayerParams *params) override;
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext,
+ 		     const SwIspStats *stats,
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index 314f9df0..3e57dc77 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -744,7 +744,7 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 	 * relative to the debayered area since debayering passes only the part of
+ 	 * data to be processed to the stats; see SwStatsCpu::setWindow.
+ 	 */
+-	stats_->setWindow(Rectangle(window_.size()));
++	stats_->setWindow(Rectangle(window_.size()), window_.topLeft());
+ 
+ 	unsigned int yStart = 0;
+ 	unsigned int linesPerThread = (window_.height / threads_.size()) &
+@@ -1432,6 +1432,7 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 		return;
+ 	}
+ 
++	stats_->setFocusMode(params.focusStats);
+ 	stats_->startFrame(frame);
+ 
+ 	workPendingMutex_.lock();
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 49a98b13..a6b111bb 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -425,6 +425,13 @@ int DebayerEGL::configure(const StreamConfiguration &inputCfg,
+ 	else
+ 		stats_->setWindow(Rectangle(window_.size()));
+ 
++	/*
++	 * The focus is measured in all of the picture, as the user may tap
++	 * anywhere. The GPU scales, so the picture shows more of the frame
++	 * than the output's size.
++	 */
++	stats_->setFocusWindow(*scaledView());
++
+ 	/*
+ 	 * Like the CPU debayer, an NV12 output of the whole frame can be asked
+ 	 * for at half the width and height per buffer (FrameBuffer::Private::
+@@ -989,6 +996,7 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 		metadata.planes()[i].bytesused = output->planes()[i].length;
+ 
+ 	/* Calculate stats for the whole frame */
++	stats_->setFocusMode(params.focusStats);
+ 	if (stats_->updating(frame)) {
+ 		if (!inMapped) {
+ 			/*
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 521cf406..006aff58 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -11,7 +11,8 @@
+ 
+ #include "libcamera/internal/software_isp/swstats_cpu.h"
+ 
+-#include <vector>
++#include <algorithm>
++#include <stdlib.h>
+ 
+ #include <libcamera/base/log.h>
+ 
+@@ -181,36 +182,34 @@ static constexpr unsigned int kRedYMul = 77; /* 0.299 * 256 */
+ static constexpr unsigned int kGreenYMul = 150; /* 0.587 * 256 */
+ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 
+-#define SWSTATS_START_LINE_STATS(pixel_t) \
+-	pixel_t r, g, g2, b;              \
+-	uint64_t yVal, var;               \
+-	unsigned int n = 0;               \
+-                                          \
+-	uint64_t sumR = 0;                \
+-	uint64_t sumG = 0;                \
+-	uint64_t sumB = 0;                \
++#define SWSTATS_START_LINE_STATS(pixel_t)                                   \
++	pixel_t r, g, g2, b;                                                \
++	uint64_t yVal;                                                      \
++	[[maybe_unused]] int16_t *luma =                                    \
++		focusLines_[&stats - stats_.data()].luma.data();            \
++                                                                            \
++	uint64_t sumR = 0;                                                  \
++	uint64_t sumG = 0;                                                  \
++	uint64_t sumB = 0;                                                  \
+ 	uint64_t nSamples = 0;
+ 
+-#define SWSTATS_ACCUMULATE_LINE_STATS(div)                                              \
+-	if (r < kSaturationThreshold * (div) &&                                         \
+-	    g < kSaturationThreshold * (div) &&                                         \
+-	    b < kSaturationThreshold * (div)) {                                         \
+-		sumR += r;                                                              \
+-		sumG += g;                                                              \
+-		sumB += b;                                                              \
+-		nSamples++;                                                             \
+-	}                                                                               \
+-                                                                                        \
+-	yVal = r * kRedYMul;                                                            \
+-	yVal += g * kGreenYMul;                                                         \
+-	yVal += b * kBlueYMul;                                                          \
+-	yVal = yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div));                \
+-	stats.yHistogram[yVal]++;                                                       \
+-	afCacheLines_[2][n] = afCacheLines_[2][n] - afCacheLines_[2][n + 2];            \
+-	afCacheLines_[3][n] = afCacheLines_[3][n + 1] = afCacheLines_[3][n + 2] = yVal; \
+-	var = afCacheLines_[0][n] + afCacheLines_[1][n] * 2 + afCacheLines_[2][n];      \
+-	stats.variance += var * var;                                                    \
+-	n++;
++/* The luminance for the focus has 12 bits, 256 * 256 is white in yVal */
++#define SWSTATS_ACCUMULATE_LINE_STATS(div)      \
++	if (r < kSaturationThreshold * (div) && \
++	    g < kSaturationThreshold * (div) && \
++	    b < kSaturationThreshold * (div)) { \
++		sumR += r;                      \
++		sumG += g;                      \
++		sumB += b;                      \
++		nSamples++;                     \
++	}                                       \
++                                                \
++	yVal = r * kRedYMul;                    \
++	yVal += g * kGreenYMul;                 \
++	yVal += b * kBlueYMul;                  \
++	if constexpr (kFocus)                   \
++		*luma++ = yVal / (16 * (div));  \
++	stats.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++;
+ 
+ #define SWSTATS_FINISH_LINE_STATS() \
+ 	stats.sum_.r() += sumR;     \
+@@ -218,6 +217,7 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	stats.sum_.b() += sumB;     \
+ 	stats.numPixels_ += nSamples;
+ 
++template<bool kFocus>
+ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
+ {
+ 	const uint8_t *src0 = src[1] + window_.x;
+@@ -243,6 +243,7 @@ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
++template<bool kFocus>
+ void SwStatsCpu::statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats)
+ {
+ 	const uint16_t *src0 = (const uint16_t *)src[1] + window_.x;
+@@ -269,6 +270,7 @@ void SwStatsCpu::statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
++template<bool kFocus>
+ void SwStatsCpu::statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats)
+ {
+ 	const uint16_t *src0 = (const uint16_t *)src[1] + window_.x;
+@@ -295,6 +297,7 @@ void SwStatsCpu::statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
++template<bool kFocus>
+ void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats)
+ {
+ 	const uint8_t *src0 = src[1] + window_.x * 5 / 4;
+@@ -321,6 +324,7 @@ void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
++template<bool kFocus>
+ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats)
+ {
+ 	const uint8_t *src0 = src[1] + window_.x * 5 / 4;
+@@ -347,6 +351,7 @@ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
++template<bool kFocus>
+ void SwStatsCpu::statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats)
+ {
+ 	const uint8_t *src0 = src[1] + window_.x * 3 / 2;
+@@ -373,6 +378,7 @@ void SwStatsCpu::statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
++template<bool kFocus>
+ void SwStatsCpu::statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats)
+ {
+ 	const uint8_t *src0 = src[1] + window_.x * 3 / 2;
+@@ -399,6 +405,67 @@ void SwStatsCpu::statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
++/*
++ * Add a line to the focus statistics: the square of a horizontal Sobel filter,
++ * on the samples the line's other statistics took (every 4th pixel of every
++ * 4th line). It needs three lines in a row, so the first two that a thread
++ * processes are left out.
++ */
++void SwStatsCpu::processFocusLine(unsigned int y, unsigned int statsBufferIndex)
++{
++	FocusLines &lines = focusLines_[statsBufferIndex];
++	const unsigned int samples = window_.width / 4;
++	if (samples < 3)
++		return;
++
++	if (y != lines.nextY)
++		lines.count = 0;
++	lines.nextY = y + 4;
++
++	const int16_t *luma = lines.luma.data();
++	int16_t *diff = lines.diff[lines.count % 3].data();
++	for (unsigned int x = 0; x < samples - 2; x++)
++		diff[x] = luma[x] - luma[x + 2];
++
++	if (++lines.count < 3)
++		return;
++
++	/* The oldest and the newest line count once, the one between twice */
++	const int16_t *before = lines.diff[lines.count % 3].data();
++	const int16_t *middle = lines.diff[(lines.count + 1) % 3].data();
++
++	const unsigned int rows = SwIspStats::kFocusRows;
++	const unsigned int columns = SwIspStats::kFocusColumns;
++	const unsigned int row = std::min((y - window_.y) * rows / window_.height, rows - 1);
++	SwIspStats::FocusZone *zones = &stats_[statsBufferIndex].focusZones[row * columns];
++
++	for (unsigned int column = 0; column < columns; column++) {
++		const unsigned int start = (samples - 2) * column / columns;
++		const unsigned int end = (samples - 2) * (column + 1) / columns;
++		uint64_t gradient = 0;
++		uint32_t sum = 0;
++
++		for (unsigned int x = start; x < end; x++) {
++			const int32_t g = before[x] + 2 * middle[x] + diff[x];
++			gradient += static_cast<uint32_t>(g * g);
++			sum += luma[x];
++		}
++
++		zones[column].gradient += gradient;
++		zones[column].luminance += sum;
++		zones[column].samples += end - start;
++	}
++}
++
++/**
++ * \brief Choose when to measure the focus, from the next frame on
++ * \param[in] mode The mode
++ */
++void SwStatsCpu::setFocusMode(DebayerParams::FocusStats mode)
++{
++	focusMode_ = mode;
++}
++
+ /**
+  * \brief Reset state to start statistics gathering for a new frame
+  * \param[in] frame The frame number
+@@ -416,9 +483,12 @@ void SwStatsCpu::startFrame(uint32_t frame)
+ 	for (auto &s : stats_) {
+ 		s.sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		s.numPixels_ = 0;
+-		s.variance = 0.0;
++		s.focusZones.fill({});
+ 		s.yHistogram.fill(0);
+ 	}
++
++	for (auto &lines : focusLines_)
++		lines.count = 0;
+ }
+ 
+ /**
+@@ -430,17 +500,21 @@ void SwStatsCpu::startFrame(uint32_t frame)
+  */
+ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ {
+-	bool valid = updating(frame);
++	const bool updated = updating(frame);
+ 
+-	if (valid) {
++	if (updated) {
+ 		sharedStats_->sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		sharedStats_->numPixels_ = 0;
+-		sharedStats_->variance = 0.0;
++		sharedStats_->focusZones.fill({});
+ 		sharedStats_->yHistogram.fill(0);
+ 		for (const auto &s : stats_) {
+ 			sharedStats_->sum_ += s.sum_;
+ 			sharedStats_->numPixels_ += s.numPixels_;
+-			sharedStats_->variance += s.variance;
++			for (unsigned int j = 0; j < s.focusZones.size(); j++) {
++				sharedStats_->focusZones[j].gradient += s.focusZones[j].gradient;
++				sharedStats_->focusZones[j].luminance += s.focusZones[j].luminance;
++				sharedStats_->focusZones[j].samples += s.focusZones[j].samples;
++			}
+ 			for (unsigned int j = 0; j < SwIspStats::kYHistogramSize; j++)
+ 				sharedStats_->yHistogram[j] += s.yHistogram[j];
+ 		}
+@@ -448,7 +522,14 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ 		sharedStats_->sum_ >>= sumShift_;
+ 	}
+ 
+-	sharedStats_->valid = valid;
++	/*
++	 * The frames in between are for the focus only: the other algorithms
++	 * count on every 4th frame.
++	 */
++	sharedStats_->valid = frame % kStatPerNumFrames == 0;
++	sharedStats_->focusValid = updated && focusMode_ != DebayerParams::FocusStats::Off;
++	sharedStats_->focusWindow = focusWindow_.value_or(window_).translatedBy(origin_);
++	sharedStats_->frame = frame;
+ 	statsReady.emit(frame, bufferId);
+ }
+ 
+@@ -500,6 +581,16 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
+ 	stride_ = inputCfg.stride;
+ 	stats_.resize(statsBufferCount);
+ 
++	focusMode_ = DebayerParams::FocusStats::Off;
++	focusLines_.resize(statsBufferCount);
++	for (auto &lines : focusLines_) {
++		/* A sample every 4 pixels */
++		const unsigned int samples = inputCfg.size.width / 4 + 1;
++		lines.luma.assign(samples, 0);
++		for (auto &diff : lines.diff)
++			diff.assign(samples, 0);
++	}
++
+ 	BayerFormat bayerFormat =
+ 		BayerFormat::fromPixelFormat(inputCfg.pixelFormat);
+ 
+@@ -508,15 +599,18 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
+ 		processFrame_ = &SwStatsCpu::processBayerFrame2;
+ 		switch (bayerFormat.bitDepth) {
+ 		case 8:
+-			stats0_ = &SwStatsCpu::statsBGGR8Line0;
++			stats0_ = &SwStatsCpu::statsBGGR8Line0<false>;
++			stats0Focus_ = &SwStatsCpu::statsBGGR8Line0<true>;
+ 			sumShift_ = 0;
+ 			return 0;
+ 		case 10:
+-			stats0_ = &SwStatsCpu::statsBGGR10Line0;
++			stats0_ = &SwStatsCpu::statsBGGR10Line0<false>;
++			stats0Focus_ = &SwStatsCpu::statsBGGR10Line0<true>;
+ 			sumShift_ = 2;
+ 			return 0;
+ 		case 12:
+-			stats0_ = &SwStatsCpu::statsBGGR12Line0;
++			stats0_ = &SwStatsCpu::statsBGGR12Line0<false>;
++			stats0Focus_ = &SwStatsCpu::statsBGGR12Line0<true>;
+ 			sumShift_ = 4;
+ 			return 0;
+ 		}
+@@ -542,12 +636,22 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
+ 		switch (bayerFormat.order) {
+ 		case BayerFormat::BGGR:
+ 		case BayerFormat::GRBG:
+-			stats0_ = (bitDepth == 10) ? &SwStatsCpu::statsBGGR10PLine0 : &SwStatsCpu::statsBGGR12PLine0;
++			stats0_ = (bitDepth == 10)
++						    ? &SwStatsCpu::statsBGGR10PLine0<false>
++						    : &SwStatsCpu::statsBGGR12PLine0<false>;
++			stats0Focus_ = (bitDepth == 10)
++						    ? &SwStatsCpu::statsBGGR10PLine0<true>
++						    : &SwStatsCpu::statsBGGR12PLine0<true>;
+ 			swapLines_ = bayerFormat.order == BayerFormat::GRBG;
+ 			return 0;
+ 		case BayerFormat::GBRG:
+ 		case BayerFormat::RGGB:
+-			stats0_ = (bitDepth == 10) ? &SwStatsCpu::statsGBRG10PLine0 : &SwStatsCpu::statsGBRG12PLine0;
++			stats0_ = (bitDepth == 10)
++						    ? &SwStatsCpu::statsGBRG10PLine0<false>
++						    : &SwStatsCpu::statsGBRG12PLine0<false>;
++			stats0Focus_ = (bitDepth == 10)
++						    ? &SwStatsCpu::statsGBRG10PLine0<true>
++						    : &SwStatsCpu::statsGBRG12PLine0<true>;
+ 			swapLines_ = bayerFormat.order == BayerFormat::RGGB;
+ 			return 0;
+ 		default:
+@@ -563,6 +667,7 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
+ /**
+  * \brief Specify window coordinates over which to gather statistics
+  * \param[in] window The window object.
++ * \param[in] origin Where in the input frame the processed area begins
+  *
+  * This method specifies the image area over which to gather the statistics.
+  * It must be called to set the area, otherwise the default zero-sized
+@@ -586,30 +691,53 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
+  * corner will be no further from (0,0) (along either axis) than the original
+  * was.
+  */
+-void SwStatsCpu::setWindow(const Rectangle &window)
++void SwStatsCpu::setWindow(const Rectangle &window, const Point &origin)
+ {
+ 	ASSERT(window.x >= 0 && window.y >= 0);
+ 
+-	window_ = window;
++	origin_ = origin;
++	window_ = alignedWindow(window);
++	focusWindow_.reset();
++}
+ 
+-	window_.x &= ~(patternSize_.width - 1);
+-	window_.x += xShift_;
+-	window_.y &= ~(patternSize_.height - 1);
++/**
++ * \brief Specify another window for the focus statistics
++ * \param[in] window The window, relative to the same as that of setWindow()
++ *
++ * By default the focus is measured in the window of setWindow(). If that is
++ * only a part of the picture, the user may want to focus elsewhere. The other
++ * statistics stay in their own window. This costs a second pass over the
++ * frame, only when the focus is measured, and it only works for processFrame().
++ *
++ * To be called after setWindow(), which takes the focus window away again.
++ */
++void SwStatsCpu::setFocusWindow(const Rectangle &window)
++{
++	ASSERT(window.x >= 0 && window.y >= 0);
++
++	const Rectangle aligned = alignedWindow(window);
++	if (aligned != window_)
++		focusWindow_ = aligned;
++}
++
++Rectangle SwStatsCpu::alignedWindow(Rectangle window) const
++{
++	window.x &= ~(patternSize_.width - 1);
++	window.x += xShift_;
++	window.y &= ~(patternSize_.height - 1);
+ 
+ 	/* width_ - xShift_ to make sure the window fits */
+-	window_.width = (window_.width > xShift_ ? window_.width - xShift_ : 0);
+-	window_.width &= ~(patternSize_.width - 1);
+-	window_.height &= ~(patternSize_.height - 1);
++	window.width = (window.width > xShift_ ? window.width - xShift_ : 0);
++	window.width &= ~(patternSize_.width - 1);
++	window.height &= ~(patternSize_.height - 1);
++
++	return window;
+ }
+ 
+ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+ {
+ 	const uint8_t *src = in.planes()[0].data();
+ 	const uint8_t *linePointers[3];
+-	const unsigned afLineLen = window_.width / 2 + 2;
+-	std::vector<int> afLines(kAfCacheSize * afLineLen, 0);
+-	for (unsigned int i = 0; i < kAfCacheSize; i++)
+-		afCacheLines_[i] = afLines.data() + i * afLineLen;
+ 
+ 	/* Adjust src for starting at window_.y */
+ 	src += window_.y * stride_;
+@@ -623,13 +751,8 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+ 		/* linePointers[0] is not used by any stats0_ functions */
+ 		linePointers[1] = src;
+ 		linePointers[2] = src + stride_;
+-		(this->*stats0_)(linePointers, stats_[0]);
++		processStats0(window_.y + y, linePointers, 0);
+ 		src += stride_ * 2;
+-
+-		auto afLine0 = afCacheLines_[0];
+-		for (unsigned int i = 0; i < 3; i++)
+-			afCacheLines_[i] = afCacheLines_[i + 1];
+-		afCacheLines_[3] = afLine0;
+ 	}
+ }
+ 
+@@ -650,7 +773,25 @@ void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuff
+ 
+ 	bench_.startFrame();
+ 	startFrame(frame);
+-	(this->*processFrame_)(input);
++	if (focusWindow_ && focusMode_ != DebayerParams::FocusStats::Off) {
++		const DebayerParams::FocusStats mode = focusMode_;
++
++		if (frame % kStatPerNumFrames == 0) {
++			focusMode_ = DebayerParams::FocusStats::Off;
++			(this->*processFrame_)(input);
++			focusMode_ = mode;
++		}
++
++		/* The focus only: keep the other statistics out of it */
++		SwIspStats stats = stats_[0];
++		std::swap(window_, *focusWindow_);
++		(this->*processFrame_)(input);
++		std::swap(window_, *focusWindow_);
++		stats.focusZones = stats_[0].focusZones;
++		stats_[0] = stats;
++	} else {
++		(this->*processFrame_)(input);
++	}
+ 	finishFrame(frame, bufferId);
+ 	bench_.finishFrame();
+ }
+@@ -662,7 +803,8 @@ void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuff
+  */
+ bool SwStatsCpu::updating(uint32_t frame)
+ {
+-	return frame % kStatPerNumFrames == 0;
++	return frame % kStatPerNumFrames == 0 ||
++	       focusMode_ == DebayerParams::FocusStats::EveryFrame;
+ }
+ 
+ } /* namespace libcamera */
+-- 
+2.53.0
+

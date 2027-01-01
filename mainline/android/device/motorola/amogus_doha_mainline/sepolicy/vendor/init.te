@@ -7,3 +7,9 @@ allow init vendor_configs_file:file mounton;
 # Deep sleep gates (#232): init.doha.rc writes the three module parameters
 # at boot (sysfs_doha_deepsleep, genfs_contexts).
 allow init sysfs_doha_deepsleep:file w_file_perms;
+
+# The phone's own firmware partitions (fstab.doha, #1091), as the regular
+# build's policy has it (device/qcom/sepolicy-legacy-um, init.te).
+allow init { firmware_file bt_firmware_file adsprpcd_file }:dir mounton;
+allow init { firmware_file bt_firmware_file }:filesystem { getattr relabelfrom mount };
+allow { firmware_file bt_firmware_file } self:filesystem associate;

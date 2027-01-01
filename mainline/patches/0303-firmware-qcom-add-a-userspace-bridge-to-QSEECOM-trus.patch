@@ -1,0 +1,1025 @@
+From 364856af443820f6391e120e9f0dc013c739318a Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 31 Dec 2026 06:24:27 +0000
+Subject: [PATCH 303/304] firmware: qcom: add a userspace bridge to QSEECOM
+ trusted apps
+
+The fingerprint sensor of the Motorola Moto G8 Plus can only be used
+through a trusted app, and enrolling a finger takes a token that another
+one, keymaster64, signs after checking the PIN. The daemons that know the
+commands of these apps run in userspace and need a way to load the apps
+and talk to them. The vendor kernel's /dev/qseecom takes ion buffers and
+gives access to everything QSEE offers, including key provisioning.
+
+Add /dev/qseecom_app instead, with four ioctls: look up an app, load one
+(or the 32-bit common library, which 32-bit apps need first), and send a
+command without or with a side buffer, whose physical address the driver
+writes into the request.
+
+ - Only apps in a fixed list can be reached: "fingerprint" (the image
+   file is called fpctzapp) and "keymaster64", which is this phone's
+   Gatekeeper too. After a load the driver looks the name up: QSEE takes
+   it from the image's signed metadata, so an image of another app is
+   unloaded again. A file can only send to an app that it looked up or
+   loaded itself.
+ - An app goes away with the last file that uses it, unless the boot
+   loader had loaded it. keymaster64 is never unloaded, as on the vendor
+   kernel.
+ - Images and buffers are in the carveout at 0x5e400000 that the vendor
+   kernel uses for this and that is known to work. It is below 4 GiB,
+   which the 32-bit apps need. carveout=0 takes qcom_tzmem memory
+   instead, to find out whether this TrustZone accepts that; a buffer
+   above 4 GiB is refused. Neither depends on the SHM bridge.
+ - One command runs at a time. A PM notifier waits for it before the
+   system goes to sleep, and new ones wait until it is awake again: a
+   command may need a daemon to finish, and those are frozen then.
+ - No capability is required, as the HALs run without any. The node is
+   0600, and its owner and SELinux label are up to userspace.
+
+It can be a module: all it needs from the kernel is exported.
+
+Based on qcom_qseecom_app.c in linux-perpetua
+(https://github.com/denialwm/linux-perpetua, branch perpetua/v7.4,
+GPL-2.0-only) by Doctor Logix (the bridge) and CJNG20u (image load, side
+buffer). The extra room after an image in normal memory comes from Pol
+Hernandez's change there, and the suspend handling from OrangeXarot's
+pull request 304 for its fpc-qsee.c.
+
+Not tested on hardware yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/firmware/qcom/Kconfig            |  17 +
+ drivers/firmware/qcom/Makefile           |   1 +
+ drivers/firmware/qcom/qcom_qseecom_app.c | 788 +++++++++++++++++++++++
+ include/uapi/linux/qcom_qseecom.h        | 123 ++++
+ 4 files changed, 929 insertions(+)
+ create mode 100644 drivers/firmware/qcom/qcom_qseecom_app.c
+ create mode 100644 include/uapi/linux/qcom_qseecom.h
+
+diff --git a/drivers/firmware/qcom/Kconfig b/drivers/firmware/qcom/Kconfig
+index fc8ec8a4a..f2c3d961c 100644
+--- a/drivers/firmware/qcom/Kconfig
++++ b/drivers/firmware/qcom/Kconfig
+@@ -79,6 +79,23 @@ config QCOM_QSEECOM_UEFISECAPP
+ 	  Select Y here to provide access to EFI variables on the aforementioned
+ 	  platforms.
+ 
++config QCOM_QSEECOM_APP
++	tristate "Userspace access to QSEECOM trusted applications"
++	depends on QCOM_QSEECOM
++	help
++	  Adds /dev/qseecom_app, through which a daemon can load and talk to
++	  a fixed list of trusted applications in Qualcomm's Secure Execution
++	  Environment, such as the ones for the fingerprint sensor and the
++	  keymaster of the Motorola Moto G8 Plus. Those are reached through
++	  the legacy QSEECOM interface, not through QCOMTEE. The driver does
++	  nothing on other machines.
++
++	  Whoever may open the device can send these applications any command,
++	  so keep it to the daemons that need it.
++
++	  To compile this driver as a module, choose M here: the module will
++	  be called qcom_qseecom_app.
++
+ config QCOM_DOHA_TA_TEST
+ 	bool "Motorola doha: QSEECOM trusted app load test"
+ 	depends on QCOM_QSEECOM && FW_LOADER
+diff --git a/drivers/firmware/qcom/Makefile b/drivers/firmware/qcom/Makefile
+index c973c618b..b37a9039c 100644
+--- a/drivers/firmware/qcom/Makefile
++++ b/drivers/firmware/qcom/Makefile
+@@ -8,6 +8,7 @@ qcom-scm-objs += qcom_scm.o qcom_scm-smc.o qcom_scm-legacy.o
+ CFLAGS_qcom_scm-smc.o := -I$(src)
+ obj-$(CONFIG_QCOM_TZMEM)	+= qcom_tzmem.o
+ obj-$(CONFIG_QCOM_QSEECOM)	+= qcom_qseecom.o
++obj-$(CONFIG_QCOM_QSEECOM_APP)	+= qcom_qseecom_app.o
+ obj-$(CONFIG_QCOM_QSEECOM_UEFISECAPP) += qcom_qseecom_uefisecapp.o
+ obj-$(CONFIG_QCOM_DOHA_TA_TEST) += doha_ta_test.o
+ obj-$(CONFIG_QCOM_PAS)		+= qcom_pas.o
+diff --git a/drivers/firmware/qcom/qcom_qseecom_app.c b/drivers/firmware/qcom/qcom_qseecom_app.c
+new file mode 100644
+index 000000000..9140766ae
+--- /dev/null
++++ b/drivers/firmware/qcom/qcom_qseecom_app.c
+@@ -0,0 +1,788 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Userspace bridge to trusted applications (TAs) behind Qualcomm's legacy
++ * QSEECOM interface.
++ *
++ * Based on the driver of the same name in linux-perpetua
++ * (https://github.com/denialwm/linux-perpetua, branch perpetua/v7.4) by
++ * Doctor Logix (bridge) and CJNG20u (image load, side buffer). The
++ * suspend handling follows fpc-qsee.c in the same tree.
++ *
++ * What is different here: only TAs in qseecom_apps[] can be reached, and only
++ * by the file that looked them up or loaded them; the 32-bit common library
++ * can be loaded; buffers come from the board's QSEECOM carveout; one lock
++ * covers all TA commands and keeps them out of suspend.
++ *
++ * Access control: the node is for one or two vendor daemons that need no
++ * capability for it. Mode 0600 until userspace hands it to their user, and
++ * SELinux, decide who gets in. Anyone who does can send any command to the
++ * TAs in the list.
++ */
++
++#define pr_fmt(fmt) "qcom_qseecom_app: " fmt
++
++#include <linux/align.h>
++#include <linux/bitops.h>
++#include <linux/err.h>
++#include <linux/firmware/qcom/qcom_scm.h>
++#include <linux/firmware/qcom/qcom_tzmem.h>
++#include <linux/freezer.h>
++#include <linux/fs.h>
++#include <linux/genalloc.h>
++#include <linux/io.h>
++#include <linux/jiffies.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/suspend.h>
++#include <linux/uaccess.h>
++#include <linux/unaligned.h>
++#include <linux/wait.h>
++
++#include <linux/qcom_qseecom.h>
++
++/*
++ * The memory the boot loader and the vendor kernel use for this: 20 MiB, of
++ * which the first 12 are for the image being loaded (QSEE wants it 4 MiB
++ * aligned) and the rest for buffers.
++ */
++#define QSEECOM_CARVEOUT_PATH	"/reserved-memory/memory@5e400000"
++#define QSEECOM_IMAGE_ALIGN	SZ_4M
++
++/* A buffer table entry: offset of a physical address in the request, size */
++#define QSEECOM_TABLE_SIZE	32
++#define QSEECOM_TABLE_CONTIG	BIT(31)
++
++static bool carveout = true;
++module_param(carveout, bool, 0444);
++MODULE_PARM_DESC(carveout, "Use the board's QSEECOM carveout (default), not normal memory");
++
++/* Shared with QSEE: physically contiguous, below 4 GiB, not cached */
++struct qseecom_buf {
++	void *va;
++	phys_addr_t pa;
++	size_t size;
++	struct qcom_tzmem_pool *pool;	/* NULL: from the carveout */
++};
++
++struct qseecom_app {
++	const char *name;	/* what QSEE calls it, from its signed metadata */
++	const char *file;	/* what its image is called, if different */
++	bool keep;		/* never unload */
++
++	/* Protected by qseecom_lock */
++	bool ours;		/* loaded here, not by the boot loader */
++	unsigned int users;	/* files that may use it */
++	u32 id;
++};
++
++/*
++ * The TAs that userspace may use, as they exist on the Motorola Moto G8 Plus.
++ * keymaster64 is also its Gatekeeper; there is no separate TA for that. The
++ * boot loader loads it, and the vendor kernel never unloads it either.
++ *
++ * The phone comes with an FPC or an Egis fingerprint sensor, and the TAs of
++ * both call themselves "fingerprint". Which image to load is for userspace to
++ * know; this driver can't tell them apart.
++ */
++static struct qseecom_app qseecom_apps[] = {
++	{ .name = "fingerprint", .file = "fpctzapp" },
++	{ .name = "keymaster64", .keep = true },
++};
++
++#define QSEECOM_LIB_NAME	"cmnlib"
++
++struct qseecom_file {
++	unsigned long apps;	/* bitmap of qseecom_apps[], under qseecom_lock */
++};
++
++/*
++ * Held for a whole TA command, load or unload, so nothing here can run while
++ * another does. Taken through qseecom_begin(), to stay out of suspend.
++ */
++static DEFINE_MUTEX(qseecom_lock);
++static DECLARE_WAIT_QUEUE_HEAD(qseecom_pm_wq);
++static bool qseecom_suspending;
++static bool qseecom_lib_loaded;
++
++static void *qseecom_carveout_va;
++static phys_addr_t qseecom_carveout_pa;
++static struct gen_pool *qseecom_carveout_pool;
++
++static int qseecom_buf_alloc(struct qseecom_buf *buf, size_t size)
++{
++	struct qcom_tzmem_pool_config cfg = {
++		.policy = QCOM_TZMEM_POLICY_STATIC,
++	};
++
++	size = PAGE_ALIGN(size);
++
++	if (carveout) {
++		buf->pool = NULL;
++		buf->va = (void *)gen_pool_alloc(qseecom_carveout_pool, size);
++		if (!buf->va)
++			return -ENOMEM;
++		buf->pa = gen_pool_virt_to_phys(qseecom_carveout_pool,
++						(unsigned long)buf->va);
++	} else {
++		cfg.initial_size = size;
++		buf->pool = qcom_tzmem_pool_new(&cfg);
++		if (IS_ERR(buf->pool))
++			return PTR_ERR(buf->pool);
++		buf->va = qcom_tzmem_alloc(buf->pool, size, GFP_KERNEL);
++		if (!buf->va) {
++			qcom_tzmem_pool_free(buf->pool);
++			return -ENOMEM;
++		}
++		buf->pa = qcom_tzmem_to_phys(buf->va);
++
++		/* 32-bit TAs get 32-bit addresses */
++		if (buf->pa > U32_MAX - size) {
++			pr_err("buffer at %pa is above 4 GiB\n", &buf->pa);
++			qcom_tzmem_free(buf->va);
++			qcom_tzmem_pool_free(buf->pool);
++			return -ENOMEM;
++		}
++	}
++
++	buf->size = size;
++	memset(buf->va, 0, size);
++
++	return 0;
++}
++
++static void qseecom_buf_free(struct qseecom_buf *buf)
++{
++	/* Templates, keys and tokens pass through here */
++	memzero_explicit(buf->va, buf->size);
++
++	if (buf->pool) {
++		qcom_tzmem_free(buf->va);
++		qcom_tzmem_pool_free(buf->pool);
++	} else {
++		gen_pool_free(qseecom_carveout_pool, (unsigned long)buf->va,
++			      buf->size);
++	}
++}
++
++/*
++ * Take qseecom_lock for a TA command. A command may need a daemon to finish,
++ * and daemons are frozen while the system sleeps, so one that comes while the
++ * system goes to sleep waits here, where its task can be frozen too.
++ */
++static int qseecom_begin(void)
++{
++	int ret;
++
++	for (;;) {
++		ret = mutex_lock_interruptible(&qseecom_lock);
++		if (ret)
++			return ret;
++		if (!qseecom_suspending)
++			return 0;
++		mutex_unlock(&qseecom_lock);
++
++		ret = wait_event_freezable(qseecom_pm_wq,
++					   !READ_ONCE(qseecom_suspending));
++		if (ret)
++			return ret;
++	}
++}
++
++/* The same for the release of a file, which can't be put off by a signal. */
++static void qseecom_begin_release(void)
++{
++	for (;;) {
++		mutex_lock(&qseecom_lock);
++		if (!qseecom_suspending)
++			return;
++		mutex_unlock(&qseecom_lock);
++
++		wait_event_state(qseecom_pm_wq, !READ_ONCE(qseecom_suspending),
++				 TASK_IDLE | TASK_FREEZABLE);
++	}
++}
++
++static void qseecom_end(void)
++{
++	mutex_unlock(&qseecom_lock);
++}
++
++/*
++ * The prepare step runs before any task is frozen, so a command that is still
++ * running can get its answers from the daemons and finish.
++ */
++static int qseecom_pm_notify(struct notifier_block *nb, unsigned long action,
++			     void *data)
++{
++	switch (action) {
++	case PM_SUSPEND_PREPARE:
++	case PM_HIBERNATION_PREPARE:
++	case PM_RESTORE_PREPARE:
++		mutex_lock(&qseecom_lock);
++		WRITE_ONCE(qseecom_suspending, true);
++		mutex_unlock(&qseecom_lock);
++		break;
++	case PM_POST_SUSPEND:
++	case PM_POST_HIBERNATION:
++	case PM_POST_RESTORE:
++		mutex_lock(&qseecom_lock);
++		WRITE_ONCE(qseecom_suspending, false);
++		mutex_unlock(&qseecom_lock);
++		wake_up_all(&qseecom_pm_wq);
++		break;
++	}
++
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block qseecom_pm_nb = {
++	.notifier_call = qseecom_pm_notify,
++};
++
++static struct qseecom_app *qseecom_find_app(const char *name)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(qseecom_apps); i++) {
++		struct qseecom_app *app = &qseecom_apps[i];
++
++		if (!strcmp(name, app->name) ||
++		    (app->file && !strcmp(name, app->file)))
++			return app;
++	}
++
++	return NULL;
++}
++
++/* Give a file access to a TA that QSEE has under this id. */
++static void qseecom_app_get(struct qseecom_file *priv, struct qseecom_app *app,
++			    u32 id)
++{
++	unsigned int nr = app - qseecom_apps;
++
++	lockdep_assert_held(&qseecom_lock);
++
++	app->id = id;
++	if (!test_bit(nr, &priv->apps)) {
++		__set_bit(nr, &priv->apps);
++		app->users++;
++	}
++}
++
++static void qseecom_app_put(struct qseecom_app *app)
++{
++	int ret;
++
++	lockdep_assert_held(&qseecom_lock);
++
++	if (--app->users || !app->ours || app->keep)
++		return;
++
++	ret = qcom_scm_qseecom_app_unload(app->id, NULL, NULL);
++	if (ret) {
++		/* The next file finds it with a lookup, and tries again */
++		pr_err("%s (id %u) not unloaded: %d\n", app->name, app->id, ret);
++		return;
++	}
++	app->ours = false;
++}
++
++/* The TA with this id, if the file has access to it. */
++static struct qseecom_app *qseecom_file_app(struct qseecom_file *priv, u32 id)
++{
++	unsigned int nr;
++
++	lockdep_assert_held(&qseecom_lock);
++
++	for_each_set_bit(nr, &priv->apps, ARRAY_SIZE(qseecom_apps))
++		if (qseecom_apps[nr].id == id)
++			return &qseecom_apps[nr];
++
++	return NULL;
++}
++
++static bool qseecom_name_valid(const char *name, size_t size)
++{
++	size_t len = strnlen(name, size);
++
++	return len && len < size;
++}
++
++static long qseecom_ioc_lookup(struct qseecom_file *priv, void __user *argp)
++{
++	struct qcom_qseecom_lookup lk;
++	struct qseecom_app *app;
++	int ret;
++
++	if (copy_from_user(&lk, argp, sizeof(lk)))
++		return -EFAULT;
++	if (lk.reserved || !qseecom_name_valid(lk.name, sizeof(lk.name)))
++		return -EINVAL;
++
++	app = qseecom_find_app(lk.name);
++	if (!app)
++		return -EPERM;
++
++	ret = qseecom_begin();
++	if (ret)
++		return ret;
++	ret = qcom_scm_qseecom_app_get_id(app->name, &lk.app_id);
++	if (!ret)
++		qseecom_app_get(priv, app, lk.app_id);
++	qseecom_end();
++	if (ret)
++		return ret;
++
++	return copy_to_user(argp, &lk, sizeof(lk)) ? -EFAULT : 0;
++}
++
++/*
++ * Put an image where QSEE can read it. The carveout has room for one, which
++ * is enough: QSEE copies it, and qseecom_lock is held until it has.
++ */
++static int qseecom_image_alloc(struct qseecom_buf *buf, const void *img,
++			       size_t img_len, size_t mdt_len)
++{
++	int ret;
++
++	if (carveout) {
++		buf->va = qseecom_carveout_va;
++		buf->pa = qseecom_carveout_pa;
++	} else {
++		/*
++		 * SM6225's QSEE refuses an image that the shared memory ends
++		 * with, so share the length of the metadata again, and a page
++		 * (found by Pol Hernandez, linux-perpetua PR 287).
++		 */
++		ret = qseecom_buf_alloc(buf, PAGE_ALIGN(img_len + mdt_len) +
++					PAGE_SIZE);
++		if (ret)
++			return ret;
++	}
++
++	memcpy(buf->va, img, img_len);
++	/* The image has to be in memory before the SCM call */
++	wmb();
++
++	return 0;
++}
++
++static void qseecom_image_free(struct qseecom_buf *buf)
++{
++	if (!carveout)
++		qseecom_buf_free(buf);
++}
++
++static int qseecom_load_lib(const void *img, size_t img_len, size_t mdt_len)
++{
++	struct qseecom_buf buf = {};
++	int ret;
++
++	lockdep_assert_held(&qseecom_lock);
++
++	if (qseecom_lib_loaded)
++		return 0;
++
++	ret = qseecom_image_alloc(&buf, img, img_len, mdt_len);
++	if (ret)
++		return ret;
++	ret = qcom_scm_qseecom_lib_load(mdt_len, img_len, buf.pa, NULL, NULL);
++	qseecom_image_free(&buf);
++	if (ret)
++		return ret;
++
++	/* QSEE can't say whether it has the library, so don't forget it */
++	__module_get(THIS_MODULE);
++	qseecom_lib_loaded = true;
++	pr_info(QSEECOM_LIB_NAME " loaded\n");
++
++	return 0;
++}
++
++static int qseecom_load_app(struct qseecom_file *priv, struct qseecom_app *app,
++			    const void *img, size_t img_len, size_t mdt_len,
++			    u32 *app_id)
++{
++	struct qseecom_buf buf = {};
++	u32 id, named_id;
++	int ret;
++
++	lockdep_assert_held(&qseecom_lock);
++
++	ret = qcom_scm_qseecom_app_get_id(app->name, &id);
++	if (!ret)
++		goto found;
++	if (ret != -ENOENT)
++		return ret;
++
++	ret = qseecom_image_alloc(&buf, img, img_len, mdt_len);
++	if (ret)
++		return ret;
++	ret = qcom_scm_qseecom_app_load(mdt_len, img_len, buf.pa, &id, NULL, NULL);
++	qseecom_image_free(&buf);
++	if (ret)
++		return ret;
++
++	/*
++	 * The signature only says that this is some TA for this phone. Which
++	 * one is in its signed metadata, and that is the name QSEE uses.
++	 */
++	ret = qcom_scm_qseecom_app_get_id(app->name, &named_id);
++	if (ret || named_id != id) {
++		pr_err("image loaded as id %u is not %s, unloading it\n", id,
++		       app->name);
++		ret = qcom_scm_qseecom_app_unload(id, NULL, NULL);
++		if (ret)
++			pr_err("id %u not unloaded: %d\n", id, ret);
++		return -EPERM;
++	}
++
++	app->ours = true;
++	pr_info("%s loaded, id %u\n", app->name, id);
++found:
++	qseecom_app_get(priv, app, id);
++	*app_id = id;
++
++	return 0;
++}
++
++static long qseecom_ioc_load(struct qseecom_file *priv, void __user *argp)
++{
++	struct qcom_qseecom_load load;
++	struct qseecom_app *app = NULL;
++	void *img;
++	int ret;
++
++	if (copy_from_user(&load, argp, sizeof(load)))
++		return -EFAULT;
++	if (load.flags & ~QCOM_QSEECOM_LOAD_LIB ||
++	    !qseecom_name_valid(load.name, sizeof(load.name)))
++		return -EINVAL;
++	if (!load.img_len || load.img_len > QCOM_QSEECOM_MAX_IMAGE ||
++	    !load.mdt_len || load.mdt_len > load.img_len)
++		return -EINVAL;
++
++	if (load.flags & QCOM_QSEECOM_LOAD_LIB) {
++		if (strcmp(load.name, QSEECOM_LIB_NAME))
++			return -EPERM;
++	} else {
++		app = qseecom_find_app(load.name);
++		if (!app)
++			return -EPERM;
++	}
++
++	/* Not straight into the carveout: a page fault can take any time */
++	img = vmemdup_user(u64_to_user_ptr(load.img_ptr), load.img_len);
++	if (IS_ERR(img))
++		return PTR_ERR(img);
++
++	ret = qseecom_begin();
++	if (ret)
++		goto free;
++	load.app_id = 0;
++	if (app)
++		ret = qseecom_load_app(priv, app, img, load.img_len,
++				       load.mdt_len, &load.app_id);
++	else
++		ret = qseecom_load_lib(img, load.img_len, load.mdt_len);
++	qseecom_end();
++
++	/* If this fails the TA stays loaded until the file is closed */
++	if (!ret && copy_to_user(argp, &load, sizeof(load)))
++		ret = -EFAULT;
++free:
++	kvfree(img);
++	return ret;
++}
++
++/*
++ * Send a command, with @data_len bytes of side buffer or none. The request
++ * and the response share the first pages, the buffer table has its own, and
++ * the side buffer comes last, on a page boundary as well.
++ */
++static long qseecom_send(struct qseecom_file *priv,
++			 const struct qcom_qseecom_send_data *sd)
++{
++	const struct qcom_qseecom_send *send = &sd->send;
++	size_t rsp_off, table_off, data_off;
++	struct qseecom_buf buf;
++	__le32 *table;
++	int ret;
++
++	if (send->flags & ~QCOM_QSEECOM_SEND_WHITELIST)
++		return -EINVAL;
++	if (!send->req_len || send->req_len > QCOM_QSEECOM_MAX_SEND_BUF ||
++	    !send->rsp_len || send->rsp_len > QCOM_QSEECOM_MAX_SEND_BUF)
++		return -EINVAL;
++
++	/* None of this can overflow: every length is at most 1 MiB */
++	rsp_off = ALIGN(send->req_len, 64);
++	table_off = PAGE_ALIGN(rsp_off + send->rsp_len);
++	data_off = table_off + PAGE_SIZE;
++
++	ret = qseecom_buf_alloc(&buf, data_off + sd->data_len);
++	if (ret)
++		return ret;
++
++	if (copy_from_user(buf.va, u64_to_user_ptr(send->req_ptr),
++			   send->req_len) ||
++	    (sd->data_len &&
++	     copy_from_user(buf.va + data_off, u64_to_user_ptr(sd->data_ptr),
++			    sd->data_len))) {
++		ret = -EFAULT;
++		goto free;
++	}
++
++	if (sd->data_len) {
++		put_unaligned_le32(lower_32_bits(buf.pa + data_off),
++				   buf.va + sd->data_offset);
++		table = buf.va + table_off;
++		table[0] = cpu_to_le32(QSEECOM_TABLE_CONTIG | sd->data_offset);
++		table[1] = cpu_to_le32(PAGE_ALIGN(sd->data_len));
++	}
++
++	ret = qseecom_begin();
++	if (ret)
++		goto free;
++
++	if (!qseecom_file_app(priv, send->app_id)) {
++		qseecom_end();
++		ret = -EPERM;
++		goto free;
++	}
++
++	/* All of the above has to be in memory before the SCM call */
++	wmb();
++	if (send->flags & QCOM_QSEECOM_SEND_WHITELIST)
++		ret = qcom_scm_qseecom_app_send_whitelist(send->app_id, buf.pa,
++							  send->req_len,
++							  buf.pa + rsp_off,
++							  send->rsp_len,
++							  buf.pa + table_off,
++							  QSEECOM_TABLE_SIZE,
++							  NULL, NULL);
++	else
++		ret = qcom_scm_qseecom_app_send_phys(send->app_id, buf.pa,
++						     send->req_len,
++						     buf.pa + rsp_off,
++						     send->rsp_len, NULL, NULL);
++	/* See all that the TA wrote before the SCM call returned */
++	rmb();
++	qseecom_end();
++	if (ret)
++		goto free;
++
++	if (copy_to_user(u64_to_user_ptr(send->rsp_ptr), buf.va + rsp_off,
++			 send->rsp_len) ||
++	    (sd->data_len &&
++	     copy_to_user(u64_to_user_ptr(sd->data_ptr), buf.va + data_off,
++			  sd->data_len)))
++		ret = -EFAULT;
++free:
++	qseecom_buf_free(&buf);
++	return ret;
++}
++
++static long qseecom_ioc_send(struct qseecom_file *priv, void __user *argp)
++{
++	struct qcom_qseecom_send_data sd = {};
++
++	if (copy_from_user(&sd.send, argp, sizeof(sd.send)))
++		return -EFAULT;
++
++	return qseecom_send(priv, &sd);
++}
++
++static long qseecom_ioc_send_data(struct qseecom_file *priv, void __user *argp)
++{
++	struct qcom_qseecom_send_data sd;
++
++	if (copy_from_user(&sd, argp, sizeof(sd)))
++		return -EFAULT;
++	if (!sd.data_len || sd.data_len > QCOM_QSEECOM_MAX_SEND_BUF)
++		return -EINVAL;
++	if (sd.send.req_len < sizeof(__le32) ||
++	    sd.data_offset > sd.send.req_len - sizeof(__le32))
++		return -EINVAL;
++
++	return qseecom_send(priv, &sd);
++}
++
++static int qseecom_app_open(struct inode *inode, struct file *file)
++{
++	struct qseecom_file *priv;
++
++	priv = kzalloc_obj(*priv);
++	if (!priv)
++		return -ENOMEM;
++	file->private_data = priv;
++
++	return 0;
++}
++
++/* Runs when no ioctl uses the file any more, also when its task has died. */
++static int qseecom_app_release(struct inode *inode, struct file *file)
++{
++	struct qseecom_file *priv = file->private_data;
++	unsigned int nr;
++
++	if (!priv->apps)
++		goto free;
++
++	qseecom_begin_release();
++	for_each_set_bit(nr, &priv->apps, ARRAY_SIZE(qseecom_apps))
++		qseecom_app_put(&qseecom_apps[nr]);
++	qseecom_end();
++free:
++	kfree(priv);
++
++	return 0;
++}
++
++static long qseecom_app_ioctl(struct file *file, unsigned int cmd,
++			      unsigned long arg)
++{
++	struct qseecom_file *priv = file->private_data;
++	void __user *argp = (void __user *)arg;
++
++	switch (cmd) {
++	case QCOM_QSEECOM_IOC_LOOKUP:
++		return qseecom_ioc_lookup(priv, argp);
++	case QCOM_QSEECOM_IOC_LOAD:
++		return qseecom_ioc_load(priv, argp);
++	case QCOM_QSEECOM_IOC_SEND:
++		return qseecom_ioc_send(priv, argp);
++	case QCOM_QSEECOM_IOC_SEND_DATA:
++		return qseecom_ioc_send_data(priv, argp);
++	default:
++		return -ENOTTY;
++	}
++}
++
++static const struct file_operations qseecom_app_fops = {
++	.owner		= THIS_MODULE,
++	.open		= qseecom_app_open,
++	.release	= qseecom_app_release,
++	.unlocked_ioctl	= qseecom_app_ioctl,
++	.compat_ioctl	= compat_ptr_ioctl,
++};
++
++static struct miscdevice qseecom_app_miscdev = {
++	.minor	= MISC_DYNAMIC_MINOR,
++	.name	= "qseecom_app",
++	.fops	= &qseecom_app_fops,
++	.mode	= 0600,		/* see "Access control" at the top */
++};
++
++static int __init qseecom_carveout_init(void)
++{
++	struct device_node *np;
++	struct resource res;
++	int ret;
++
++	np = of_find_node_by_path(QSEECOM_CARVEOUT_PATH);
++	if (!np)
++		return -ENODEV;
++	ret = of_address_to_resource(np, 0, &res);
++	of_node_put(np);
++	if (ret)
++		return ret;
++
++	if (resource_size(&res) <= QCOM_QSEECOM_MAX_IMAGE ||
++	    res.end > U32_MAX || !IS_ALIGNED(res.start, QSEECOM_IMAGE_ALIGN))
++		return -EINVAL;
++
++	qseecom_carveout_pa = res.start;
++	qseecom_carveout_va = memremap(res.start, resource_size(&res),
++				       MEMREMAP_WC);
++	if (!qseecom_carveout_va)
++		return -ENOMEM;
++
++	qseecom_carveout_pool = gen_pool_create(PAGE_SHIFT, NUMA_NO_NODE);
++	if (!qseecom_carveout_pool) {
++		ret = -ENOMEM;
++		goto unmap;
++	}
++	ret = gen_pool_add_virt(qseecom_carveout_pool,
++				(unsigned long)qseecom_carveout_va +
++				QCOM_QSEECOM_MAX_IMAGE,
++				res.start + QCOM_QSEECOM_MAX_IMAGE,
++				resource_size(&res) - QCOM_QSEECOM_MAX_IMAGE,
++				NUMA_NO_NODE);
++	if (ret)
++		goto destroy;
++
++	return 0;
++
++destroy:
++	gen_pool_destroy(qseecom_carveout_pool);
++unmap:
++	memunmap(qseecom_carveout_va);
++	return ret;
++}
++
++static void qseecom_carveout_exit(void)
++{
++	if (!carveout)
++		return;
++
++	gen_pool_destroy(qseecom_carveout_pool);
++	memunmap(qseecom_carveout_va);
++}
++
++static int __init qseecom_app_init(void)
++{
++	int ret;
++
++	/* The list of TAs and the carveout are this phone's */
++	if (!of_machine_is_compatible("motorola,doha") ||
++	    !qcom_scm_qseecom_available())
++		return -ENODEV;
++
++	if (carveout) {
++		ret = qseecom_carveout_init();
++		if (ret) {
++			pr_err("no usable carveout at %s: %d\n",
++			       QSEECOM_CARVEOUT_PATH, ret);
++			return ret;
++		}
++	}
++
++	ret = register_pm_notifier(&qseecom_pm_nb);
++	if (ret)
++		goto carveout_exit;
++
++	ret = misc_register(&qseecom_app_miscdev);
++	if (ret)
++		goto unregister_pm;
++
++	pr_info("ready, buffers from %s\n",
++		carveout ? "the carveout" : "normal memory");
++
++	return 0;
++
++unregister_pm:
++	unregister_pm_notifier(&qseecom_pm_nb);
++carveout_exit:
++	qseecom_carveout_exit();
++	return ret;
++}
++module_init(qseecom_app_init);
++
++static void __exit qseecom_app_exit(void)
++{
++	misc_deregister(&qseecom_app_miscdev);
++	unregister_pm_notifier(&qseecom_pm_nb);
++	qseecom_carveout_exit();
++}
++module_exit(qseecom_app_exit);
++
++MODULE_DESCRIPTION("Userspace bridge to Qualcomm QSEECOM trusted applications");
++MODULE_LICENSE("GPL");
+diff --git a/include/uapi/linux/qcom_qseecom.h b/include/uapi/linux/qcom_qseecom.h
+new file mode 100644
+index 000000000..2a9421c25
+--- /dev/null
++++ b/include/uapi/linux/qcom_qseecom.h
+@@ -0,0 +1,123 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef _UAPI_LINUX_QCOM_QSEECOM_H
++#define _UAPI_LINUX_QCOM_QSEECOM_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++/*
++ * /dev/qseecom_app: userspace bridge to trusted applications (TAs) that speak
++ * Qualcomm's legacy QSEECOM interface.
++ *
++ * Only the TAs in the driver's list can be reached, and only through a file
++ * that has looked them up or loaded them (QCOM_QSEECOM_IOC_LOOKUP, _LOAD).
++ * Within a TA the driver filters nothing: whoever may open the node can send
++ * it any command.
++ *
++ * One command runs at a time, for all files together. While the system goes to
++ * sleep, new ones wait until it is awake again.
++ */
++#define QCOM_QSEECOM_IOC_MAGIC		0x97
++#define QCOM_QSEECOM_APP_NAME_MAX	64
++#define QCOM_QSEECOM_MAX_IMAGE		(12 * 1024 * 1024)
++#define QCOM_QSEECOM_MAX_SEND_BUF	(1024 * 1024)
++
++/**
++ * struct qcom_qseecom_lookup - get access to a TA that is already loaded
++ * @name:	name of the TA, NUL-terminated
++ * @app_id:	out: its id, for the send ioctls on this file
++ * @reserved:	must be 0
++ *
++ * Fails with EPERM if the driver doesn't allow the TA, ENOENT if it isn't
++ * loaded.
++ */
++struct qcom_qseecom_lookup {
++	char name[QCOM_QSEECOM_APP_NAME_MAX];
++	__u32 app_id;
++	__u32 reserved;
++};
++
++/*
++ * Send with the command that takes a table of side buffers, as the vendor
++ * kernel does on TrustZones that have it. Without it the plain command is used.
++ */
++#define QCOM_QSEECOM_SEND_WHITELIST	(1U << 0)
++
++/**
++ * struct qcom_qseecom_send - send a command to a TA
++ * @app_id:	id from a lookup or load on this same file
++ * @req_len:	length of the request, at most %QCOM_QSEECOM_MAX_SEND_BUF
++ * @rsp_len:	length of the response, at most %QCOM_QSEECOM_MAX_SEND_BUF
++ * @flags:	0 or %QCOM_QSEECOM_SEND_WHITELIST
++ * @req_ptr:	user pointer to the request
++ * @rsp_ptr:	user pointer for the response, only written on success
++ */
++struct qcom_qseecom_send {
++	__u32 app_id;
++	__u32 req_len;
++	__u32 rsp_len;
++	__u32 flags;
++	__u64 req_ptr;
++	__u64 rsp_ptr;
++};
++
++/**
++ * struct qcom_qseecom_send_data - send with a side buffer
++ * @send:	as for %QCOM_QSEECOM_IOC_SEND
++ * @data_ptr:	user pointer to the side buffer; it is copied in before the
++ *		command and back out after it
++ * @data_len:	length of the side buffer, at most %QCOM_QSEECOM_MAX_SEND_BUF
++ * @data_offset: offset in the request where the driver writes the side
++ *		buffer's 32-bit physical address (the vendor interface's
++ *		"modified command")
++ */
++struct qcom_qseecom_send_data {
++	struct qcom_qseecom_send send;
++	__u64 data_ptr;
++	__u32 data_len;
++	__u32 data_offset;
++};
++
++/*
++ * The image is the 32-bit common library, "cmnlib", which has to be loaded
++ * before the first 32-bit TA. It has no id and stays loaded until a reboot;
++ * loading it again does nothing.
++ */
++#define QCOM_QSEECOM_LOAD_LIB		(1U << 0)
++
++/**
++ * struct qcom_qseecom_load - load a TA
++ * @name:	name of the TA, NUL-terminated, or "cmnlib"
++ * @img_ptr:	user pointer to the image: the .mdt file followed by all .bNN
++ *		files in order
++ * @img_len:	length of the image, at most %QCOM_QSEECOM_MAX_IMAGE
++ * @mdt_len:	length of the .mdt part
++ * @flags:	0 or %QCOM_QSEECOM_LOAD_LIB
++ * @app_id:	out: the TA's id, 0 for the library
++ *
++ * If the TA is loaded already, this is the same as a lookup and the image is
++ * not used. Otherwise the TrustZone checks the image's signature, and the
++ * driver checks that the TA inside goes by @name.
++ *
++ * A TA loaded this way is unloaded when the last file that uses it is closed,
++ * except keymaster64, which stays.
++ */
++struct qcom_qseecom_load {
++	char name[QCOM_QSEECOM_APP_NAME_MAX];
++	__u64 img_ptr;
++	__u32 img_len;
++	__u32 mdt_len;
++	__u32 flags;
++	__u32 app_id;
++};
++
++#define QCOM_QSEECOM_IOC_LOOKUP \
++	_IOWR(QCOM_QSEECOM_IOC_MAGIC, 1, struct qcom_qseecom_lookup)
++#define QCOM_QSEECOM_IOC_SEND \
++	_IOW(QCOM_QSEECOM_IOC_MAGIC, 2, struct qcom_qseecom_send)
++#define QCOM_QSEECOM_IOC_LOAD \
++	_IOWR(QCOM_QSEECOM_IOC_MAGIC, 6, struct qcom_qseecom_load)
++#define QCOM_QSEECOM_IOC_SEND_DATA \
++	_IOW(QCOM_QSEECOM_IOC_MAGIC, 7, struct qcom_qseecom_send_data)
++
++#endif /* _UAPI_LINUX_QCOM_QSEECOM_H */
+-- 
+2.53.0
+

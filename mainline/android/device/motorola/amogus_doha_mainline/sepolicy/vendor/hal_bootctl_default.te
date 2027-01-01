@@ -14,5 +14,6 @@ allow hal_bootctl_default {
 }:blk_file getattr;
 allow hal_bootctl_default gpt_block_device:blk_file rw_file_perms;
 # The HAL is allowed to write the whole disk, so no other domain may (su on
-# test builds aside). A wrong write here is a brick, not a crash.
-neverallow { domain -hal_bootctl_default userdebug_or_eng(`-su') } gpt_block_device:blk_file { append write };
+# test builds aside). A wrong write here is a brick, not a crash. Recovery's own
+# policy (#1080, recovery.te) lets recovery write every partition: that is AOSP's.
+neverallow { domain -hal_bootctl_default recovery_only(`-recovery') userdebug_or_eng(`-su') } gpt_block_device:blk_file { append write };

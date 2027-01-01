@@ -17,7 +17,8 @@
 # is not found fails the lint, so the list cannot rot silently; add new phone heredocs here.
 PHONE_HEREDOCS="bt-s2idle-check.sh:PHONE:1 p1223e-check.sh:PHONE:1 p1223e-check.sh:PHONE:2
 sleep-check.sh:EOF:1
-h234-diag.sh:EOS:1 h234-diag.sh:EOS:2 h234-diag.sh:EOS:3"
+h234-diag.sh:EOS:1 h234-diag.sh:EOS:2 h234-diag.sh:EOS:3 h234-diag.sh:EOS:4
+h234-diag.sh:EOS:5"
 lint32() {
 	lint32_awk '' 0 "$@"
 }

@@ -230,7 +230,7 @@ counter-case that stays UNCOVERED).
 
 Every `service` with `user root` in `mainline/android/**/*.rc` (checked by
 a throwaway script over the rc files and the `file_contexts` under
-`sepolicy/`, each row confirmed by grep, backlog 901, #231 item 890a). All 7
+`sepolicy/`, each row confirmed by grep, backlog 901, #231 item 890a). All 8
 product services get a domain from the exec label (`init_daemon_domain`), so
 none runs in `init` or `vendor_init`.
 
@@ -238,6 +238,8 @@ none runs in `init` or `vendor_init`.
 |---|---|---|---|---|
 | doha-audio-init | /vendor/bin/doha-audio-init | none | doha_audio_init_exec | doha_audio_init.te |
 | vendor.doha_camera | /vendor/bin/doha-camera | none | doha_camera_exec | doha_camera.te |
+| vendor.doha_fingerprint (#130) | /vendor/bin/doha-fingerprint | none | doha_fingerprint_exec | doha_fingerprint.te |
+| vendor.doha_firmware, vendor.doha_fw_late (#1091) | /vendor/bin/doha-firmware | none | doha_firmware_exec | doha_firmware.te |
 | doha_rtc | /vendor/bin/doha_rtc.sh | none | doha_rtc_exec | doha_helpers.te |
 | doha_usb_bind | /vendor/bin/doha_usb_bind.sh | none | doha_usb_bind_exec | doha_helpers.te |
 | vendor.doha_rmtfs_prep | /vendor/bin/doha-rmtfs-prep | none | doha_rmtfs_prep_exec | doha_modem.te |

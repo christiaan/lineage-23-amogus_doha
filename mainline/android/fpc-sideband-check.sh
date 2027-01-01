@@ -1,5 +1,5 @@
 #!/bin/bash
-# FPC1020 sideband driver check for draft kernel patch 0252 (doha_android#130,
+# FPC1020 sideband driver check for kernel patch 0252 (doha_android#130,
 # backlog item 1048). Written at the desk, NOT yet run on the phone: it is
 # meant for the first image that carries 0252 (p1231). Drives only the test
 # unit (doha_guard). Reads sysfs, procfs, debugfs (if already mounted), dmesg

@@ -1,0 +1,554 @@
+From 9bbba7de2564ebb603c04caf0498af4c96491569 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 19:29:54 +0000
+Subject: [PATCH 299/300] wifi: ath10k: snoc: leave the hardware alone once the
+ modem goes down
+
+The copy engine registers of WCN3990 are in a part of the SoC that the
+modem firmware runs. The driver stops using them when the WLFW QMI
+service disappears (CRASH_FLUSH), but that message comes after the modem
+has taken the WLAN hardware down, and it is handled after an SCM call and
+a crash dump. Until then, the interrupt handler, the NAPI thread and
+everything that sends a WMI command or a frame still access registers
+that may no longer answer.
+
+On SC7180 that is an external abort, see commit 170c75d43a77 ("wifi:
+ath10k: Don't touch the CE interrupt registers after power up"). A Moto
+G8 Plus (SM6125) hung instead. At a reboot, rmtfs stopped the modem while
+wpa_supplicant was disconnecting. About 0.2 s later, some 50 ms after the
+modem's QRTR goodbye, one CPU stopped for good, and SPI DMA and the ADSP
+stopped answering within the next half second. Another hang had the same
+signature: the modem had crashed and ath10k was unbound 0.3 s later. That
+the dead CPU was in one of these accesses is an inference from the order
+of events and from this code; no log names the access.
+
+The modem's SSR notifier is called before the modem is asked to shut
+down, so stop there:
+
+- disable the CE interrupts. They are level triggered, and the handler
+  masks them with a register write, so they can't stay on without
+  register access;
+- make ath10k_snoc_read32() and ath10k_snoc_write32() do nothing while
+  FW_DOWN is set, and wait for accesses in progress with
+  synchronize_rcu(). All register accesses go through these two;
+- set CRASH_FLUSH at once and end all waits for the firmware, like
+  ath10k_core_restart() does. A WMI command that times out instead would
+  start a recovery that can't succeed, and then the next modem restart
+  gets none;
+- if the modem is still alive, turn the WLAN firmware off (QMI mode OFF),
+  so that it does no more DMA. Wait 3 s at most, as the modem stop waits
+  for this.
+
+ath10k_stop() can run at the same time, as in the hang above. It used to
+decide by CRASH_FLUSH and RECOVERY whether to send OFF. With the notifier
+setting these, each side could leave it to the other. So remember in
+WLAN_ON, under a mutex, whether the firmware is on: one side sends OFF,
+the other waits. hif_stop() does that before it frees the RX and TX
+buffers, since without register access the firmware wasn't suspended.
+
+ath10k_start() can run at the same time too. ath10k_core_start() clears
+CRASH_FLUSH, so hif_start() sets it again and fails if FW_DOWN is set.
+RECOVERY isn't cleared either then.
+
+The next FW_READY_IND clears FW_DOWN, and the restart turns the
+interrupts on again. This covers a reboot, a stop through sysfs and a
+modem restart. The vendor's 4.14 driver (icnss) also marks the firmware
+as down in this notifier.
+
+Not covered: accesses between a modem crash and its notifier, and a
+FW_READY_IND that is still queued when the modem goes down again. If the
+WLAN firmware is silent and a normal power-up or power-down is already
+waiting for it, the modem stop waits for that too (30 s per request).
+
+Compile-tested only.
+
+Forgejo: christiaan/doha_android#998
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/net/wireless/ath/ath10k/core.c |  33 +++--
+ drivers/net/wireless/ath/ath10k/core.h |   1 +
+ drivers/net/wireless/ath/ath10k/qmi.c  |  15 ++-
+ drivers/net/wireless/ath/ath10k/qmi.h  |   2 +-
+ drivers/net/wireless/ath/ath10k/snoc.c | 173 +++++++++++++++++++++----
+ drivers/net/wireless/ath/ath10k/snoc.h |   5 +
+ 6 files changed, 183 insertions(+), 46 deletions(-)
+
+diff --git a/drivers/net/wireless/ath/ath10k/core.c b/drivers/net/wireless/ath/ath10k/core.c
+index 4785c31af..a452408df 100644
+--- a/drivers/net/wireless/ath/ath10k/core.c
++++ b/drivers/net/wireless/ath/ath10k/core.c
+@@ -2565,6 +2565,26 @@ void ath10k_core_napi_sync_disable(struct ath10k *ar)
+ }
+ EXPORT_SYMBOL(ath10k_core_napi_sync_disable);
+ 
++/* The firmware won't answer any more: end the waits for it. Set CRASH_FLUSH
++ * first, so that they return and no new ones start.
++ */
++void ath10k_core_wake_waiters(struct ath10k *ar)
++{
++	complete(&ar->scan.started);
++	complete(&ar->scan.completed);
++	complete(&ar->scan.on_channel);
++	complete(&ar->offchan_tx_completed);
++	complete(&ar->install_key_done);
++	complete(&ar->vdev_setup_done);
++	complete(&ar->vdev_delete_done);
++	complete(&ar->thermal.wmi_sync);
++	complete(&ar->bss_survey_done);
++	wake_up(&ar->htt.empty_tx_wq);
++	wake_up(&ar->wmi.tx_credits_wq);
++	wake_up(&ar->peer_mapping_wq);
++}
++EXPORT_SYMBOL(ath10k_core_wake_waiters);
++
+ static void ath10k_core_restart(struct work_struct *work)
+ {
+ 	struct ath10k *ar = container_of(work, struct ath10k, restart_work);
+@@ -2581,18 +2601,7 @@ static void ath10k_core_restart(struct work_struct *work)
+ 
+ 	ieee80211_stop_queues(ar->hw);
+ 	ath10k_drain_tx(ar);
+-	complete(&ar->scan.started);
+-	complete(&ar->scan.completed);
+-	complete(&ar->scan.on_channel);
+-	complete(&ar->offchan_tx_completed);
+-	complete(&ar->install_key_done);
+-	complete(&ar->vdev_setup_done);
+-	complete(&ar->vdev_delete_done);
+-	complete(&ar->thermal.wmi_sync);
+-	complete(&ar->bss_survey_done);
+-	wake_up(&ar->htt.empty_tx_wq);
+-	wake_up(&ar->wmi.tx_credits_wq);
+-	wake_up(&ar->peer_mapping_wq);
++	ath10k_core_wake_waiters(ar);
+ 
+ 	/* TODO: We can have one instance of cancelling coverage_class_work by
+ 	 * moving it to ath10k_halt(), so that both stop() and restart() would
+diff --git a/drivers/net/wireless/ath/ath10k/core.h b/drivers/net/wireless/ath/ath10k/core.h
+index 255f18df2..8e47b9df5 100644
+--- a/drivers/net/wireless/ath/ath10k/core.h
++++ b/drivers/net/wireless/ath/ath10k/core.h
+@@ -1370,6 +1370,7 @@ int ath10k_core_start(struct ath10k *ar, enum ath10k_firmware_mode mode,
+ 		      const struct ath10k_fw_components *fw_components);
+ int ath10k_wait_for_suspend(struct ath10k *ar, u32 suspend_opt);
+ void ath10k_core_stop(struct ath10k *ar);
++void ath10k_core_wake_waiters(struct ath10k *ar);
+ void ath10k_core_start_recovery(struct ath10k *ar);
+ int ath10k_core_register(struct ath10k *ar,
+ 			 const struct ath10k_bus_params *bus_params);
+diff --git a/drivers/net/wireless/ath/ath10k/qmi.c b/drivers/net/wireless/ath/ath10k/qmi.c
+index 08a64f737..3726f210c 100644
+--- a/drivers/net/wireless/ath/ath10k/qmi.c
++++ b/drivers/net/wireless/ath/ath10k/qmi.c
+@@ -24,6 +24,7 @@
+ 
+ #define ATH10K_QMI_CLIENT_ID		0x4b4e454c
+ #define ATH10K_QMI_TIMEOUT		30
++#define ATH10K_QMI_OFF_TIMEOUT		3
+ #define SMEM_IMAGE_VERSION_TABLE       469
+ #define SMEM_IMAGE_TABLE_CNSS_INDEX     13
+ #define SMEM_IMAGE_VERSION_ENTRY_SIZE	128
+@@ -378,7 +379,8 @@ static int ath10k_qmi_send_cal_report_req(struct ath10k_qmi *qmi)
+ }
+ 
+ static int
+-ath10k_qmi_mode_send_sync_msg(struct ath10k *ar, enum wlfw_driver_mode_enum_v01 mode)
++ath10k_qmi_mode_send_sync_msg(struct ath10k *ar, enum wlfw_driver_mode_enum_v01 mode,
++			      unsigned long timeout)
+ {
+ 	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
+ 	struct ath10k_qmi *qmi = ar_snoc->qmi;
+@@ -407,7 +409,7 @@ ath10k_qmi_mode_send_sync_msg(struct ath10k *ar, enum wlfw_driver_mode_enum_v01
+ 		goto out;
+ 	}
+ 
+-	ret = qmi_txn_wait(&txn, ATH10K_QMI_TIMEOUT * HZ);
++	ret = qmi_txn_wait(&txn, timeout);
+ 	if (ret < 0)
+ 		goto out;
+ 
+@@ -528,7 +530,7 @@ int ath10k_qmi_wlan_enable(struct ath10k *ar,
+ 		return ret;
+ 	}
+ 
+-	ret = ath10k_qmi_mode_send_sync_msg(ar, mode);
++	ret = ath10k_qmi_mode_send_sync_msg(ar, mode, ATH10K_QMI_TIMEOUT * HZ);
+ 	if (ret) {
+ 		ath10k_err(ar, "failed to send qmi mode: %d\n", ret);
+ 		return ret;
+@@ -537,9 +539,12 @@ int ath10k_qmi_wlan_enable(struct ath10k *ar,
+ 	return 0;
+ }
+ 
+-int ath10k_qmi_wlan_disable(struct ath10k *ar)
++/* short_wait: the modem is stopping and waits for us */
++int ath10k_qmi_wlan_disable(struct ath10k *ar, bool short_wait)
+ {
+-	return ath10k_qmi_mode_send_sync_msg(ar, QMI_WLFW_OFF_V01);
++	return ath10k_qmi_mode_send_sync_msg(ar, QMI_WLFW_OFF_V01,
++					     (short_wait ? ATH10K_QMI_OFF_TIMEOUT :
++					      ATH10K_QMI_TIMEOUT) * HZ);
+ }
+ 
+ static void ath10k_qmi_add_wlan_ver_smem(struct ath10k *ar, const char *fw_build_id)
+diff --git a/drivers/net/wireless/ath/ath10k/qmi.h b/drivers/net/wireless/ath/ath10k/qmi.h
+index 0816eb4e4..0705bf14f 100644
+--- a/drivers/net/wireless/ath/ath10k/qmi.h
++++ b/drivers/net/wireless/ath/ath10k/qmi.h
+@@ -115,7 +115,7 @@ int ath10k_qmi_wlan_enable(struct ath10k *ar,
+ 			   struct ath10k_qmi_wlan_enable_cfg *config,
+ 			   enum wlfw_driver_mode_enum_v01 mode,
+ 			   const char *version);
+-int ath10k_qmi_wlan_disable(struct ath10k *ar);
++int ath10k_qmi_wlan_disable(struct ath10k *ar, bool short_wait);
+ int ath10k_qmi_init(struct ath10k *ar, u32 msa_size);
+ int ath10k_qmi_deinit(struct ath10k *ar);
+ int ath10k_qmi_set_fw_log_mode(struct ath10k *ar, u8 fw_log_mode);
+diff --git a/drivers/net/wireless/ath/ath10k/snoc.c b/drivers/net/wireless/ath/ath10k/snoc.c
+index 561aabf86..915d997a4 100644
+--- a/drivers/net/wireless/ath/ath10k/snoc.c
++++ b/drivers/net/wireless/ath/ath10k/snoc.c
+@@ -476,21 +476,34 @@ static struct ce_service_to_pipe target_service_to_ce_map_wlan[] = {
+ 	},
+ };
+ 
++/*
++ * The registers are in the WLAN subsystem, which the modem powers. With the
++ * modem down, an access is an external abort on some SoCs (SC7180). On SM6125
++ * it seems to never finish: the CPU hangs, and other devices' DMA with it. So
++ * leave them alone while the firmware is down. ath10k_snoc_fw_down() waits
++ * for the accesses that didn't see the flag.
++ */
+ static void ath10k_snoc_write32(struct ath10k *ar, u32 offset, u32 value)
+ {
+ 	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
+ 
++	guard(rcu)();
++	if (test_bit(ATH10K_SNOC_FLAG_FW_DOWN, &ar_snoc->flags))
++		return;
++
+ 	iowrite32(value, ar_snoc->mem + offset);
+ }
+ 
+ static u32 ath10k_snoc_read32(struct ath10k *ar, u32 offset)
+ {
+ 	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
+-	u32 val;
+ 
+-	val = ioread32(ar_snoc->mem + offset);
++	/* All ones, like a dead PCI device: ce.c checks for it */
++	guard(rcu)();
++	if (test_bit(ATH10K_SNOC_FLAG_FW_DOWN, &ar_snoc->flags))
++		return 0xffffffff;
+ 
+-	return val;
++	return ioread32(ar_snoc->mem + offset);
+ }
+ 
+ static int __ath10k_snoc_rx_post_buf(struct ath10k_snoc_pipe *pipe)
+@@ -832,11 +845,13 @@ static void ath10k_snoc_hif_get_default_pipe(struct ath10k *ar,
+ 						 ul_pipe, dl_pipe);
+ }
+ 
+-static inline void ath10k_snoc_irq_disable(struct ath10k *ar)
++static void __ath10k_snoc_irq_disable(struct ath10k *ar)
+ {
+ 	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
+ 	int id;
+ 
++	lockdep_assert_held(&ar_snoc->ce_irq_mutex);
++
+ 	if (!test_and_clear_bit(ATH10K_SNOC_FLAG_CE_IRQS_ON, &ar_snoc->flags))
+ 		return;
+ 
+@@ -844,11 +859,25 @@ static inline void ath10k_snoc_irq_disable(struct ath10k *ar)
+ 		disable_irq(ar_snoc->ce_irqs[id].irq_line);
+ }
+ 
++static inline void ath10k_snoc_irq_disable(struct ath10k *ar)
++{
++	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
++
++	guard(mutex)(&ar_snoc->ce_irq_mutex);
++	__ath10k_snoc_irq_disable(ar);
++}
++
+ static inline void ath10k_snoc_irq_enable(struct ath10k *ar)
+ {
+ 	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
+ 	int id;
+ 
++	guard(mutex)(&ar_snoc->ce_irq_mutex);
++
++	/* The handler couldn't mask an interrupt; they are level triggered */
++	if (test_bit(ATH10K_SNOC_FLAG_FW_DOWN, &ar_snoc->flags))
++		return;
++
+ 	if (test_and_set_bit(ATH10K_SNOC_FLAG_CE_IRQS_ON, &ar_snoc->flags))
+ 		return;
+ 
+@@ -931,12 +960,50 @@ static void ath10k_snoc_buffer_cleanup(struct ath10k *ar)
+ 	}
+ }
+ 
++/*
++ * Turn the WLAN firmware off, if it is on. When this returns, it is off or
++ * didn't answer. ath10k_stop() and the modem notifier can get here at the
++ * same time: one sends the request, the other waits for it.
++ */
++static void ath10k_snoc_wlan_disable(struct ath10k *ar)
++{
++	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
++	bool fw_down;
++	int ret;
++
++	guard(mutex)(&ar_snoc->wlan_mutex);
++
++	if (!test_and_clear_bit(ATH10K_SNOC_FLAG_WLAN_ON, &ar_snoc->flags))
++		return;
++
++	/* Down, and not because the modem was asked to stop: it crashed */
++	fw_down = test_bit(ATH10K_SNOC_FLAG_FW_DOWN, &ar_snoc->flags);
++	if (fw_down &&
++	    !test_bit(ATH10K_SNOC_FLAG_MODEM_STOPPED, &ar_snoc->flags))
++		return;
++
++	ret = ath10k_qmi_wlan_disable(ar, fw_down);
++	if (fw_down)
++		ath10k_info(ar, "modem stopping, turned the WLAN firmware off: %d\n",
++			    ret);
++}
++
+ static void ath10k_snoc_hif_stop(struct ath10k *ar)
+ {
++	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
++
+ 	if (!test_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags))
+ 		ath10k_snoc_irq_disable(ar);
+ 
+ 	ath10k_core_napi_sync_disable(ar);
++
++	/*
++	 * ath10k_core_stop() couldn't suspend the firmware without register
++	 * access. Turn it off before its buffers go.
++	 */
++	if (test_bit(ATH10K_SNOC_FLAG_FW_DOWN, &ar_snoc->flags))
++		ath10k_snoc_wlan_disable(ar);
++
+ 	ath10k_snoc_buffer_cleanup(ar);
+ 	ath10k_dbg(ar, ATH10K_DBG_BOOT, "boot hif stop\n");
+ }
+@@ -945,20 +1012,34 @@ static int ath10k_snoc_hif_start(struct ath10k *ar)
+ {
+ 	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
+ 
++	/*
++	 * If the modem went down after hif_power_up(), ath10k_core_start() may
++	 * have cleared CRASH_FLUSH after ath10k_snoc_fw_down() set it.
++	 */
++	scoped_guard(mutex, &ar_snoc->ce_irq_mutex) {
++		if (test_bit(ATH10K_SNOC_FLAG_FW_DOWN, &ar_snoc->flags)) {
++			set_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags);
++			return -ESHUTDOWN;
++		}
++	}
++
+ 	bitmap_clear(ar_snoc->pending_ce_irqs, 0, CE_COUNT_MAX);
+ 
+ 	netif_threaded_enable(ar->napi_dev);
+ 	ath10k_core_napi_enable(ar);
+ 	/*
+-	 * IRQs are left enabled when we restart due to a firmware crash;
+-	 * the enable is a no-op then. Don't key it on the RECOVERY flag:
++	 * IRQs are left enabled when the driver restarts while the firmware
++	 * runs; the enable is a no-op then. Don't key it on the RECOVERY flag:
+ 	 * that stays set when the firmware restarted while the device was
+ 	 * off, and hif_stop() had disabled the IRQs.
+ 	 */
+ 	ath10k_snoc_irq_enable(ar);
+ 	ath10k_snoc_rx_post(ar);
+ 
+-	clear_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags);
++	scoped_guard(mutex, &ar_snoc->ce_irq_mutex) {
++		if (!test_bit(ATH10K_SNOC_FLAG_FW_DOWN, &ar_snoc->flags))
++			clear_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags);
++	}
+ 
+ 	ath10k_dbg(ar, ATH10K_DBG_BOOT, "boot hif start\n");
+ 
+@@ -984,10 +1065,12 @@ static int ath10k_snoc_init_pipes(struct ath10k *ar)
+ static int ath10k_snoc_wlan_enable(struct ath10k *ar,
+ 				   enum ath10k_firmware_mode fw_mode)
+ {
++	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
+ 	struct ath10k_tgt_pipe_cfg tgt_cfg[CE_COUNT_MAX];
+ 	struct ath10k_qmi_wlan_enable_cfg cfg;
+ 	enum wlfw_driver_mode_enum_v01 mode;
+ 	int pipe_num;
++	int ret;
+ 
+ 	for (pipe_num = 0; pipe_num < CE_COUNT_MAX; pipe_num++) {
+ 		tgt_cfg[pipe_num].pipe_num =
+@@ -1027,8 +1110,17 @@ static int ath10k_snoc_wlan_enable(struct ath10k *ar,
+ 		return -EINVAL;
+ 	}
+ 
+-	return ath10k_qmi_wlan_enable(ar, &cfg, mode,
+-				       NULL);
++	guard(mutex)(&ar_snoc->wlan_mutex);
++
++	/* If it goes down after this, ath10k_snoc_fw_down() waits for us */
++	if (test_bit(ATH10K_SNOC_FLAG_FW_DOWN, &ar_snoc->flags))
++		return -ESHUTDOWN;
++
++	ret = ath10k_qmi_wlan_enable(ar, &cfg, mode, NULL);
++	if (!ret)
++		set_bit(ATH10K_SNOC_FLAG_WLAN_ON, &ar_snoc->flags);
++
++	return ret;
+ }
+ 
+ static int ath10k_hw_power_on(struct ath10k *ar)
+@@ -1078,21 +1170,6 @@ static int ath10k_hw_power_off(struct ath10k *ar)
+ 	return ret_vreg ? : ret_seq;
+ }
+ 
+-static void ath10k_snoc_wlan_disable(struct ath10k *ar)
+-{
+-	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
+-
+-	/* If both ATH10K_FLAG_CRASH_FLUSH and ATH10K_SNOC_FLAG_RECOVERY
+-	 * flags are not set, it means that the driver has restarted
+-	 * due to a crash inject via debugfs. In this case, the driver
+-	 * needs to restart the firmware and hence send qmi wlan disable,
+-	 * during the driver restart sequence.
+-	 */
+-	if (!test_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags) ||
+-	    !test_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags))
+-		ath10k_qmi_wlan_disable(ar);
+-}
+-
+ static void ath10k_snoc_hif_power_down(struct ath10k *ar)
+ {
+ 	ath10k_dbg(ar, ATH10K_DBG_BOOT, "boot hif power down\n");
+@@ -1444,6 +1521,34 @@ static void ath10k_snoc_quirks_init(struct ath10k *ar)
+ 		set_bit(ATH10K_SNOC_FLAG_SKIP_HOST_CAP_QUIRK, &ar_snoc->flags);
+ }
+ 
++/*
++ * The WLAN firmware is down, or about to go down (fw_alive): stop using its
++ * hardware. When this returns, no register access is in progress and none
++ * will start until the next FW_READY_IND clears FW_DOWN.
++ */
++static void ath10k_snoc_fw_down(struct ath10k *ar, bool fw_alive)
++{
++	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
++
++	scoped_guard(mutex, &ar_snoc->ce_irq_mutex) {
++		/* First: with FW_DOWN set the handler can't mask them */
++		__ath10k_snoc_irq_disable(ar);
++		set_bit(ATH10K_SNOC_FLAG_FW_DOWN, &ar_snoc->flags);
++		set_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags);
++		set_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags);
++	}
++
++	/* Pairs with the RCU sections in ath10k_snoc_read32() and write32() */
++	synchronize_rcu();
++
++	/* Those who wait for the firmware needn't wait for their timeout */
++	ath10k_core_wake_waiters(ar);
++
++	/* Stop the firmware's DMA; ath10k_snoc_hif_stop() waits for this */
++	if (fw_alive)
++		ath10k_snoc_wlan_disable(ar);
++}
++
+ int ath10k_snoc_fw_indication(struct ath10k *ar, u64 type)
+ {
+ 	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
+@@ -1467,6 +1572,8 @@ int ath10k_snoc_fw_indication(struct ath10k *ar, u64 type)
+ 		 * the smp_rmb() in ath10k_snoc_wait_fw_ready().
+ 		 */
+ 		smp_mb__before_atomic();
++		/* Firmware that just booted is off */
++		clear_bit(ATH10K_SNOC_FLAG_WLAN_ON, &ar_snoc->flags);
+ 		clear_bit(ATH10K_SNOC_FLAG_FW_DOWN, &ar_snoc->flags);
+ 		wake_up(&ar_snoc->fw_ready_wq);
+ 
+@@ -1491,12 +1598,16 @@ int ath10k_snoc_fw_indication(struct ath10k *ar, u64 type)
+ 			mutex_lock(&ar->conf_mutex);
+ 			off = ar->state == ATH10K_STATE_OFF;
+ 			started = !off && READ_ONCE(ar_snoc->fw_up_gen) == gen;
+-			if (off) {
++			mutex_lock(&ar_snoc->ce_irq_mutex);
++			/* unless it went down again */
++			if (off && !test_bit(ATH10K_SNOC_FLAG_FW_DOWN,
++					     &ar_snoc->flags)) {
+ 				clear_bit(ATH10K_SNOC_FLAG_RECOVERY,
+ 					  &ar_snoc->flags);
+ 				clear_bit(ATH10K_FLAG_CRASH_FLUSH,
+ 					  &ar->dev_flags);
+ 			}
++			mutex_unlock(&ar_snoc->ce_irq_mutex);
+ 			mutex_unlock(&ar->conf_mutex);
+ 
+ 			if (off) {
+@@ -1523,9 +1634,7 @@ int ath10k_snoc_fw_indication(struct ath10k *ar, u64 type)
+ 		set_bit(ATH10K_SNOC_FLAG_REGISTERED, &ar_snoc->flags);
+ 		break;
+ 	case ATH10K_QMI_EVENT_FW_DOWN_IND:
+-		set_bit(ATH10K_SNOC_FLAG_FW_DOWN, &ar_snoc->flags);
+-		set_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags);
+-		set_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags);
++		ath10k_snoc_fw_down(ar, false);
+ 		break;
+ 	default:
+ 		ath10k_err(ar, "invalid fw indication: %llx\n", type);
+@@ -1663,6 +1772,12 @@ static int ath10k_snoc_modem_notify(struct notifier_block *nb, unsigned long act
+ 			   notify_data->crashed ? "crashed" : "stopping");
+ 		assign_bit(ATH10K_SNOC_FLAG_MODEM_STOPPED, &ar_snoc->flags,
+ 			   !notify_data->crashed);
++		/*
++		 * This runs before the modem is asked to shut down. Don't
++		 * wait for the WLFW service to disappear (FW_DOWN_IND): by
++		 * then the modem has already taken the WLAN subsystem down.
++		 */
++		ath10k_snoc_fw_down(ar, !notify_data->crashed);
+ 		/* a power-up waiting for FW_READY gives up */
+ 		wake_up(&ar_snoc->fw_ready_wq);
+ 		break;
+@@ -1893,6 +2008,8 @@ static int ath10k_snoc_probe(struct platform_device *pdev)
+ 	platform_set_drvdata(pdev, ar);
+ 	ar_snoc->ar = ar;
+ 	init_waitqueue_head(&ar_snoc->fw_ready_wq);
++	mutex_init(&ar_snoc->ce_irq_mutex);
++	mutex_init(&ar_snoc->wlan_mutex);
+ 	ar_snoc->ce.bus_ops = &ath10k_snoc_bus_ops;
+ 	ar->ce_priv = &ar_snoc->ce;
+ 	msa_size = drv_data->msa_size;
+diff --git a/drivers/net/wireless/ath/ath10k/snoc.h b/drivers/net/wireless/ath/ath10k/snoc.h
+index 1e4d3d2f7..fe8c7fad2 100644
+--- a/drivers/net/wireless/ath/ath10k/snoc.h
++++ b/drivers/net/wireless/ath/ath10k/snoc.h
+@@ -53,6 +53,7 @@ enum ath10k_snoc_flags {
+ 	ATH10K_SNOC_FLAG_RECOVERY,
+ 	ATH10K_SNOC_FLAG_CE_IRQS_ON,
+ 	ATH10K_SNOC_FLAG_FW_DOWN,
++	ATH10K_SNOC_FLAG_WLAN_ON,
+ 	ATH10K_SNOC_FLAG_8BIT_HOST_CAP_QUIRK,
+ 	ATH10K_SNOC_FLAG_SKIP_HOST_CAP_QUIRK,
+ };
+@@ -89,6 +90,10 @@ struct ath10k_snoc {
+ 	void *notifier;
+ 	unsigned long flags;
+ 	wait_queue_head_t fw_ready_wq;
++	/* CE_IRQS_ON and the state of the CE IRQs; setting FW_DOWN */
++	struct mutex ce_irq_mutex;
++	/* WLAN_ON and the QMI requests that turn the WLAN firmware on and off */
++	struct mutex wlan_mutex;
+ 	/* bumped at each FW_READY_IND */
+ 	u32 fw_ready_gen;
+ 	/* fw_ready_gen the last successful hif_power_up() ran against */
+-- 
+2.53.0
+

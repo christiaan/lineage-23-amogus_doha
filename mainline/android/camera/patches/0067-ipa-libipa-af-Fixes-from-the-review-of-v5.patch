@@ -1,0 +1,68 @@
+From a1bd70a6590610ee44fb20509ded0dc7e7e631cc Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 13:52:02 +0000
+Subject: [PATCH] ipa: libipa: af: Fixes from the review of v5
+
+Petr Hodina found three bugs in v5 that its author will fix in v6:
+
+- The difference of two variances was cut to 32 bits. The software ISP's
+  variance is not normalized and can be larger, which hides a lost focus.
+- The end of the fine scan was the default maximum, 1023, and not that of
+  the lens.
+- origMode was a reference to the mode it is compared with, so a change
+  from manual to automatic never started a scan.
+
+Also include the control ids once, by the public path (af.h does).
+
+Link: https://lists.libcamera.org/pipermail/libcamera-devel/2026-December/064521.html
+Link: https://lists.libcamera.org/pipermail/libcamera-devel/2026-December/064522.html
+Link: https://lists.libcamera.org/pipermail/libcamera-devel/2026-December/064523.html
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+---
+ src/ipa/libipa/af.cpp | 9 ++++-----
+ 1 file changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/src/ipa/libipa/af.cpp b/src/ipa/libipa/af.cpp
+index 537656e3..73085504 100644
+--- a/src/ipa/libipa/af.cpp
++++ b/src/ipa/libipa/af.cpp
+@@ -8,7 +8,6 @@
+ #include "af.h"
+ 
+ #include <linux/v4l2-controls.h>
+-#include "control_ids.h"
+ 
+ namespace libcamera {
+ 
+@@ -119,7 +118,7 @@ void AfAlgorithmBase::afCoarseScan(af::ActiveState &state)
+ 		state.focus = focus_;
+ 		previousVariance_ = 0;
+ 		maxStep_ = std::clamp(bestFocus + kCoarseSearchStep,
+-				      0U, kMaxFocusSteps);
++				      0U, initMaxStep_);
+ 		LOG(Af, Debug) << "Setting fine focus range to: " << focus_ << ".." << maxStep_;
+ 	}
+ }
+@@ -283,8 +282,8 @@ double AfAlgorithmBase::afOutOfFocusTolerance() const
+  */
+ bool AfAlgorithmBase::afIsOutOfFocus(af::ActiveState &state)
+ {
+-	const uint32_t diff_var = std::abs(currentVariance_ -
+-					   state.maxVariance);
++	const double diff_var = std::abs(currentVariance_ -
++					 state.maxVariance);
+ 	const double var_ratio = diff_var / state.maxVariance;
+ 
+ 	LOG(Af, Debug) << "Variance change rate: "
+@@ -377,7 +376,7 @@ void AfAlgorithmBase::queueRequest(af::ActiveState &state, const ControlList &co
+ 	if (state.mode == af::AfMode::None)
+ 		return;
+ 
+-	const auto &origMode = state.mode;
++	const af::AfMode origMode = state.mode;
+ 
+ 	const auto &afMode = controls.get(controls::AfMode);
+ 	if (afMode)
+-- 
+2.53.0
+

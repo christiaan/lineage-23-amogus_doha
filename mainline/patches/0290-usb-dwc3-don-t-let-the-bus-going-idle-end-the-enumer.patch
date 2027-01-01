@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 13:19:12 +0000
+Subject: [PATCH] usb: dwc3: don't let the bus going idle end the enumeration
+ grace
+
+"usb: dwc3: keep the system awake while a host uses the device link" gives
+a host 5 s to enumerate after a pullup change, the role switch and a system
+resume. In practice that time was cut off right away: between the pullup and
+the host's first bus reset the bus is idle (the host debounces the attach for
+at least 100 ms), the controller reports that as a suspend event, and
+dwc3_link_relax() there ends a running grace period as well. Android then
+suspends in the middle of the enumeration, and the host is left with a device
+that doesn't answer. Saved wakeup_sources of the Moto G8 Plus (SM6125) agree:
+in every one of them dwc3-link has as many events as activations, i.e. the
+bus reset never came while a grace period was still active.
+
+So far that was hidden on test builds, which keep the screen on with the
+cable in. Without that, three more cases matter:
+
+- The idle time between the attempts of a host that has trouble
+  enumerating released the source at once too.
+- When userspace takes the pullup off to switch gadget functions (or adbd
+  restarts), the source was released at once. If the screen is off, the
+  system may then suspend before the gadget is bound again, and USB is gone
+  until something else wakes the phone.
+- A bus reset or SetAddress that is handled while the controller halts for a
+  pullup-off took the source again, with nothing left to release it until the
+  cable is pulled.
+
+Also, a pullup-on with the pullup already on (e.g. "connect" written to
+soft_connect twice) dropped the source under a host that was using the link
+and wouldn't reset it again.
+
+Release the source at once only when the configured link goes idle, i.e. when
+the host suspends the port or the cable is pulled. If the link isn't
+configured yet, or when the pullup goes off, let go of it after the grace
+period instead, and leave a grace period that already runs alone. Do that
+again after the controller halted, for the events handled meanwhile. A role
+change away from device, which is what an unplug ends in, still releases it
+at once, so on battery nothing changes. A charger never takes the source; the
+grace period after the attach now runs its full 5 s there.
+
+Not tested on hardware yet.
+
+Forgejo: christiaan/doha_android#1043
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/usb/dwc3/core.h   | 23 ++++++++++++++++++++---
+ drivers/usb/dwc3/gadget.c | 34 +++++++++++++++++++++++++++++-----
+ 2 files changed, 49 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/usb/dwc3/core.h b/drivers/usb/dwc3/core.h
+index 9a85c4536..c997654c0 100644
+--- a/drivers/usb/dwc3/core.h
++++ b/drivers/usb/dwc3/core.h
+@@ -1685,9 +1685,11 @@ void dwc3_enable_susphy(struct dwc3 *dwc, bool enable);
+  * resume. If userspace suspends again right away, the host never gets
+  * the time to do that and the link is lost for good while the cable
+  * stays in. Held from bus reset or SetAddress (or from the role switch
+- * to device, if the host addressed the link before it) until disconnect, bus suspend (the
+- * host suspended the port or the cable was pulled) or a role change away
+- * from device. Callers hold dwc->lock.
++ * to device, if the host addressed the link before it) until disconnect,
++ * suspend of the configured link (the host suspended the port or the cable
++ * was pulled) or a role change away from device. If the link goes idle before
++ * that, or the pullup goes off, it is let go of after
++ * DWC3_LINK_WAKE_GRACE_MS. Callers hold dwc->lock.
+  */
+ #define DWC3_LINK_WAKE_GRACE_MS	5000
+ 
+@@ -1711,6 +1713,21 @@ static inline void dwc3_link_relax(struct dwc3 *dwc)
+ 	dwc->link_host_seen = false;
+ }
+ 
++/*
++ * The host stopped using the link for now, but is likely to enumerate the
++ * device (again) soon: let go of a held wakeup source after
++ * DWC3_LINK_WAKE_GRACE_MS instead of at once. Doesn't touch a grace period
++ * that is already running, and doesn't start one if the source isn't held.
++ */
++static inline void dwc3_link_relax_grace(struct dwc3 *dwc)
++{
++	dwc->link_host_seen = false;
++	if (!dwc->link_ws || !dwc->link_ws_held)
++		return;
++	dwc->link_ws_held = false;
++	__pm_wakeup_event(dwc->link_ws, DWC3_LINK_WAKE_GRACE_MS);
++}
++
+ /*
+  * Give a host DWC3_LINK_WAKE_GRACE_MS to (re)enumerate the device, e.g.
+  * after the cable was plugged in or the system resumed with it in.
+diff --git a/drivers/usb/dwc3/gadget.c b/drivers/usb/dwc3/gadget.c
+index 749374c46..bad92e110 100644
+--- a/drivers/usb/dwc3/gadget.c
++++ b/drivers/usb/dwc3/gadget.c
+@@ -2860,12 +2860,17 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
+ 
+ 	/*
+ 	 * A pullup change (e.g. userspace rebinding the gadget) means the
+-	 * host has to enumerate again; give it the time to.
++	 * host has to enumerate again; give it the time to. Off counts too:
++	 * if a host was using the link, userspace is probably switching
++	 * functions, and a suspend before it gets to bind the gadget again
++	 * would lose USB. On with the pullup already on leaves a held wakeup
++	 * source alone, as the host isn't going to enumerate then.
+ 	 */
+ 	spin_lock_irqsave(&dwc->lock, flags);
+-	dwc3_link_relax(dwc);
+ 	if (is_on)
+ 		dwc3_link_wake_grace(dwc);
++	else
++		dwc3_link_relax_grace(dwc);
+ 	spin_unlock_irqrestore(&dwc->lock, flags);
+ 
+ 	/*
+@@ -2901,10 +2906,19 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
+ 
+ 	/* Serialize against dwc3_err_recovery_work() */
+ 	mutex_lock(&dwc->connect_mutex);
+-	if (!is_on)
++	if (!is_on) {
+ 		ret = dwc3_gadget_soft_disconnect(dwc);
+-	else
++		/*
++		 * A bus reset or SetAddress handled while the controller was
++		 * halting took the wakeup source again, and no later event
++		 * would release it.
++		 */
++		spin_lock_irqsave(&dwc->lock, flags);
++		dwc3_link_relax_grace(dwc);
++		spin_unlock_irqrestore(&dwc->lock, flags);
++	} else {
+ 		ret = dwc3_gadget_soft_connect(dwc);
++	}
+ 	mutex_unlock(&dwc->connect_mutex);
+ 
+ 	pm_runtime_put(dwc->dev);
+@@ -4612,7 +4626,17 @@ static void dwc3_gadget_suspend_interrupt(struct dwc3 *dwc,
+ 
+ 	if (!dwc->suspended && next == DWC3_LINK_STATE_U3) {
+ 		dwc->suspended = true;
+-		dwc3_link_relax(dwc);
++		/*
++		 * Only a configured link going idle is a host that suspends
++		 * the port (or a pulled cable). Before that the bus is also
++		 * idle between the pullup and the host's first reset, and
++		 * between the attempts of a host that has trouble
++		 * enumerating: don't cut the grace period short there.
++		 */
++		if (dwc->gadget->state == USB_STATE_CONFIGURED)
++			dwc3_link_relax(dwc);
++		else
++			dwc3_link_relax_grace(dwc);
+ 		dwc3_suspend_gadget(dwc);
+ 	}
+ 
+-- 
+2.53.0
+

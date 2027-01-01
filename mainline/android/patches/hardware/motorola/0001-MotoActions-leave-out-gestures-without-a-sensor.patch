@@ -1,0 +1,89 @@
+MotoActions: leave out gestures without a sensor (doha_android#1093)
+
+Mainline's sensors HAL has no Motorola sensor types, only the standard ones.
+The app then still offers the gestures, and keeps the (wake-up) proximity
+sensor on all the time for the chop gesture, which is on by default and can
+never fire. Nothing changes on a phone that has the sensors.
+
+diff --git a/MotoActions/src/org/lineageos/settings/device/ActionsPreferenceFragment.java b/MotoActions/src/org/lineageos/settings/device/ActionsPreferenceFragment.java
+index ea83bb16..09d41b60 100644
+--- a/MotoActions/src/org/lineageos/settings/device/ActionsPreferenceFragment.java
++++ b/MotoActions/src/org/lineageos/settings/device/ActionsPreferenceFragment.java
+@@ -29,15 +29,28 @@ public class ActionsPreferenceFragment extends PreferenceFragment {
+ 
+     private static final String KEY_ACTIONS_CATEGORY = "actions_key";
+     private static final String KEY_GESTURE_CAMERA_ACTION = "gesture_camera_action";
++    private static final String KEY_GESTURE_CHOP_CHOP = "gesture_chop_chop";
++    private static final String KEY_GESTURE_FLIP_TO_MUTE = "gesture_flip_to_mute";
++    private static final String KEY_GESTURE_LIFT_TO_SILENCE = "gesture_lift_to_silence";
+ 
+     @Override
+     public void onCreatePreferences(Bundle savedInstanceState, String rootKey) {
+         addPreferencesFromResource(R.xml.actions_panel);
+ 
++        PreferenceCategory category = findPreference(KEY_ACTIONS_CATEGORY);
+         if (!CameraActivationSensor.hasSensor(getContext())) {
+-            PreferenceCategory category = findPreference(KEY_ACTIONS_CATEGORY);
+             category.removePreferenceRecursively(KEY_GESTURE_CAMERA_ACTION);
+         }
++        SensorHelper sensorHelper = new SensorHelper(getContext());
++        if (sensorHelper.getChopChopSensor() == null) {
++            category.removePreferenceRecursively(KEY_GESTURE_CHOP_CHOP);
++        }
++        if (sensorHelper.getFlatDownSensor() == null || sensorHelper.getStowSensor() == null) {
++            category.removePreferenceRecursively(KEY_GESTURE_FLIP_TO_MUTE);
++        }
++        if (sensorHelper.getFlatUpSensor() == null) {
++            category.removePreferenceRecursively(KEY_GESTURE_LIFT_TO_SILENCE);
++        }
+     }
+ 
+     @Override
+diff --git a/MotoActions/src/org/lineageos/settings/device/DozePreferenceFragment.java b/MotoActions/src/org/lineageos/settings/device/DozePreferenceFragment.java
+index f18afa03..37ba573c 100644
+--- a/MotoActions/src/org/lineageos/settings/device/DozePreferenceFragment.java
++++ b/MotoActions/src/org/lineageos/settings/device/DozePreferenceFragment.java
+@@ -85,6 +85,15 @@ public class DozePreferenceFragment extends PreferenceFragment
+             PreferenceCategory ambientDisplayCategory = findPreference("ambient_display_key");
+             ambientDisplayCategory.setDependency(MotoActionsSettings.ALWAYS_ON_DISPLAY);
+         }
++
++        // Hide the gestures this phone has no sensor for
++        SensorHelper sensorHelper = new SensorHelper(getActivity());
++        boolean hasFlatUp = sensorHelper.getFlatUpSensor() != null;
++        boolean hasStow = sensorHelper.getStowSensor() != null;
++        mPickUpPreference.setVisible(hasFlatUp);
++        mHandwavePreference.setVisible(hasStow);
++        mPocketPreference.setVisible(hasStow);
++        findPreference("ambient_display_key").setVisible(hasFlatUp || hasStow);
+     }
+ 
+     @Override
+diff --git a/MotoActions/src/org/lineageos/settings/device/SensorHelper.java b/MotoActions/src/org/lineageos/settings/device/SensorHelper.java
+index a4d2a332..7922f822 100644
+--- a/MotoActions/src/org/lineageos/settings/device/SensorHelper.java
++++ b/MotoActions/src/org/lineageos/settings/device/SensorHelper.java
+@@ -90,6 +90,9 @@ public class SensorHelper {
+     }
+ 
+     public void registerListener(Sensor sensor, SensorEventListener listener) {
++        if (sensor == null) {
++            return; // this phone doesn't have it
++        }
+         if (!mSensorManager.registerListener(listener, sensor,
+                 SensorManager.SENSOR_DELAY_NORMAL, BATCH_LATENCY_IN_MS * 1000)) {
+             Log.e(TAG, "Failed to registerListener for sensor " + sensor);
+diff --git a/MotoActions/src/org/lineageos/settings/device/actions/ChopChopSensor.java b/MotoActions/src/org/lineageos/settings/device/actions/ChopChopSensor.java
+index e309905c..f8c76151 100644
+--- a/MotoActions/src/org/lineageos/settings/device/actions/ChopChopSensor.java
++++ b/MotoActions/src/org/lineageos/settings/device/actions/ChopChopSensor.java
+@@ -45,6 +45,9 @@ public class ChopChopSensor implements SensorEventListener, UpdatedStateNotifier
+ 
+     @Override
+     public synchronized void updateState() {
++        if (mSensor == null) {
++            return; // don't keep the proximity sensor on for nothing
++        }
+         if (mMotoActionsSettings.isChopChopGestureEnabled() && !mIsEnabled) {
+             Log.d(TAG, "Enabling");
+             mSensorHelper.registerListener(mSensor, this);

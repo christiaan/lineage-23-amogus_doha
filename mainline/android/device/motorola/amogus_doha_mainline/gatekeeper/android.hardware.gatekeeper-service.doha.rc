@@ -1,0 +1,10 @@
+# The Gatekeeper HAL (doha_android#130). Class, user and group as in AOSP's
+# nonsecure APEX. On every doha, whatever its fingerprint sensor: this is what
+# checks the PIN.
+# The socket is where the fingerprint HAL collects its token (0660: SELinux
+# allows only that HAL to connect).
+service vendor.gatekeeper_doha /vendor/bin/hw/android.hardware.gatekeeper-service.doha
+    class early_hal
+    user system
+    group system
+    socket tz_gk_token seqpacket+listen 0660 system system

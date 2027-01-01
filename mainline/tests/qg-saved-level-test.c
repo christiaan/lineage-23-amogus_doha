@@ -16,6 +16,10 @@
  * trailing '\n', overflow -ERANGE, junk/no digits -EINVAL, '-' for unsigned
  * -EINVAL).
  *
+ * Since patches 0292 and 0293 the driver differs from this copy (a learned
+ * capacity instead of 4000 mAh, a point a minute): pmi632-learn-test.sh runs
+ * the current functions, with a saved level across a reboot as well.
+ *
  * Build and run: tests/run-host-tests.sh
  *   gcc -std=gnu11 -Wall -Wextra -fsanitize=address,undefined
  */

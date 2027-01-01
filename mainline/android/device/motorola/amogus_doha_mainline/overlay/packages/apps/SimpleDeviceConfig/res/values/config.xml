@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- DeviceConfig flags that LineageOS's SimpleDeviceConfig sets at each boot
+     (namespace/key=value). -->
+<resources>
+    <string-array name="configs_device">
+        <!-- Software PNO: reconnect Wi-Fi with the screen off (#1031). The
+             framework wants this flag and config_wifiSwPnoEnabled, see
+             overlay-wifi. -->
+        <item>wifi/software_pno_enabled=true</item>
+    </string-array>
+</resources>

@@ -1,5 +1,14 @@
 # /vendor/firmware: loaded by the kernel, served to the modem by tqftpserv.
 type vendor_firmware_file, vendor_file_type, file_type;
+# The phone's own firmware partitions, mounted read only (fstab.doha, #1091):
+# modem on /vendor/firmware_mnt, bluetooth on /vendor/bt_firmware, dsp on
+# /vendor/dsp. The regular build's types (device/qcom/sepolicy-legacy-um); the
+# files of dsp carry theirs on the partition.
+type firmware_file, file_type, contextmount_type, vendor_file_type;
+type bt_firmware_file, file_type, contextmount_type, vendor_file_type;
+type adsprpcd_file, file_type, mlstrustedobject, vendor_file_type;
+# The kernel modules that only doha-firmware loads
+type vendor_firmware_module_file, vendor_file_type, file_type;
 
 # Vendor tools that a domain runs without leaving it.
 type vendor_iw_exec, exec_type, vendor_file_type, file_type;
@@ -47,9 +56,17 @@ type sysfs_dt_machine, fs_type, sysfs_type;
 type doha_rtc_data_file, file_type, data_file_type;
 # /data/vendor/doha_battery: the battery level across reboots (doha_battery, #302)
 type doha_battery_data_file, file_type, data_file_type;
-# the charger's cc_saved (#302), written only by doha_battery
+# the charger's cc_saved and cc_full (#302), written only by doha_battery
 type sysfs_doha_cc, fs_type, sysfs_type;
 # The deep sleep gates (#232, patches 0178/0180/0181): module parameters that
 # init writes at boot. Plain "sysfs" can't be: the platform policy has
 # neverallow init sysfs:file { open write }.
 type sysfs_doha_deepsleep, fs_type, sysfs_type;
+# Fingerprint (#130): the kernel modules, which only doha-fingerprint loads ...
+type vendor_fingerprint_module_file, vendor_file_type, file_type;
+# ... the sensor's interrupt and reset line ...
+type sysfs_fpc1020, fs_type, sysfs_type;
+# ... and /dev/socket/tz_gk_token, where the HAL gets TrustZone's token.
+type tz_gk_token_socket, file_type;
+# The GPU's clock limits and autosuspend delay (#1093), which the power HAL writes
+type sysfs_doha_gpu_perf, fs_type, sysfs_type;

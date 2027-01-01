@@ -1,0 +1,97 @@
+From ecc8103219829ce91c348cbe6f3108080928a5d0 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 31 Dec 2026 15:21:25 +0000
+Subject: [PATCH] ipa: softisp: af: Wait for the exposure that the AGC asked
+ for
+
+The first search starts when the exposure is steady. But the first frames all
+have the default exposure, so it looked steady before the first new one had any
+effect, and the first position was measured in another light than the others. In
+the dark that picture is little more than noise. With the longer exposures the
+difference got larger, and the search found nothing in light where it did before.
+
+Also compare the exposure with what the AGC wants. The first search takes about
+half a second longer.
+
+A peak halfway between two positions of the grid was just enough of a difference
+thanks to that first picture. Lower the limit from 1.2 to 1.15.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/ipa/softisp/algorithms/af.cpp      | 17 +++++++++++++----
+ src/ipa/softisp/algorithms/af.h        |  2 +-
+ src/ipa/softisp/algorithms/af_search.h |  7 +++++--
+ 3 files changed, 19 insertions(+), 7 deletions(-)
+
+diff --git a/src/ipa/softisp/algorithms/af.cpp b/src/ipa/softisp/algorithms/af.cpp
+index 236b6f9..66a24d7 100644
+--- a/src/ipa/softisp/algorithms/af.cpp
++++ b/src/ipa/softisp/algorithms/af.cpp
+@@ -279,14 +279,23 @@ Af::measure(const IPAContext &context, const IPAFrameContext &frameContext,
+ }
+ 
+ /* At the start of a session the exposure changes a lot at first */
+-bool Af::exposureSettled(const IPAFrameContext &frameContext, const SwIspStats *stats)
++bool Af::exposureSettled(const IPAContext &context,
++			 const IPAFrameContext &frameContext, const SwIspStats *stats)
+ {
+ 	if (settled_ || !stats->valid)
+ 		return settled_;
+ 
+ 	const double exposure = frameContext.sensor.exposure * frameContext.sensor.gain;
+-	const bool steady = exposure < lastExposure_ * kExposureChange &&
+-			    lastExposure_ < exposure * kExposureChange;
++	auto alike = [](double a, double b) {
++		return a < b * kExposureChange && b < a * kExposureChange;
++	};
++	/*
++	 * The first frames all have the default exposure, which looks steady.
++	 * So it must also be about what the AGC asked for.
++	 */
++	const auto &wanted = context.activeState.agc.automatic;
++	const bool steady = alike(exposure, lastExposure_) &&
++			    alike(exposure, wanted.exposure * wanted.gain);
+ 	lastExposure_ = exposure;
+ 	exposures_++;
+ 
+@@ -312,7 +321,7 @@ void Af::process(IPAContext &context,
+ 
+ 	/* The next frame may have overwritten the statistics already */
+ 	std::optional<AfSearch::Sample> sample;
+-	if (stats->frame == frame && exposureSettled(frameContext, stats) && stats->focusValid)
++	if (stats->frame == frame && exposureSettled(context, frameContext, stats) && stats->focusValid)
+ 		sample = measure(context, frameContext, stats);
+ 
+ 	search_.process(sample);
+diff --git a/src/ipa/softisp/algorithms/af.h b/src/ipa/softisp/algorithms/af.h
+index 97e9fb5..14238dd 100644
+--- a/src/ipa/softisp/algorithms/af.h
++++ b/src/ipa/softisp/algorithms/af.h
+@@ -48,7 +48,7 @@ private:
+ 	std::optional<AfSearch::Sample> measure(const IPAContext &context,
+ 						const IPAFrameContext &frameContext,
+ 						const SwIspStats *stats) const;
+-	bool exposureSettled(const IPAFrameContext &frameContext, const SwIspStats *stats);
++	bool exposureSettled(const IPAContext &context, const IPAFrameContext &frameContext, const SwIspStats *stats);
+ 	float dioptres(int32_t position) const;
+ 
+ 	AfSearch search_;
+diff --git a/src/ipa/softisp/algorithms/af_search.h b/src/ipa/softisp/algorithms/af_search.h
+index 5fde49f..c4a6ea2 100644
+--- a/src/ipa/softisp/algorithms/af_search.h
++++ b/src/ipa/softisp/algorithms/af_search.h
+@@ -69,8 +69,11 @@ private:
+ 	static constexpr int kSteps = 8;
+ 	/* Far enough past the peak if the contrast is this much lower */
+ 	static constexpr double kPastPeak = 0.9;
+-	/* Less difference than this over the scan is no peak, but noise */
+-	static constexpr double kMinimumPeak = 1.2;
++	/*
++	 * Less difference than this over the scan is no peak, but noise. A peak
++	 * halfway between two positions of the grid gives 1.19 in the simulation.
++	 */
++	static constexpr double kMinimumPeak = 1.15;
+ 	/* The end position is not as sharp as the scan promised */
+ 	static constexpr double kMissedPeak = 0.7;
+ 	/* Another scene: this much more or less contrast or light */

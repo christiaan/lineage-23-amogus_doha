@@ -8,6 +8,183 @@ with corrections listed in that section. Mainline tree: `~/android/doha-mainline
 (branch `lts`, 4.14). Paths below without a prefix are relative to the tree
 named in the heading.
 
+## Worn batteries: learning the capacity, and no restarts after Full (#302, 2026-12-30, desk, not run yet)
+
+Kernel patches 0291-0293 (branch `gauge-302`, from `p1249k`), plus
+`doha_battery.sh` and one sepolicy line. The driver object compiles with W=1
+without warnings after each patch, and the logic is host-tested
+(`mainline/tests/pmi632-learn-test.sh`). **Not run on the phone.** No charge
+limit changes: 500 mA, 4.2 V, the temperature limits and `wall_charge` (off)
+are as before.
+
+### What was wrong
+
+- The driver counted against a fixed 4000 mAh. The test unit's battery holds
+  about 2400 mAh: 1644 mAh went in between rest at 20 % and rest at 86 %, so
+  2490 mAh, and the last 14 hours asleep on battery took 497 mAh for 41 to 20 %, so
+  2370 mAh. During the charge the level stopped at 59-62 % and then
+  went to 86 % by the rest voltage. The fast drop below 45 % (2.3 %/h at
+  36 mA) is what a battery of this size does; the level itself was right there.
+- After Full the charger restarted by itself, 125 times in 21 hours. The PMIC
+  does that below a recharge threshold that our driver never set. The battery
+  rested at 4.186 to 4.201 V, so the threshold must be about 4.2 V.
+
+### What changed
+
+| Patch | Change |
+|---|---|
+| 0291 | Recharge only below 4.1 V (0.1 V under the float voltage), in the PMIC's own threshold register. Written only if the charger recharges by voltage and the value found is a plausible battery voltage; otherwise it is left alone and logged. |
+| 0292 | Voltage corrections at rest and at Full move the level by at most one point a minute; down to 15 % or less ten times as fast, so the phone doesn't switch off while it still shows a safe level. When the gauge sleeps at Full (no current reading) the count goes on; it used to stop after 30 minutes and jump to the level for the voltage. |
+| 0293 | The full capacity is learned and used instead of 4000 mAh. `charge_full` reports it; until something is learned that file gives "No data available". |
+
+**How it learns.** The charge counted between two rest voltages, at least 40
+points apart and at most 24 hours, divided by the difference in level. A rest
+voltage counts only if the one before it, 5 to 60 minutes earlier, was within
+5 mV, and at 15 to 45 °C. On battery the voltage is not used while the gauge
+gives no current, because the phone may be under load then. Each result moves the capacity half of the
+way, at most 400 mAh. Results outside 1200-5200 mAh are dropped, and the
+capacity stays within 1600-4200 mAh. The level doesn't move when the capacity
+changes.
+
+**Where it is kept.** On shutdown `doha_battery.sh` reads
+`/sys/class/power_supply/pmi632-charger/cc_full` (`<uAh> <battery id>`) into
+`/data/vendor/doha_battery/full`, and writes it back at boot. Nothing goes to
+the PMIC, `persist`, EFS or another partition. The saved level also holds the
+capacity it was counted against, and is dropped if the driver counts against
+another one after the boot.
+
+- The file is only removed when `cc_full` reads `forgotten`, after somebody wrote
+  `none` to it. `none` by itself can also mean that this boot never got the
+  value (no battery id for one boot, a failed write), and then the file stays.
+
+- After a crash, what was learned since the last shutdown is lost.
+- After a wipe of `/data` it starts again at 4000 mAh and learns again.
+- After a battery swap to the other type (SCUD or ATL) the value is refused by
+  its id. The id is only the type, so a swap to the same type isn't noticed: write
+  `none` to `cc_full`, or let it learn back, up to 400 mAh per charge.
+
+**Safety.** No function that controls the charger uses the level, the count or
+the capacity; the host test checks that in the source. A wrong capacity only
+shows a wrong level. Android still switches off at 3.2 V, not by the count.
+
+### The logs of 2026-12-29/30, old against new
+
+Level in %. "By charge" is the charge that went in, as a share of the whole
+charge. "Old" is what the phone showed. "New" is the same log through the new
+driver, for the first charge, the third and the sixth (the same charge
+again, with a simulated day of use in between).
+
+| UTC | Status | By charge | Old | New, 1st | New, 3rd | New, 6th |
+|---|---|---|---|---|---|---|
+| 07:06 | Charging | 21 | 20 | 20 | 20 | 19 |
+| 08:06 | Charging | 38 | 31 | 31 | 33 | 36 |
+| 09:06 | Charging | 56 | 42 | 42 | 47 | 54 |
+| 10:06 | Charging | 73 | 53 | 53 | 61 | 70 |
+| 11:30 | first Full | 83 | 59 | 59 | 69 | 80 |
+| 14:10 | Full | 86 | 62 | 65 | 75 | 86 |
+| 15:11 | Full | 86 | 62 | 85 | 86 | 86 |
+| 17:13 | Charging | 86 | 70 | 86 | 86 | 86 |
+| 18:38 | Full | 86 | 86 | 86 | 86 | 86 |
+| Largest error | | | 25 | 25 | 15 | 3 |
+| Largest step in a minute | | | 7 | 1 | 1 | 1 |
+
+Learned capacity after each charge: 3600, 3200, 2845, 2668, 2579, 2535 mAh.
+The old driver through the same replay stays within 1 point of the log until
+the first Full, and ends the last night at 20 %, as logged. After Full one
+sample a minute doesn't show every restart, so the new correction at 14:10
+could have come later with the old restarts. With 0291 it should start about 5 minutes
+after the first Full.
+
+### Simulated batteries
+
+Ten days of use and charging. The levels are from the last two.
+
+| Battery | Learned after 1 / 3 / 10 charges | Largest error, old | new |
+|---|---|---|---|
+| New 4000 mAh, SCUD or ATL, right id | 3979 / 3964 / 3958 | 2 | 2 |
+| New ATL, SCUD id | 3950 / 3911 / 3898 | 2 | 2 |
+| New SCUD, no or unknown id (ATL table) | 4039 / 4069 / 4078 | 3 | 3 |
+| Worn, 2370 mAh | 3600 / 2800 / 2336 | 28 | 5 |
+| Worn, 2370 mAh, no id | 3600 / 2800 / 2371 | 27 | 5 |
+| Half worn, 3200 mAh | 3600 / 3189 / 3053 | 13 | 3 |
+| Dying, 1300 mAh (held at the 1600 limit) | 3600 / 2800 / 1600 | 44 | 14 |
+| Worn, charged only from 30 to 75 % | 3600 / 2800 / 2228 | 22 | 5 |
+| Worn, charged only from 45 to 75 % | never learns: 4000 | 14 | 14 |
+| New, charged only from 45 to 75 % | never learns: 4000 | 2 | 2 |
+| New, current reading 10 % too high | 4177 / 4200 / 4200 | 6 | 3 |
+
+The test also has the gauge without a current reading: 40 minutes at Full (57 to
+85 %, one point a minute, and the capacity is learned), on battery under load
+(nothing learned), and a level that is too high with 3 % left (right within 9
+minutes at rest, 3 minutes after a deep sleep voltage). The first version of these
+patches failed all of those.
+
+### Not certain
+
+- **The recharge register is untested on this phone.** Address and scale come
+  from the 4.14 driver, which only uses it on other boards. If it does
+  nothing, the restarts stay as they are.
+- The capacity relies on the voltage table of a new battery. The low point is
+  often where that curve is flat; one result can be 10 % off. TI's gauges
+  don't use 3.737-3.800 V for that reason. We do, or most
+  charges would teach nothing.
+- The current reading was never compared with a meter. An error there changes
+  `charge_full` by the same share, but hardly the level.
+- A worn battery needs about 4 to 6 charges of 40 points or more. During the
+  first one the level is still up to 25 points low, and then climbs to the right
+  value at Full, a point a minute.
+- Someone who only ever charges in small steps never gets a learned value.
+- After a boot at which the saved level comes in late, that level now takes a
+  minute per point instead of 10 seconds.
+
+### Phone test
+
+Needs an image with 0291-0293 and the new `doha_battery.sh`. Normal PC port,
+500 mA. It takes a night; nobody has to watch it more than a normal charge.
+`B=/sys/class/power_supply/pmi632-battery`, `C=/sys/class/power_supply/pmi632-charger`.
+
+1. Use the battery down to 20-35 %, unplug, and leave the phone with the screen
+   off for 45 minutes (that gives the low point).
+2. Plug in and log once a minute until 3 hours after the first Full:
+   ```
+   adb root; adb shell 'grep . '$C'/regs' | grep -o 'rechg_[a-z]*=..'
+   while sleep 60; do adb shell "cat $B/status $B/capacity $B/voltage_now $B/charge_counter $B/charge_full 2>&1 | tr '\n' ' '; echo"; done | tee gauge.log
+   ```
+3. `adb shell dmesg | grep -E 'recharge|full capacity|coulomb'`, then reboot,
+   and after 2 minutes the same `dmesg`, `cat $B/charge_full` and
+   `dmesg | grep avc | grep -E 'doha_batt|cc_full'`.
+
+| | PASS | FAIL |
+|---|---|---|
+| Recharge threshold | `recharge below 4100000 uV (was ...)`, `rechg_hi=52 rechg_lo=48` | `left alone`, `not set` or `unreadable` |
+| After Full | at most 2 times back to `Charging` in 3 hours, never below 4.09 V while `Full` | 3 or more times, or below 4.09 V without a restart |
+| Voltage | never above 4.25 V | above 4.25 V: write `off` to `charge_control` and stop |
+| Learning | `full capacity: N uAh counted from A to B %, now ...`, with N / (B - A) x 100 between 2200 and 2700 mAh on the test unit (3600-4400 on a new battery) | no such line 1 hour after Full, or outside that |
+| Level | no step of more than 2 points between two lines (above 15 %) | a larger step |
+| Reboot | `charge_full` is the same as before, `learned before this boot` in dmesg, no `avc` line | gone, different, or an `avc` line |
+
+If only "After Full" fails, the register isn't what decides the restart: note
+the `was` value and the voltage just before a restart.
+
+### Sources
+
+- Downstream capacity learning: `~/android/doha-kernel`,
+  `drivers/power/supply/qcom/fg-alg.c` (`cap_learning_*`) and `qpnp-qg.c`
+  (starts at 10-15 %, needs 50 points, +1 / -2 % per charge, 50 to 110 % of the
+  design). Kept in SDAM there. Recharge threshold: `qpnp-smb5.c`, `smb5-reg.h`.
+- TI, conditions for a capacity (Qmax) update: two relaxed voltages, at least
+  37 % of the design capacity in between, not in the flat range
+  (<https://ti.com/document-viewer/lit/html/SLUA450A/GUID-0CD7D628-28A6-4C4B-8EC3-8A4F3E30B36D>).
+- Mainline drivers in the p1249k tree: `rk817_charger.c` keeps a full capacity in the PMIC
+  and sets the count to 100 % at Full; `ab8500_fg.c` takes `charge_full` from user
+  space; `bq27xxx` and `max17042` read what the gauge chip learned. None of these learns in
+  software.
+- The proposed PMI8998 gauge driver, which postmarketOS developers work on,
+  has no learning either
+  (<https://patchew.org/linux/20251124-pmi8998._5Ffuel._5Fgauge-v1-0-dd3791f61478@ixit.cz>).
+- `charge_full` and `charge_full_design`:
+  <https://docs.kernel.org/power/power_supply_class.html>.
+
 ## Faster charging: 1.5 A from a wall charger (#302, 2026-12-26, desk, not run yet)
 
 Kernel patches 0275 (driver), 0276 (device tree) and 0278 (driver: the OCP
@@ -162,6 +339,13 @@ With the screen on or under load it takes longer.
    test unit (SCUD) is available.
 
 ### Test plan (attended, the owner at the phone)
+
+**On hold (owner, 2026-12-29):** the owner doesn't trust the battery of the
+test unit, which was dropped hard. Don't run the steps below that charge at more
+than 500 mA on it. They are to be run later on an undamaged unit with a good battery (#237).
+Before that run, read which cell the driver finds there (`battery id ...` in the
+kernel log): a replacement battery can have another id, and an unknown one gets the
+ATL voltage table. `wall_charge` stays off by default.
 
 **Step 0, read only, on any current image.** Which result does a wall charger
 give? With the phone on the PC:
@@ -1144,7 +1328,7 @@ and when `power_supply_changed()` is sent.
 
 | healthd name | file it reads | exposed? | class | notes |
 |---|---|---|---|---|
-| BatteryFullChargePath | `charge_full` | no | (a) | the driver already divides by a fixed 4000 mAh (`charge_full_design`); downstream returns the learnt or nominal capacity (`qpnp-qg.c:2129`) |
+| BatteryFullChargePath | `charge_full` | since 0293 (2026-12-30) | (a) | the driver already divides by a fixed 4000 mAh (`charge_full_design`); downstream returns the learnt or nominal capacity (`qpnp-qg.c:2129`) |
 | BatteryCycleCountPath | `cycle_count` | no | (a) | downstream keeps 8 buckets in QG's SDAM (`qg_restore_cycle_count`); mainline never reads or writes SDAM, so no count survives |
 | batteryCapacityLevelPath | `capacity_level` | no | (a) | derivable from `capacity` and `status` (Critical/Low/Normal/High/Full), no new data |
 | batteryChargeTimeToFullNowPath | `time_to_full_now` | no | (a) | downstream gets it from QG; mainline doesn't charge today, and with no charge current there is nothing to estimate from |
@@ -2466,6 +2650,9 @@ JEITA, or any run without a temperature reading.
   trinket-doha-common-overlay,qg-batterydata-kd40-*}.dtsi`
 
 ## Level fixes 0255-0258 (#302, 2026-12-25)
+
+(2026-12-30: 0292 and 0293 change the re-anchors and the fixed 4000 mAh, see
+"Worn batteries" at the top.)
 
 Built (kernel branch `p1237k`, out dir `~/android/doha-mainline-kernel-out-p1237k`),
 not run on the phone yet. Why the level was wrong: `~/doha/mainline/logs/gauge-302-analysis.md`.

@@ -1,0 +1,124 @@
+# Fingerprint and the way to TrustZone (#130): doha-fingerprint loads the
+# drivers, tz-listenerd serves TrustZone's callbacks, the Gatekeeper HAL gets a
+# token for adding a finger, the fingerprint HAL does the rest.
+type doha_fingerprint, domain;
+type doha_fingerprint_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(doha_fingerprint)
+
+type tz_listenerd, domain;
+type tz_listenerd_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(tz_listenerd)
+
+type hal_gatekeeper_doha, domain;
+type hal_gatekeeper_doha_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(hal_gatekeeper_doha)
+hal_server_domain(hal_gatekeeper_doha, hal_gatekeeper)
+
+type hal_fingerprint_doha, domain;
+type hal_fingerprint_doha_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(hal_fingerprint_doha)
+hal_server_domain(hal_fingerprint_doha, hal_fingerprint)
+
+### Who may do what, whatever else changes (su, on test builds, aside)
+# Commands to TrustZone's trustlets
+neverallow {
+  domain
+  -tz_listenerd
+  -hal_gatekeeper_doha
+  -hal_fingerprint_doha
+  userdebug_or_eng(`-su')
+} qseecom_app_device:chr_file { open read write append ioctl map };
+# The RPMB: only what TrustZone itself has signed gets there. The PIN records
+# of both slots' Android are in it.
+neverallow {
+  domain
+  -tz_listenerd
+  userdebug_or_eng(`-su')
+} mmc_rpmb_device:chr_file { open read write append ioctl map };
+# The token for adding a finger
+neverallow {
+  domain
+  -hal_fingerprint_doha
+  userdebug_or_eng(`-su')
+} tz_gk_token_socket:sock_file { write append };
+neverallow {
+  domain
+  -hal_fingerprint_doha
+  -hal_gatekeeper_doha
+  userdebug_or_eng(`-su')
+} hal_gatekeeper_doha:unix_stream_socket connectto;
+# The handle: only the Gatekeeper HAL. (vold prepares and removes directories.)
+# hal_gatekeeper_server, as hal_gatekeeper is expanded away before the build's
+# sepolicy-analyze check and then exempts nobody.
+neverallow {
+  domain
+  -hal_gatekeeper_server
+  recovery_only(`-hal_gatekeeper')
+  -init
+  -vendor_init
+  -vold_prepare_subdirs
+  userdebug_or_eng(`-su')
+} gatekeeper_vendor_data_file:file { open read write append };
+# The modules
+neverallow { domain -doha_fingerprint } vendor_fingerprint_module_file:system module_load;
+
+### doha-fingerprint (as doha-camera)
+allow doha_fingerprint vendor_toolbox_exec:file rx_file_perms;
+# stdio_to_kmsg
+allow doha_fingerprint kmsg_debug_device:chr_file { w_file_perms getattr ioctl };
+allow doha_fingerprint vendor_fingerprint_module_file:dir r_dir_perms;
+allow doha_fingerprint vendor_fingerprint_module_file:file r_file_perms;
+allow doha_fingerprint vendor_fingerprint_module_file:system module_load;
+allow doha_fingerprint self:capability sys_module;
+allow doha_fingerprint kernel:key search;
+allow doha_fingerprint sysfs_kernel_notes:file r_file_perms;
+# Are the trustlets there? (stat only)
+allow doha_fingerprint firmware_file:dir search;
+allow doha_fingerprint firmware_file:file getattr;
+# Did the drivers come up? (stat only)
+allow doha_fingerprint qseecom_app_device:chr_file getattr;
+allow doha_fingerprint sysfs_fpc1020:dir search;
+allow doha_fingerprint sysfs_fpc1020:file getattr;
+set_prop(doha_fingerprint, vendor_doha_fp_prop)
+set_prop(vendor_init, vendor_doha_fp_prop)
+
+### tz-listenerd
+allow tz_listenerd qseecom_app_device:chr_file rw_file_perms;
+allow tz_listenerd mmc_rpmb_device:chr_file rw_file_perms;
+# MMC_IOC_MULTI_CMD only
+allowxperm tz_listenerd mmc_rpmb_device:chr_file ioctl 0xb301;
+# The RPMB's size
+r_dir_file(tz_listenerd, sysfs_devices_block)
+wakelock_use(tz_listenerd)
+set_prop(tz_listenerd, vendor_doha_tz_prop)
+# init sets it back when a listener ends
+set_prop(vendor_init, vendor_doha_tz_prop)
+
+### The Gatekeeper HAL. Its rights on /data/vendor/gatekeeper are the
+### platform's for every such HAL (vendor/hal_gatekeeper_default.te).
+allow hal_gatekeeper_doha qseecom_app_device:chr_file rw_file_perms;
+get_prop(hal_gatekeeper_doha, vendor_doha_fps_ro_prop)
+get_prop(hal_gatekeeper_doha, vendor_doha_fp_prop)
+get_prop(hal_gatekeeper_doha, vendor_doha_tz_prop)
+# It logs to the kernel, as AOSP's does: it starts before logd
+allow hal_gatekeeper_doha kmsg_device:chr_file w_file_perms;
+# Its token socket is "seqpacket+listen": init listens on it before the start
+# (as for prng_seeder; init may only create and bind every domain's sockets)
+allow init hal_gatekeeper_doha:unix_stream_socket listen;
+
+### The fingerprint HAL. /data/vendor_de/<user>/fpdata is the platform's:
+### vold makes it, hal_fingerprint may write it.
+allow hal_fingerprint_doha qseecom_app_device:chr_file rw_file_perms;
+# It ends if this isn't "fpc"
+get_prop(hal_fingerprint_doha, vendor_doha_fps_ro_prop)
+unix_socket_connect(hal_fingerprint_doha, tz_gk_token, hal_gatekeeper_doha)
+# The trustlets, on the read-only mount of the modem partition. It looks in
+# /mnt/vendor first, where that was mounted before #1091.
+allow hal_fingerprint_doha mnt_vendor_file:dir search;
+allow hal_fingerprint_doha firmware_file:dir r_dir_perms;
+allow hal_fingerprint_doha firmware_file:file r_file_perms;
+# The sensor's interrupt and reset line
+allow hal_fingerprint_doha sysfs_fpc1020:dir r_dir_perms;
+allow hal_fingerprint_doha sysfs_fpc1020:lnk_file r_file_perms;
+allow hal_fingerprint_doha sysfs_fpc1020:file rw_file_perms;
+wakelock_use(hal_fingerprint_doha)

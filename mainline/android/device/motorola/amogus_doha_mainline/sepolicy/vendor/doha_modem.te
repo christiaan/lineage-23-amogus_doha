@@ -28,10 +28,10 @@ init_daemon_domain(tqftpserv)
 # Whatever goes wrong in these services, the EFS and persist stay as they
 # are: no domain may write them (su, on test builds, aside). Their raw
 # partitions only; the modem's own files on the mounted ones are its business.
-neverallow { domain userdebug_or_eng(`-su') } { modem_efs_block_device persist_block_device }:blk_file { append write };
+neverallow { domain recovery_only(`-recovery') userdebug_or_eng(`-su') } { modem_efs_block_device persist_block_device }:blk_file { append write };
 # ... nor change the kernel's read-only flag: only the domain that sets it, and
 # init, which the platform lets do that on any device.
-neverallowxperm { domain -init -doha_partition_ro userdebug_or_eng(`-su') } { modem_efs_block_device persist_block_device }:blk_file ioctl BLKROSET;
+neverallowxperm { domain -init -doha_partition_ro recovery_only(`-recovery -fastbootd -update_engine_common') userdebug_or_eng(`-su') } { modem_efs_block_device persist_block_device }:blk_file ioctl BLKROSET;
 
 ### doha-partition-ro: BLKROSET needs CAP_SYS_ADMIN
 allow doha_partition_ro self:capability sys_admin;
@@ -98,6 +98,9 @@ allow tqftpserv sysfs_remoteproc_adsp:dir r_dir_perms;
 allow tqftpserv sysfs_remoteproc_adsp:{ file lnk_file } r_file_perms;
 allow tqftpserv vendor_firmware_file:dir r_dir_perms;
 allow tqftpserv vendor_firmware_file:{ file lnk_file } r_file_perms;
+# The modem partition, behind the link in /vendor/firmware
+allow tqftpserv firmware_file:dir r_dir_perms;
+allow tqftpserv firmware_file:file r_file_perms;
 allow tqftpserv mnt_vendor_file:dir search;
 allow tqftpserv doha_fsg_file:dir r_dir_perms;
 allow tqftpserv doha_fsg_file:{ file lnk_file } r_file_perms;

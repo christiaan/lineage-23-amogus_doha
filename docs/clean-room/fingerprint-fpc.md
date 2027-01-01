@@ -34,10 +34,19 @@ the template loaded, authenticate (accept and reject), remove, enroll
 (12 touches), `setActiveGroup` after enroll, cancel, remove again. Those
 results are in section D and the
 [owner session](#owner-session-2026-12-05) notes; claims from it are
-*(observed)* too. **Still not observed:** navigation gestures,
-`enumerate`'s TA command words, cancel during an enroll, the TA answer
-to a failed capture, a TA error status (no command failed in the
-session), and `qseecomd` during the TA start-up. The [trace recipe](#trace-recipe-for-the-owner-session)
+*(observed)* too. **Still not observed:** navigation gestures, cancel
+during an enroll, the TA answer to a failed capture, and `qseecomd`
+during the TA start-up.
+
+**2026-12-31, two additions.** (1) *(observed, mainline)*: the first
+enrolment with our own test tool on the mainline kernel (`p130k-4`): 12
+accepted touches, a template id, one match, then the first TA error status
+seen. (2) *(binary)*: the parts the traces left open (template transfer,
+error codes, `enumerate`, when an identify is accepted) were read from
+the stock HAL and from the TA image in the `modem` partition. Where both
+sides were read and agree the label is *(binary, HAL and TA)*. Our code
+has not sent the transfer blocks, `0x0B/5`, `0x0B/8` or `0x0B/9` yet, so
+those stay unverified until a run on the phone. The [trace recipe](#trace-recipe-for-the-owner-session)
 at the end is what was run.
 
 Public sources used throughout:
@@ -353,24 +362,71 @@ Values seen *(observed)*:
   complete), identify with and without a match, remove and the database
   commands.
 - 1 from `0x0A/1` in 21 of 22 calls, fast (13-18 ms) or slow (~70 ms);
-  0 once (a fast call). What the 1 and the single 0 mean is **OPEN**.
+  0 once (a fast call): 1 = the finger is off the sensor, 0 = still on it
+  (section D, "Capture loop").
 - 6 from `0x0B/2` (enroll step) when the sample was accepted and more
   are needed; 7 once, for the sample the HAL reported as
   `onAcquired(PARTIAL)` without counting it *(observed)*.
 
-No command failed in that session, so a negative error code has **not**
-been seen in the response yet. For the earlier failed start
-(`FPC_ERROR_MEMORY` from `0x0B/0`, Lifecycle) the response words were
-not recorded. A replacement should treat response word 0 as a signed status:
-0 = done, small positive = command-specific progress, negative =
-`FPC_ERROR_*` *(inferred)*. Command *results* (ids, counts, sizes) come
+Response word 0 is a **signed status**: 0 = done, positive =
+command-specific progress, negative = error.
+
+**Error format** *(binary; one value observed)*. A negative status is
+either a plain small number (-1 to -29) or a packed value. It is packed
+when bits 26-30 are neither all 0 nor all 1; the error code is then
+**minus the value of bits 20-25**. The other bits say where in the TA it
+was raised and are of no use to a caller. The codes that matter here, by
+the HAL's names (the numbers differ from Sony's list):
+
+| code | name | seen or expected |
+|---|---|---|
+| -1 | NOT_FOUND | identify, or remove of an id, that isn't in the database; also **identify while the database is empty** *(binary)* |
+| -6 | IO | also what the HAL uses when the transport itself fails |
+| -7 | CANCELLED | the HAL's cancel |
+| -9 | MEMORY | the failed start in Lifecycle |
+| -10 | PARAMETER | a wrong word, length or null id |
+| -13 | SENSOR | |
+| -17 | **STATE** | the command doesn't fit the TA's present state |
+| -18 | PN | from a database load: the database was made with another sensor type *(inferred from what is compared)*. The HAL then deletes the file and starts empty |
+| -20 | TEMPLATE_CORRUPTED | |
+
+Positive statuses: 1 = wait or try again (what it means per command is
+in section D), 4 = image quality too low, 6 = enrol step accepted, 7 =
+enrol step with too little coverage, 8-10 = enrol step rejected as too
+similar, low quality, or finger not moved enough *(binary; 6 and 7
+observed)*.
+
+**`0xf11fc064` (-249577372)**, the answer to our second `0x0B/4` on
+2026-12-31, is packed: code **-17, STATE**. It is not about the image or
+the finger. The cause is in section D, "One identify, one update". Command *results* (ids, counts, sizes) come
 back in the command buffer from word 2 on (section D). Words 0 and 1
 (group and command) are never changed by the TA *(observed)*.
 
 **Numbering differs from Sony's TA**: Sony's `0x0B` is the template group
-with 0 = begin-enroll; here `0x0B/0` is bio init at start-up. The
-enroll, authenticate, remove and enumerate commands must be traced on
-this TA, not taken from Sony's tables.
+with 0 = begin-enroll; here `0x0B/0` is bio init at start-up. Sony's TA
+also reads and writes the database file itself, from a path; this one
+only hands an encrypted blob to the HAL. Don't take numbers or layouts
+from Sony's tables.
+
+**Every buffer starts with group and command**, the template buffer too
+*(binary, HAL and TA)*. An earlier version of section D called the
+template buffer "the file's bytes"; that was wrong. The whole template
+group and database group:
+
+| command | words in | words out | meaning |
+|---|---|---|---|
+| `0x04/0x06` | | 2 = size | size of the database as it would be stored |
+| `0x04/0x0E` | 3 = direction, 4 = size | | open a transfer |
+| `0x04/0x0F` | | | close it; the TA wipes its transfer buffer. Never fails |
+| `0x04/0x10` | 2 = block length | data from byte 12 | one block **out of** the TA |
+| `0x04/0x11` | 2 = block length, data from byte 12 | | one block **into** the TA |
+| `0x0B/0x04` | | 2-7 | identify |
+| `0x0B/0x05` | | 2 = changed | close the identify, update the template |
+| `0x0B/0x07` | | | start with an empty database; stock sends it when there is no file |
+| `0x0B/0x08` | 2 = room, in ids | 2 = count, ids from word 3 | list the template ids |
+| `0x0B/0x09` | 2 = id | | remove one; id 0 is refused |
+| `0x0B/0x0A` | 2 = group id | | set the group |
+| `0x0B/0x0B` | | 4-5 | 64-bit database id |
 
 ### D. HIDL calls → TA commands
 
@@ -401,28 +457,75 @@ waits again.
 
 | command | answer / timing | meaning |
 |---|---|---|
-| `0x0A/2` | ~13 ms | start a capture (log `--> fpc_tee_capture_image`) *(inferred)* |
-| `0x0A/1` | ~70 ms on the first pass, ~14 ms later; response word 0 = 1 in 21 of 22 calls | finger check *(inferred)*; meaning of the response **OPEN** |
+| `0x0A/2` | ~13 ms | arm the finger-lost wait; the HAL then waits for the `irq` line *(binary; observed: 8-250 ms until the next command)* |
+| `0x0A/1` | ~70 ms on the first pass, ~14 ms later; response word 0 = 1 in 21 of 22 calls | is the finger off? 1 = yes, go on; 0 = no: the HAL repeats `0x0A/2` and `0x0A/1` until it is *(binary; observed once)* |
 | `0x0A/3` | ~12 ms | arm the finger-down wait; the HAL then `ppoll`s the `irq` file *(inferred)* |
 | (IRQ) | | HAL logs "finger down" |
-| `0x0A/4` | ~62 ms | capture the image (log "start capture") |
+| `0x0A/4` | ~62 ms | capture the image. Status 0 = good; 1 = take another without lifting; any other positive = unusable (3: the finger left too fast), the HAL skips the identify and waits for the next touch *(binary)* |
 | `0x0A/5` | ~11 ms | end of capture; also sent once at start-up after `0x0A/0`, and when a cancel ends an armed capture |
 
 A failed capture (the HAL logs `capture_status: 3` and loops back
 without `fpc_tee_identify`, seen twice in step 1) was not caught by the
-uprobes (the worker thread was outside the filter then): the TA answer
-that signals it is **OPEN**.
+uprobes (the worker thread was outside the filter then). The logged value
+is the status of `0x0A/4` *(binary)*.
+
+Our tool went on after a 0 from `0x0A/1` and still enrolled 12 of 12
+touches *(observed, mainline)*, so the repeat isn't needed for the TA; it
+only makes sure that each touch is a new one.
 
 **`setActiveGroup(gid, path)`** (at start and right after each enroll):
 the main thread reads `/data/vendor_de/0/fpdata/user.db` and loads it:
-1. `0x04/0xE` on the 8 KiB buffer, word 3 = 1, word 4 = database size;
-2. one `SEND_MODFD` with the template buffer (the file's bytes);
-3. `0x04/0xF`;
-4. `0x0B/0xA`, then `0x0B/0xB` with answer words 4-5 = a 64-bit value.
+1. a database **load** (below), or `0x0B/7` if there is no file or it is
+   empty *(binary)*;
+2. `0x0B/0xA`, then `0x0B/0xB` with answer words 4-5 = a 64-bit value.
    It changed after the enroll, and the HAL calls `getAuthenticatorId`
    right after, so it is most likely the authenticator id *(inferred)*.
 
 `getAuthenticatorId` itself sends no TA command.
+
+**Template transfer**, the same three steps both ways *(order and sizes
+observed; words of the block binary, HAL and TA)*:
+
+1. `0x04/0xE` on the 8 KiB buffer: word 3 = direction (1 = load, into the
+   TA; 0 = store, out of it), word 4 = size of the database.
+   For a load the size is the file's. For a store it is the answer of
+   `0x04/6`, asked just before; the TA works out the size itself and
+   encrypts the database here (8-13 ms).
+2. The blocks, in a buffer of their own, a separate `SEND_MODFD` each:
+
+   | word | load | store |
+   |---|---|---|
+   | 0 | `0x04` | `0x04` |
+   | 1 | `0x11` | `0x10` |
+   | 2 | bytes in this block | bytes wanted in this block |
+   | from byte 12 | the bytes of the file | the TA puts the bytes here |
+
+   One block takes at most `0xFFF90` bytes, so databases up to five
+   fingers fit in one and stock was only seen to send one. The buffer is
+   the block plus `0x70` bytes, rounded up to 4 KiB, and the request's
+   length word has the **rounded** size (`0x20000` for 129,958 bytes,
+   `0x1000` for 97) *(observed)*. The TA refuses a buffer under `0x70`
+   bytes, and a word 2 of 0 or one that doesn't fit the buffer.
+
+   **The status is the number of bytes still to come**: 0 after the last
+   block, negative for an error. The HAL gives up if it isn't the number
+   it expects itself.
+3. `0x04/0xF`, always, also after a failed block.
+
+The file is exactly the data bytes, without the 12-byte header.
+
+What happens when something is wrong *(binary)*: a block in the wrong
+direction, without an open transfer or with a bad length gets an error and
+changes nothing. The TA touches its own database only after the last
+block of a load has arrived **and** decrypted correctly; so a damaged file
+leaves the database as it was. A failed open closes itself. Opens are
+limited to 1.5 MiB.
+
+After every enroll stock stores and then loads the same file back in the
+same session (`setActiveGroup` again) *(observed)*. A load straight after a
+store is therefore normal use, and a check of the stored file that needs
+no finger: `0x0B/8` has to list the same ids before and after, and `0x0B/0xB`
+gave the same value both times *(observed)*.
 
 **`authenticate(operationId, gid)`**: pause navigation; `0x03/1` (log
 `fpc_tee_set_auth_challenge`, operation id 0 from the keyguard); capture
@@ -431,28 +534,54 @@ loop; then:
   coverage %, quality, an unknown value (0x777, 0xfff, 0xf72, 0xff6),
   1 on a match / 0 on a reject, another unknown value. Coverage and
   quality equal what the HAL logs ("coverage: 100, quality: 37").
-- On a match only: one `SEND_MODFD` with a fresh 4 KiB buffer (log
-  `fpc_tee_get_auth_result`): the auth token goes out to the HAL, then
-  `onAuthenticated(fid, gid)` with the HAT.
+- On a match only: one `SEND_MODFD` with a fresh 4 KiB buffer: `0x03/4`
+  with word 2 = 69, the token from byte 12 *(binary)*. The auth token goes
+  out to the HAL, then `onAuthenticated(fid, gid)` with the HAT.
 - `0x0B/5` (log `fpc_tee_update_template`), sent after rejects too.
   After a match word 2 becomes 1 and a **database store** follows;
   after a reject it stays 0 and nothing is written.
-- Database store: `0x04/6` (answer word 2 = database size), `0x04/0xE`
-  with word 3 = 0 and word 4 = the size, one `SEND_MODFD` with the
-  template buffer, `0x04/0xF`. The HAL writes the buffer to `user.db.bak`
-  (`O_TRUNC`, `fsync`) and renames it over `user.db`. So word 3 of
-  `0x04/0xE` is probably the direction: 1 = into the TA, 0 = out
-  *(inferred)*.
+- Database store: `0x04/6` (answer word 2 = database size), then the
+  transfer above with direction 0. The HAL writes the data bytes to
+  `user.db.bak` (`O_TRUNC`, `fsync`) and renames it over `user.db`. If
+  that fails it keeps the old file and goes on *(binary)*.
 - Reject: `onAuthenticated(0, gid)` and the capture loop starts again.
   Three rejects in a row produced no lockout; lockout after five is the
   framework's counter.
+
+**One identify, one update.** After `0x0B/4` with **status 0**, match or
+not, the TA keeps the attempt open until `0x0B/5`. A new `0x0B/4` before
+that fails with -17 STATE, without looking at the image; so does a
+`0x0B/1` *(binary, TA; the first observed on mainline 2026-12-31: identify
+9.8 ms with a match, no `0x0B/5`, next identify 2.8 ms with -17)*. After an
+`0x0B/4` with an error or with status 4 the TA closes the attempt itself
+and stock sends no `0x0B/5` *(binary)*. `0x0B/5` doesn't depend on
+`0x03/4`: a program that doesn't need the auth token can leave that one
+out *(binary, TA; stock always sends both)*.
+
+What stock sends between two touches *(observed)*:
+
+| from | to the next touch |
+|---|---|
+| match | `0x03/4`, `0x0B/5` (word 2 = 1), database store; this `authenticate` is over. The next one starts with `0x03/1`, then the capture loop. In between only navigation (`0x08/*`), which the sensor commands don't need *(observed, mainline: enrol and match work without)* |
+| no match | `0x0B/5` (word 2 = 0), capture loop. **No** new `0x03/1` |
+| unusable image | capture loop, nothing else *(binary)* |
+
+There is no set group, no database load and no `0x0B/0xB` between two
+attempts. So for match then match, match then another finger, and no
+match then match, a replacement has to do the same thing: `0x0B/5` after
+each identify with status 0, a store if word 2 is 1, and `0x03/1` once
+at the start and again after a match.
+
+**With an empty database** `0x0B/4` doesn't answer "no match" but fails
+with -1 NOT_FOUND *(binary, TA)*. Stock never gets there, as the framework
+doesn't authenticate without an enrolled finger.
 
 **`preEnroll()`**: `0x03/2`; answer words 2-3 = the 64-bit challenge
 (low word first), equal to the value the HAL logs.
 
 **`enroll(hat, gid, timeout)`**: pause navigation; one `SEND_MODFD` with
-a 4 KiB buffer (the HAT goes into the TA *(inferred: contents not
-read)*); `0x0B/1` begin enroll; then for each touch the capture loop and
+a 4 KiB buffer (the HAT goes into the TA with `0x03/3`, word 2 = 69, the
+bytes from byte 12 *(observed, mainline)*); `0x0B/1` begin enroll; then for each touch the capture loop and
 `0x0B/2`, whose answer word 2 = samples remaining and response word 0 =
 6 (accepted, more needed), 7 (rejected as partial: `onAcquired(PARTIAL)`,
 remaining unchanged) or 0 (complete). The test enroll needed **12
@@ -477,9 +606,11 @@ ioctl on the main thread at that point; inferred: the flag)*. Cancel
 during an enroll was **not** observed: backing out of "Add fingerprint"
 before the touch screen sends only `preEnroll`.
 
-**`enumerate()`**: runs on the worker (log `fpc_tee_get_finger_ids`) and
-is one `SEND_MODFD`. Its words were not captured (the worker was outside
-the uprobe filter at that moment): **OPEN**.
+**`enumerate()`**: runs on the worker and is one `SEND_MODFD` on the 8 KiB
+buffer: `0x0B/8`, word 2 = how many ids there is room for (at most the
+build info's max templates, 5). The answer has the count in word 2 and the
+32-bit ids from word 3; more ids than room is an error *(binary, HAL and
+TA)*.
 
 **Navigation gestures** (and `uinput-fpc` events): not traced, **OPEN**.
 
@@ -565,11 +696,10 @@ Status after the owner session of 2026-12-05:
 
 1. HIDL → TA sequences: **answered** for authenticate, enroll,
    preEnroll, remove, `setActiveGroup`, `getAuthenticatorId` and cancel
-   (section D). Still **OPEN**: `enumerate`'s command words, cancel
-   during an enroll, navigation.
-2. TA status: **mostly answered**. A result code is in word 0 of the
-   64-byte response (section C, "Status"); results are in the command
-   buffer. A negative error code has not been seen there yet.
+   (section D), and since 2026-12-31 for `enumerate` and the template
+   transfer *(binary)*. Still **OPEN**: cancel during an enroll,
+   navigation.
+2. TA status: **answered** (section C, "Status"), error codes included.
 3. Template storage: **answered** ("Files and partitions"): one opaque
    blob in `/data/vendor_de/0/fpdata/user.db`, written by the HAL via
    `user.db.bak` + `rename`.
@@ -593,7 +723,12 @@ Status after the owner session of 2026-12-05:
    sends (section C). Their meaning and the `uinput-fpc` event mapping
    are still **OPEN** (no gestures traced).
 7. Whether the auth-token key path can work without the QSEE keymaster TA
-   on mainline (it can't with a software KeyMint, *inferred*).
+   on mainline (it can't with a software KeyMint, *inferred*). **With** the
+   TA it works on mainline: the enrolment of 2026-12-31 used its key and a
+   Gatekeeper token.
+8. Whether a database stored on mainline loads after a restart, and whether
+   stock's file loads on mainline. Expected, as it is the same TA and stock's
+   file survives restarts, but **not tried**.
 
 ## Owner session 2026-12-05
 

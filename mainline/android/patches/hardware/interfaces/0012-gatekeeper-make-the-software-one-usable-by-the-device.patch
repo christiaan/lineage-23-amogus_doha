@@ -1,0 +1,35 @@
+gatekeeper: make the software one usable by the device tree (doha_android#130)
+
+doha needs a Gatekeeper service that also asks TrustZone for a token when a
+finger is added. What Android gets has to stay the software Gatekeeper's
+answer, with the same handles, or an existing PIN stops working after the
+update. So the device's service compiles these very sources instead of a
+copy: a filegroup and a header library, no change to the code.
+
+--- a/gatekeeper/aidl/software/Android.bp
++++ b/gatekeeper/aidl/software/Android.bp
+@@ -44,6 +44,24 @@
+     vendor: true,
+ }
+ 
++// doha (doha_android#130): the same sources for the device's own service, which
++// adds nothing to what Android is told.
++filegroup {
++    name: "gatekeeper_nonsecure_srcs",
++    srcs: [
++        "GateKeeper.cpp",
++        "SharedSecret.cpp",
++    ],
++    visibility: ["//visibility:public"],
++}
++
++cc_library_headers {
++    name: "gatekeeper_nonsecure_headers",
++    export_include_dirs: ["."],
++    vendor: true,
++    visibility: ["//visibility:public"],
++}
++
+ prebuilt_etc {
+     name: "gatekeeper_nonsecure_vintf",
+     srcs: [

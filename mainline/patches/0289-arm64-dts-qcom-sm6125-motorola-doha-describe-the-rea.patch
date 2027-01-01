@@ -1,0 +1,111 @@
+From 6c0cba9d063b78469b876d0a52723344d48b5984 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 13:09:08 +0000
+Subject: [PATCH] arm64: dts: qcom: sm6125-motorola-doha: describe the rear
+ focus motor
+
+A DW9767 on the rear camera's I2C bus at 0x0c. Its supply is switched by
+GPIO 47 (from the clean-room capture of the stock camera, which turns it on
+before the sensor's supplies). The bus's 1.8 V is L12A.
+
+The node is disabled and the sensor's lens-focus link is taken out again
+unless motorola-doha-camera.ko is loaded with rear=1 lens=1.
+
+The delays of the supply come from a public application note for similar
+chips (Giantec AN971): the vendor's own are not known.
+
+Refs doha_android #347
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 46 +++++++++++++++++--
+ 1 file changed, 42 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 7acebb007..558c1b1ce 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -145,9 +145,7 @@ vreg_codec_bob: regulator-codec-bob {
+ 	/*
+ 	 * Supplies of the front and the rear main camera, each a load switch
+ 	 * or LDO that a GPIO turns on: the vendor DT gives both sensors the
+-	 * same two GPIOs. Their voltages are not known. The rear camera's
+-	 * focus actuator has a third one, GPIO 47, not described while the
+-	 * actuator has no driver.
++	 * same two GPIOs. Their voltages are not known.
+ 	 */
+ 	vreg_cam_avdd: regulator-cam-avdd {
+ 		compatible = "regulator-fixed";
+@@ -167,6 +165,22 @@ vreg_cam_dvdd: regulator-cam-dvdd {
+ 		pinctrl-names = "default";
+ 	};
+ 
++	/*
++	 * Supply of the rear camera's focus motor. The delays are those that a
++	 * maker of similar chips (Giantec AN971) asks for: 2 ms before the
++	 * first command, and 100 ms off, so that the chip really resets.
++	 */
++	vreg_cam_af: regulator-cam-af {
++		compatible = "regulator-fixed";
++		regulator-name = "cam_af";
++		gpio = <&tlmm 47 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <2000>;
++		off-on-delay-us = <100000>;
++		pinctrl-0 = <&cam_af_en>;
++		pinctrl-names = "default";
++	};
++
+ 	/*
+ 	 * Supplies of the fingerprint sensor: two LDOs or load switches that
+ 	 * tlmm 128 and 127 turn on. Their voltages are from the downstream
+@@ -628,7 +642,21 @@ camss_csiphy2_in: endpoint {
+ };
+ 
+ &cci_i2c0 {
+-	/* The rear main camera; its DW9767 focus actuator is on this bus too */
++	/*
++	 * The rear main camera's focus motor. motorola-doha-camera.ko's "lens"
++	 * parameter enables it.
++	 */
++	cam_rear_lens: camera-lens@c {
++		compatible = "dongwoon,dw9767";
++		reg = <0x0c>;
++
++		vin-supply = <&vreg_l12a>;
++		vdd-supply = <&vreg_cam_af>;
++
++		status = "disabled";
++	};
++
++	/* The rear main camera */
+ 	camera@10 {
+ 		compatible = "samsung,s5kgm1";
+ 		reg = <0x10>;
+@@ -646,6 +674,9 @@ camera@10 {
+ 		pinctrl-0 = <&cam_mclk0_default>, <&cam_rear_reset>;
+ 		pinctrl-names = "default";
+ 
++		/* Removed by motorola-doha-camera.ko without its "lens" */
++		lens-focus = <&cam_rear_lens>;
++
+ 		orientation = <1>; /* back */
+ 		/*
+ 		 * The stock camera config has mount angle 90, Android's clockwise
+@@ -1631,6 +1662,13 @@ cam_dvdd_en: cam-dvdd-en-state {
+ 		bias-disable;
+ 	};
+ 
++	cam_af_en: cam-af-en-state {
++		pins = "gpio47";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
+ 	cam_rear_reset: cam-rear-reset-state {
+ 		pins = "gpio48";
+ 		function = "gpio";
+-- 
+2.53.0
+

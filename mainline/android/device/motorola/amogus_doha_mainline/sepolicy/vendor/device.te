@@ -15,3 +15,9 @@ type modem_efs_block_device, dev_type;
 type hw_block_device, dev_type;
 # persist: sensor registry and modem files of this phone; read only.
 type persist_block_device, dev_type;
+# /dev/qseecom_app (#130): commands to TrustZone's trustlets.
+type qseecom_app_device, dev_type;
+# /dev/mmcblk0rpmb: the eMMC's replay protected partition, TrustZone's store.
+type mmc_rpmb_device, dev_type;
+# /dev/cpu_dma_latency (#1093): how deep the CPUs may idle, for the power HAL
+type latency_device, dev_type;

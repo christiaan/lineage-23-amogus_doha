@@ -1,0 +1,160 @@
+From 5dc8cd248674637e69b618823838aa9550fa6498 Mon Sep 17 00:00:00 2001
+From: Milan Zamazal <mzamazal@redhat.com>
+Date: Mon, 14 Dec 2026 17:09:23 +0100
+Subject: [PATCH] libcamera: software_isp: Implement autofocus stats
+
+This commit implements primitive, but fast, computation of variance for
+the libipa autofocus algorithm.  It's based on the Sobel filter,
+implementing only its horizontal part, for speed.  For each line pixel
+P(x, y) a cache value C is computed as
+
+  C(P(0, 0)) = P(-1, 0) - P(1, 0)
+
+and the pixel variance V is computed as
+
+  V(P(0, 0)) = (C(P(0, -1)) + 2 * C(P(0, 0)) + C(P(0, 1))) ^ 2
+
+Or actually in this implementation, for its simplicity,
+
+  V(P(0, 0)) = (C(P(0, 0)) + 2 * C(P(0, 1)) + C(P(0, 2))) ^ 2
+
+which doesn't matter much, except that the stats for the last two
+columns use out-of-window values.  Rather than introducing checking for
+out-of-window values or accepting wrong values there, we simply copy
+each pixel value to two following slots.  Then the pixel value
+difference at the end of the window line is zero, without contributing
+to the variance.
+
+The variance is not normalized, which means the sums are quite large.
+It doesn't matter because only relative, not absolute, differences are
+used in the autofocus algorithm.  It may still be a good idea to
+normalise the final variance value for convenience.
+
+No changes are applied to the stats processing frequency.  A possible
+improvement could be to measure time since the last autofocus change and
+to compute the autofocus stats possibly more frequently than every 4th
+frame, if the motor is likely to have done its job during the given time
+span.
+
+Exposure changes are not taken into account.  This is to be addressed
+later.
+
+Note that due to how the statistics are processed, we process only every
+other pixel, which reduces the autofocus stats accuracy.  But it also
+keeps processing packed encodings easier.
+
+More sophisticated methods are expected to be implemented once we can
+compute stats on a GPU.  For now, this method seems to produce
+reasonable results for common cases, without a significant performance
+impact.
+
+Link: https://lists.libcamera.org/pipermail/libcamera-devel/2026-December/064461.html
+Signed-off-by: Milan Zamazal <mzamazal@redhat.com>
+---
+ .../internal/software_isp/swstats_cpu.h       |  3 ++
+ src/libcamera/software_isp/swstats_cpu.cpp    | 48 +++++++++++++------
+ 2 files changed, 36 insertions(+), 15 deletions(-)
+
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 61504908..c569a6f0 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -125,6 +125,9 @@ private:
+ 	std::vector<SwIspStats> stats_;
+ 	SharedMemObject<SwIspStats> sharedStats_;
+ 	Benchmark bench_;
++
++	static constexpr unsigned int kAfCacheSize = 4;
++	int *afCacheLines_[kAfCacheSize];
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index ed1aa83e..521cf406 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -11,6 +11,8 @@
+ 
+ #include "libcamera/internal/software_isp/swstats_cpu.h"
+ 
++#include <vector>
++
+ #include <libcamera/base/log.h>
+ 
+ #include <libcamera/stream.h>
+@@ -181,27 +183,34 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 
+ #define SWSTATS_START_LINE_STATS(pixel_t) \
+ 	pixel_t r, g, g2, b;              \
+-	uint64_t yVal;                    \
++	uint64_t yVal, var;               \
++	unsigned int n = 0;               \
+                                           \
+ 	uint64_t sumR = 0;                \
+ 	uint64_t sumG = 0;                \
+ 	uint64_t sumB = 0;                \
+ 	uint64_t nSamples = 0;
+ 
+-#define SWSTATS_ACCUMULATE_LINE_STATS(div)      \
+-	if (r < kSaturationThreshold * (div) && \
+-	    g < kSaturationThreshold * (div) && \
+-	    b < kSaturationThreshold * (div)) { \
+-		sumR += r;                      \
+-		sumG += g;                      \
+-		sumB += b;                      \
+-		nSamples++;                     \
+-	}                                       \
+-                                                \
+-	yVal = r * kRedYMul;                    \
+-	yVal += g * kGreenYMul;                 \
+-	yVal += b * kBlueYMul;                  \
+-	stats.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++;
++#define SWSTATS_ACCUMULATE_LINE_STATS(div)                                              \
++	if (r < kSaturationThreshold * (div) &&                                         \
++	    g < kSaturationThreshold * (div) &&                                         \
++	    b < kSaturationThreshold * (div)) {                                         \
++		sumR += r;                                                              \
++		sumG += g;                                                              \
++		sumB += b;                                                              \
++		nSamples++;                                                             \
++	}                                                                               \
++                                                                                        \
++	yVal = r * kRedYMul;                                                            \
++	yVal += g * kGreenYMul;                                                         \
++	yVal += b * kBlueYMul;                                                          \
++	yVal = yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div));                \
++	stats.yHistogram[yVal]++;                                                       \
++	afCacheLines_[2][n] = afCacheLines_[2][n] - afCacheLines_[2][n + 2];            \
++	afCacheLines_[3][n] = afCacheLines_[3][n + 1] = afCacheLines_[3][n + 2] = yVal; \
++	var = afCacheLines_[0][n] + afCacheLines_[1][n] * 2 + afCacheLines_[2][n];      \
++	stats.variance += var * var;                                                    \
++	n++;
+ 
+ #define SWSTATS_FINISH_LINE_STATS() \
+ 	stats.sum_.r() += sumR;     \
+@@ -597,6 +606,10 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+ {
+ 	const uint8_t *src = in.planes()[0].data();
+ 	const uint8_t *linePointers[3];
++	const unsigned afLineLen = window_.width / 2 + 2;
++	std::vector<int> afLines(kAfCacheSize * afLineLen, 0);
++	for (unsigned int i = 0; i < kAfCacheSize; i++)
++		afCacheLines_[i] = afLines.data() + i * afLineLen;
+ 
+ 	/* Adjust src for starting at window_.y */
+ 	src += window_.y * stride_;
+@@ -612,6 +625,11 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+ 		linePointers[2] = src + stride_;
+ 		(this->*stats0_)(linePointers, stats_[0]);
+ 		src += stride_ * 2;
++
++		auto afLine0 = afCacheLines_[0];
++		for (unsigned int i = 0; i < 3; i++)
++			afCacheLines_[i] = afCacheLines_[i + 1];
++		afCacheLines_[3] = afLine0;
+ 	}
+ }
+ 
+-- 
+2.53.0
+

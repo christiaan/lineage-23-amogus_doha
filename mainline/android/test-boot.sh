@@ -486,7 +486,7 @@ do_input() {
 		echo "== uptime $(adb -s $S shell cat /proc/uptime | tr -d '\r')"
 		echo "== /proc/bus/input/devices"; adb -s $S shell cat /proc/bus/input/devices
 		echo "== getevent -p"; adb -s $S shell getevent -p
-		echo "== touch firmware in /vendor"; adb -s $S shell ls -l /vendor/firmware/qcom/sm6125/motorola/doha/
+		echo "== touch firmware in /vendor"; adb -s $S shell ls -l /vendor/firmware/
 		echo "== kernel lines (input, touch; any touch error shows here)"; adb -s $S shell dmesg | grep -Ei "$tl" | grep -v 'avc:'
 		echo "== dumpsys input (devices)"; adb -s $S shell dumpsys input | sed -n '/Input Reader State/,/Configuration:/p' | grep -E 'Device [0-9]+:|Sources|KeyLayoutFile|ConfigurationFile|DeviceType|AssociatedDisplay'
 		echo "== blank/unblank: KEYCODE_SLEEP, 10 s (Dozing first, then Asleep: panel off), KEYCODE_WAKEUP"
@@ -520,7 +520,7 @@ do_gpu() {
 		echo "== uptime $(adb -s $S shell cat /proc/uptime | tr -d '\r') boot_completed=$(adb -s $S shell getprop sys.boot_completed | tr -d '\r')"
 		echo "== properties"; adb -s $S shell getprop | grep -E 'ro.hardware.(egl|vulkan|gralloc)|persist.graphics.egl|renderengine|hwui.(renderer|use_vulkan)|ro.gfx'
 		echo "== SurfaceFlinger"; adb -s $S shell dumpsys SurfaceFlinger | grep -E -A1 '^GLES:|RenderEngine|Skia' | head -8
-		echo "== GPU firmware in /vendor"; adb -s $S shell ls -l /vendor/firmware/qcom/a630_sqe.fw /vendor/firmware/qcom/sm6125/motorola/doha/
+		echo "== GPU firmware in /vendor"; adb -s $S shell 'ls -l /vendor/firmware/a630_sqe.fw /vendor/firmware/qcom/sm6125/motorola/doha/a610_zap.*'
 		echo "== processes with the render node open"; adb -s $S shell 'for p in /proc/[0-9]*; do ls -l $p/fd 2>/dev/null | grep -q renderD128 && echo "$(cat $p/comm)"; done | sort | uniq -c'
 		echo "== GPU devfreq before"; adb -s $S shell "cat $dev/cur_freq $dev/available_frequencies $dev/governor 2>&1"
 		echo "== UI work: Settings, 6 swipes, notification shade"
@@ -979,6 +979,14 @@ FAKE
 	st lineage; o=$(env ANDROID_SERIAL=HIMAXUNIT1 PATH="$p/bin:$PATH" HOME=$p bash "$T" back 2>&1); rc=$?
 	doha_expect serial_himax_rc "$rc" 2; doha_expect serial_himax_msg "$(grep -c 'daily-use phone' <<< "$o")" 1
 	doha_expect serial_himax_no_call "$(quiet)" 0
+	# every mode that could erase or boot it, with the installer's option too (#87 line 12)
+	local mode
+	for mode in "run $p/good r1 super" 'restart r1' 'return r1' 'back --i-have-the-owners-ok'; do
+		# shellcheck disable=SC2086
+		st lineage; o=$(env ANDROID_SERIAL=HIMAXUNIT1 PATH="$p/bin:$PATH" HOME=$p bash "$T" $mode 2>&1); rc=$?
+		doha_expect "serial_himax_${mode%% *}_refused" "$([ "$rc" != 0 ] && echo nz)" nz
+		doha_expect "serial_himax_${mode%% *}_no_call" "$(quiet)" 0
+	done
 	# slot B active: refused before the erase (run) / before fastboot boot (restart)
 	st lineage; echo b > "$p/slot"; o=$(tb run "$p/good" r1 super); rc=$?
 	doha_expect run_slot_b_rc "$([ "$rc" != 0 ] && echo nz)" nz; doha_expect run_slot_b_no_erase "$(has 'fastboot erase')" 0

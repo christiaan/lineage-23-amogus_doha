@@ -1,221 +1,356 @@
-# doha-mainline
+# Android 17 on a mainline Linux kernel for the Moto G8 Plus (alpha)
 
-Work in progress: a **mainline Linux kernel** with **Android 17 (LineageOS 24.0)
-and open HALs** on the Motorola Moto G8 Plus (codename `doha`, SM6125 /
-"trinket", XT2019-1/-2).
+An experimental version of our LineageOS 24.0 ROM for the **Motorola Moto G8
+Plus** (`doha`, XT2019-1/-2, Snapdragon 665). It looks and works like normal
+LineageOS, but underneath almost everything that came from Motorola and Qualcomm
+is replaced:
 
-This is a snapshot of the `mainline/` and `docs/mainline/` folders of
-the development repo. The development repo and its issue tracker are not
-public, so ticket numbers like `#225` in the docs refer to issues you can't
-open; the docs themselves carry what was found. Serial numbers in the docs
-are replaced by `<test-unit>` (XT2019-1, Tianma FT8719 panel with FocalTech
-touch, FPC fingerprint) and `<himax-unit>` (Dongshan HX83112A panel with Himax
-touch). In the scripts the same two are `TESTUNIT01` and `HIMAXUNIT1`, because
-most scripts refuse any other serial: put your own test phone's serial there
-(start with `DOHA_TEST_SERIAL` in `mainline/android/lib/doha-test.sh`). The
-SIMs and their networks are placeholders too (`DataSIM`, `othersim`,
-`20499`, ...).
+- **the kernel is mainline Linux 7.4** with 291 patches for this phone, instead of
+  Motorola's 4.14 kernel;
+- **the drivers and services in Android are open source**: graphics (Mesa),
+  cameras (libcamera), phone calls, GPS, fingerprint, sensors and more.
 
-## Where things stand (2026-12-27)
+**Looking for a ROM for daily use? Take the regular one**, on the branch
+[`lineage-24.0`](https://github.com/christiaan/lineage-23-amogus_doha/tree/lineage-24.0)
+and the [releases page](https://github.com/christiaan/lineage-23-amogus_doha/releases).
+Nearly everything works there, and it gets updates. This branch is for people who
+want to test, help, or read how it is done.
 
-The newest image that ran on a phone is our p1247-install. It is installed on
-slot B of the Tianma/FocalTech unit, without the bring-up timer of the test
-images, next to LineageOS 24.0 on slot A, and is in normal use since today.
-This copy is the code that image was built from, with three exceptions:
+- [Read this first](#read-this-first)
+- [Download](#download)
+- [What works and what doesn't](#what-works-and-what-doesnt)
+- [Installing](#installing)
+- [More to know before you use it](#more-to-know-before-you-use-it)
+- [What is in an image that isn't ours](#what-is-in-an-image-that-isnt-ours)
+- [The source](#the-source)
+- [Building it yourself](#building-it-yourself)
+- [Helping and reporting](#helping-and-reporting)
+- [Licences](#licences)
 
-- the camera sensor drivers are missing (see the cameras below);
-- names, serials and network codes are placeholders;
-- the image's kernel also has two unfinished drivers that aren't here, for the
-  fingerprint sensor's power and interrupt and for the SAR sensor. Nothing uses
-  them yet.
+## Read this first
 
-We didn't build an image from this copy itself.
+1. **You can't call 112, 911 or any other emergency number.** Our phone service
+   refuses them on purpose, because emergency calls were never tested. It refuses
+   every other number of up to 6 digits too, such as a short voicemail number.
+   **Never use this as your only phone.**
+2. **Installing erases everything on the phone**, and so does going back to the
+   regular ROM.
+3. **It can leave you with a phone that doesn't start at all, for good.** The
+   installation switches the phone to its second set of system partitions ("slot B"),
+   and that set includes the phone's own startup software. If that is missing,
+   damaged or a wrong version, there may be no screen and no fastboot, and we know of
+   no reliable way to repair that. The installer checks for this and refuses when in
+   doubt. It hasn't gone wrong so far, but that is one phone. Don't install it on
+   a phone you can't afford to lose.
+4. **Your data isn't encrypted.** Whoever finds the phone can read everything on
+   it, also when you set a PIN. The regular ROM has the same problem.
+5. **Android was tested on one single phone**: an XT2019-1 sold in Europe, with the
+   Tianma screen, FocalTech touch and FPC fingerprint sensor, and Motorola's last
+   firmware (ending in 4-1-7). On a phone with the Himax screen only the kernel was
+   tried, never Android. The dual-SIM XT2019-2 was never tried. The installer doesn't
+   refuse these other variants, so you would be the first.
 
-Reached on that unit (the image name says where it was seen):
+## Download
 
-- **Kernel:** Linux 7.4 with 265 patches (262 of them in this copy, in
-  `mainline/patches/`; 0158, 0196 and 0204 are private, see the cameras
-  below): interconnect, DSI panels, SPI touch (FocalTech and Himax), PMI632
-  charger, remoteprocs (ADSP, CDSP, modem), Wi-Fi fixes, CPU idle and deep
-  sleep, microphones, call audio (the q6voice series by its upstream
-  authors), and more.
-- **Installed for good:** boot, system and vendor on slot B with their own
-  userdata, 5 of 5 reboots clean, and the way back to LineageOS on slot A
-  tested (p1237-install, `SLOT-SWITCH-252.md`). Newer images go over it with
-  the data kept.
-- **Android** boots to the home screen with SELinux enforcing: SurfaceFlinger
-  on drm_hwcomposer, Mesa freedreno on the Adreno 610, touch and keys,
-  Bluetooth audio, Wi-Fi, speaker, microphones, USB adb.
-- **A night on battery: 1.1 %/h** (p1245-install, 2026-12-27): 10 h 35 min
-  unplugged with Wi-Fi on and mobile data on for most of it, deep sleep on, asleep
-  97.8 % of the time, no restart. One night, one unit.
-- **Calls:** outgoing calls over VoLTE, with both sides heard on the earpiece
-  and the call on LTE throughout; incoming calls ring and can be answered, but
-  so far only seen over 2G (p1235-install). The modem's own IMS client does
-  the work (`VOLTE-PLAN.md`). It only works with a SIM the modem firmware has
-  a carrier profile for (one of our two). The screen goes off at the ear.
-- **SMS** both ways and **mobile data** (p1235-install).
-- **Sensors** over the ADSP: rotation (p1232) and proximity (p1235-install)
-  work with SELinux enforcing.
-- **Front camera** (Aperture, images p1221o to p1221z): preview at 30 fps,
-  photos at 2872x2160, 720p and 1080p video at 30 fps.
-- **Rear main camera** (Samsung S5KGM1, 12 MP), on by default in our images
-  since p1243: photos, and 1080p video at 19 to 20 fps, because the software
-  ISP on the CPU is the limit (p1245-install). Fixed focus. The flashlight
-  tile works (p253k).
-  Colours of both cameras aren't calibrated (`CAMERA.md`).
-  **This copy can't build the two sensor drivers.** Their register settings
-  are the vendor's tuning and aren't published (patches 0158 for the front,
-  0196 and 0204 for the rear camera). So this copy sets
-  `persist.vendor.doha.camera=0` and leaves `s5k2x5.ko` and `s5kgm1.ko` out
-  of the config, the module list and the build check. Patch 0205 is here
-  without its change to the private header; 0205 and 0206 (the 1080p60
-  sensor mode) are of no use without it. The scripts in `mainline/camera/`
-  need those drivers too.
-- **Video:** H.264 encoding and H.264, VP9 and HEVC decoding through Venus
-  (p1221u, p1230, p1231a, `VIDEO.md`). The HEVC picture itself wasn't compared
-  on Android.
-- **GNSS:** first fix 39 s after the start, at a window (combo-1214d). Not
-  tested outdoors with SELinux enforcing.
-- **Speaker protection:** the amplifier's protection firmware is in the sound
-  path and runs without errors while a sound plays, also after sleep
-  (p1246-install). Only tried with very soft tones.
-- **HX83112A (Himax) panel and touch** work on the `<himax-unit>` in the
-  kernel-only test boot from RAM (2026-12-27, `HIMAX-TEST-PLAN.md`): 50 touches
-  over the whole screen, one finger. Not tried there: several fingers, screen
-  off and on, sleep, brightness, and Android.
-- **Hotspot** comes up on 2.4 and 5 GHz (p1245-install); no client has joined
-  it yet.
-- Notification LED (p74a), Bluetooth through suspend (p331g), recovery from a
-  crash of the audio DSP (40 forced crashes on p1221j).
+<!-- RELEASE: put the link to the first mainline pre-release, its version and its sha256 here. -->
 
-In the tree, but not or only partly tested on a phone (the docs say which):
-incoming VoLTE calls, the headphone jack (built in, no headset plugged in
-yet), charging at 1.5 A from a wall charger (off by default; only the detection
-of one charger was tried), adaptive brightness (available, not tried), the
-vibration motor (it runs, heard by the microphone, but no person has felt it
-yet), NFC (the chip answers; we have no result for reading a tag), the
-charging picture with the phone switched off, SIM swaps while running,
-microSD, and "Wake screen for notifications", which is on by default now.
+**There is no package to download yet.** When there is one, it will be linked here
+and marked as a pre-release. Mainline packages have `mainline` in their name.
 
-**Know before you use it:**
+The Updater app of the regular ROM doesn't look at this branch or at pre-releases, so
+a phone with the regular ROM is never offered this version.
 
-- **Installing on slot B can hard-brick the phone if slot B's firmware is
-  missing, broken or incompatible.** The active slot also selects the
-  bootloader and the rest of the boot firmware (`xbl`, `tz`, `rpm`, `abl`,
-  `hyp`, ...), not only Android. If the early bootloader in slot B doesn't
-  start, there is no fastboot either, and we know of no reliable way to
-  recover this phone from that (EDL mode needs files we don't have). It hasn't
-  happened to us, but our phone had identical firmware in both slots; yours
-  may not. **Never run `fastboot set_active b` by hand**: it skips the checks
-  in `mainline/android/install-slotb.sh`. Those compare the firmware hashes
-  you give it for both slots, so make that list from your own phone. If
-  fastboot ever prints "There is risk of bricking HW", stop and don't repeat
-  the command. For now we advise against installing on slot B on any phone but
-  ours. The kernel-only boot (section 4 of "How you can help") doesn't switch
-  slots or flash anything. Details: `SLOT-SWITCH-252.md`.
-- **You can't call emergency services (112, 911) with this. Never rely on it
-  as your only phone.** A guard in the radio service refuses emergency numbers
-  and every number of up to 6 digits, on purpose, so that a test can't reach
-  the emergency services by accident. The code behind it that dials an
-  emergency call never ran on a phone (`MODEM.md`, "Emergency calls"). With
-  the guard off it would really call them: never test that. The guard only
-  covers calls made through the radio service, not SIM toolkit calls, eCall or
-  other programs that talk to the modem.
-- **Don't test calls with an older snapshot** (p1219c,
-  `qcom-open-daemons` `78eb00b` or older): it has no such guard, so dialling
-  112 or 911 there can really reach the emergency services. Leave the guard
-  on (`allow-real-emergency-calls` in `crates/qmi` switches it off).
-- **You will lose data.** A test run and the installation on slot B erase
-  userdata, and so does going back to the ROM on slot A. Both systems use the
-  same userdata partition and can't read each other's. There is no recovery,
-  no update mechanism and no backup. Once slot B is marked as booted
-  successfully, the phone no longer falls back to slot A by itself when mainline
-  doesn't boot; you need fastboot and a PC.
-- **It charges the battery by itself now, with our own driver**, on by default
-  (`CONFIG_CHARGER_QCOM_PMI632_CONTROL_DEFAULT=y`): up to 4.2 V (about 87 %
-  of a full battery) at 500 mA, with limits for temperature, voltage and
-  current in the driver. Seen charging and stopping at 4.2 V (p1234), but no
-  complete charge from low to full was watched yet, and only on one unit. A
-  mistake in a charger driver can damage a battery or worse: don't leave it
-  charging unattended, and leave `wall_charge` (1.5 A) off.
-  `qcom_pmi632_charger.allow_control=0` on the kernel command line turns
-  charging off (`PMI632-CHARGER.md`). The battery level is a software estimate.
-- **Be careful with the loudspeaker.** Its protection firmware runs now, but
-  we only checked that with very soft tones on one unit, not at normal or high
-  volume. Without a valid calibration for the amplifier the sound plays with
-  no protection, only a cap on the gain. Don't raise the gains: that can
+## What works and what doesn't
+
+State of 2027-01-01, second alpha, image p1265-alpha; the source here is what it was
+built from. "Works" means that we saw it work on our test phone, with this image or an
+earlier one. The newest images (p1263-alpha to p1265-alpha) ran without a SIM card.
+
+| | State |
+|---|---|
+| Screen, touch, buttons | Works. The processor now speeds up at a touch, as in the regular ROM. **Scrolling is better but still not completely smooth**: with image p1264, about 27 % of the frames on the home screen and app list were late, against 45 to 47 % before (our own measurement, on one phone). With several apps fully busy in the background, an app that was just closed can take some seconds to start again |
+| Calls | Works in both directions with good sound, over 4G (VoLTE), tested with two SIM cards (incoming over 4G with one of them). VoLTE is only switched on for the networks of those SIMs. With another provider calls need 2G or 3G; we have only seen incoming calls work that way. **Not:** emergency numbers and numbers of up to 6 digits, Wi-Fi calling, video calls |
+| Text messages, mobile data | Works |
+| Second SIM | Doesn't work |
+| Wi-Fi | Works, 2.4 and 5 GHz |
+| Bluetooth | Turns on and finds other devices, also after sleep. Music over Bluetooth is built in, but we have no test of it on record. Calls over a headset: not finished |
+| Hotspot | Starts, but nothing ever connected to it in our tests |
+| Front camera | Photos of 6 megapixels and 1080p video (about 27 frames per second) |
+| Rear camera | The main camera works: photos of 12 megapixels with autofocus. **The preview is slow, mostly indoors**, and 1080p video has only 18 to 19 frames per second. **Not:** ultra-wide and the other rear cameras, 4K video |
+| Flashlight | Works |
+| Fingerprint | Unlocking works with the FPC sensor. The PIN is needed after a restart. Banking apps don't accept the fingerprint. Phones with the Egis sensor: doesn't work |
+| Speaker, microphones | Work. The protection that keeps the speaker from overloading was only tested with soft sounds, so be careful with high volume |
+| Headphone jack | Written, never tested |
+| Vibration | The driver works in a small test image on another phone, never felt through Android (the motor of our test phone is broken) |
+| Charging | Slow (500 mA), and it stops at about 87 % of a full battery. The battery percentage can be wrong by a lot with a worn battery |
+| Battery life | One night of 10.5 hours with Wi-Fi and mostly mobile data on took 1.1 % per hour (image p1245). The day wasn't measured |
+| GPS | Works near a window (first position after 39 s, an earlier image). Not tested outdoors with the present security settings |
+| Rotation, proximity and light sensor | Work. No step counter |
+| NFC | Doesn't work |
+| USB, microSD | adb and file transfer to a PC work (an earlier image). USB sticks, keyboards and microSD cards: never tested |
+| Google apps | Can be added (MindTheGapps); Play Store opens. Nobody has signed in with an account yet. Every update removes them |
+| Netflix and other protected video | Limited or refused (no Widevine) |
+| 32-bit apps | Can't be installed |
+| Updates from the phone itself | None: an update is a package you install from a PC. The Updater app is there, but finds nothing |
+| Stability | It can hang or restart by itself. Some causes are found and fixed; there may be others |
+
+[`LINEAGE-PARITY.md`](docs/mainline/LINEAGE-PARITY.md) compares it with the regular
+ROM in detail.
+
+## Installing
+
+Read [Read this first](#read-this-first) before you start. If something in these steps
+looks different on your phone: stop and ask.
+
+**You need**
+
+- a Moto G8 Plus (XT2019) with an unlocked bootloader;
+- our regular **LineageOS 24.0** on it, which has started at least once. It is your way
+  back;
+- Motorola's last firmware, version **QPIS30.28-Q3-28-26-4-1-7**, in both slots;
+- LineageOS 24.0 in both slots. If you installed it only once, sideload it again and
+  start it;
+- 80 % battery, a good USB cable, and a PC with `adb` and `fastboot`;
+- a copy of everything on the phone that you want to keep, somewhere else.
+
+The package checks the model, the firmware in both slots, the battery and whether the
+phone is empty before it writes anything. If it refuses, it says why. **Don't
+work around a refusal**, and never switch to slot B by hand with `fastboot
+set_active b`: that skips all the checks.
+
+### Steps
+
+1. Compare the sha256 of the package with the one on the download page.
+2. Start LineageOS's recovery: hold Power and Volume down until the bootloader appears,
+   then choose "Recovery mode" with the volume keys.
+3. Choose "Factory reset", then "Format data/factory reset". **This erases
+   everything.** Don't start Android after it.
+4. Go back to the main menu. Choose "Apply update", then "Apply from ADB".
+5. On the PC: `adb sideload <the package>`. This takes a few minutes. Follow the
+   phone's screen, not the percentage on the PC. (Don't use `adb reboot
+   sideload-auto-reboot` here: the package refuses it.)
+6. Wait for "Done" on the phone.
+7. Want Google apps? Do the next part first. Otherwise choose "Reboot system now".
+
+The screen can stay black for about 20 seconds, and the first start takes about 3
+minutes. After that a start takes about 45 seconds. Not started after 10 minutes? Then
+go [back to the regular LineageOS](#if-something-goes-wrong).
+
+Data roaming is on by default. If that can cost you money, turn it off before you put in
+a SIM.
+
+### Google apps
+
+Optional, and only right after an install or update, before Android starts.
+
+1. Download MindTheGapps for Android 17, arm64, from
+   [its releases page](https://github.com/MindTheGapps/17.0.0-arm64/releases).
+2. After "Done", choose "Advanced", then "Reboot to recovery".
+3. "Apply update", "Apply from ADB", and on the PC
+   `adb sideload <the MindTheGapps zip>`.
+4. The phone says that it can't verify the package: choose Yes.
+5. "Reboot system now".
+
+### Updating
+
+Start the recovery of this mainline version (Power and Volume down, then "Recovery
+mode"; don't go back to LineageOS first) and sideload the new package in the same way,
+**without "Format data"**. Your data stays. 50 % battery is enough. Google apps are
+gone after every update: install them again, as above, before Android starts.
+
+### If something goes wrong
+
+- **The phone says "STOPPED".** Take a photo of the screen and read what it says below
+  that:
+  - "Nothing was changed on this phone" or "Slot A is still active": you can restart.
+  - "Slot B is incomplete": stay in recovery and install the package again.
+- **The message "LineageOS runs from slot B".** Sideload your regular LineageOS
+  package once more (your data stays), start it once, and begin again.
+- **The phone says that the active slot is "NOT certain". Do not restart it and do not
+  switch it off.** Do what the screen says, then [ask for help](#helping-and-reporting).
+- **Back to the regular LineageOS (erases everything again).** Hold Power and Volume
+  down until the bootloader appears. Then on the PC:
+
+  ```
+  fastboot erase userdata
+  fastboot set_active a
+  fastboot reboot
+  ```
+
+  If fastboot prints "There is risk of bricking HW": stop, don't repeat the
+  command, and ask for help.
+
+## More to know before you use it
+
+- **Leave the block on emergency numbers alone.** The code behind it that dials an
+  emergency call has never placed one. Don't remove the block to try it: that would
+  really call them (`MODEM.md`, "Emergency calls"). It only covers calls made through
+  Android's phone service. Our first versions of December 2026 (image p1219c,
+  `qcom-open-daemons` `78eb00b` or older) don't have the block, so a phone running
+  that can really reach the emergency services: don't use it.
+- **Charging runs on our own driver**, with limits for temperature, voltage and
+  current. It was tested on one phone. Don't leave the phone charging unattended, and
+  leave the faster mode (`wall_charge`, 1.5 A) off (`PMI632-CHARGER.md`).
+- **Don't raise the speaker's volume limits** in the sound settings files: that can
   destroy the speaker (`AUDIO.md`).
-- **Mobile data can cost money.** It is off after a wipe and then simply
-  follows the switch in Settings, for any SIM you put in, with roaming on once
-  the switch is on. `setprop persist.vendor.radio.open.data 0` as root blocks
-  it (`ANDROID-USERSPACE.md`, section 26). The scripts' check on the SIM only
-  knows our placeholder name `DataSIM`.
-- **VoLTE needs your own network codes.** The radio service opens the IMS
-  connection only on networks listed in `persist.vendor.radio.open.ims_plmn`,
-  and `device.mk` has the placeholder `20499` there in this copy.
-- **It can hang.** Two reboots of p1236 hung for good (fixed since,
-  `WATCHDOG.md`), and the cause of a later hang isn't known. A hang in deep
-  sleep wasn't seen, but nothing would catch it: the two safety nets for that
-  are off by default (`SLEEP.md`). A long press on power restarts the phone.
-- Builds made with `ADB_KEY` (test builds) have a debug hook: `setprop
-  debug.doha.return 1` from any adb shell **erases userdata** and reboots to
-  the other slot. Their bring-up timer does the same by itself when the kernel
-  command line has `androidboot.doha.timeout=<seconds>` and that time is up.
-  They also don't shut down at 0 % battery. Builds without `ADB_KEY` have none
-  of this.
-- Android reports a locked bootloader and a verified boot, also when that
-  isn't so, as LineageOS does (`ANDROID-USERSPACE.md`, section 28). Keys and
-  storage encryption are done in software, without TrustZone.
-- The kernel command line has `ssbd=force-off`: the big cores run without
-  Spectre v4 protection (the 4.14 kernel had none either).
-- Most hum measurements in `AUDIO.md` (runs 8-25) were made while the
-  microphones had no bias voltage; read the correction at the top of that
-  doc first.
+- **Once Android has started well from slot B, the phone doesn't go back to slot A by
+  itself** when something breaks. You need a PC with fastboot for that.
+- **Security.** Keys are kept in software, not in the secure part of the processor.
+  Recovery gives full access over USB to any PC once "Enable ADB" is chosen in its
+  menu. One protection against a processor leak (Spectre v4) is off, as in the 4.14
+  kernel. Packages are signed with Android's public test keys, like the regular ROM's.
+- Android reports a locked bootloader and Motorola's build fingerprint, also though
+  neither is true. The regular ROM does the same.
+- The fingerprint service writes a record to a protected area of the phone's storage. A
+  wipe doesn't remove it.
 
-Open (rough order of the work):
+## What is in an image that isn't ours
 
-- One watched charge from about 40 % to full, faster charging, a real battery
-  gauge driver
-- Incoming VoLTE, VoLTE on SIMs without a carrier profile, emergency calls
-- What a user still misses compared with the regular LineageOS build:
-  `LINEAGE-PARITY.md` lists it row by row
-- Speaker protection at normal volume, headphone jack with a real headset,
-  haptics, NFC
-- Rear camera: autofocus, colours, more than 20 fps; the other rear cameras
-  (desk study in `REAR-CAMERAS.md`)
-- Vulkan, second SIM, Bluetooth headset calls
-- Fingerprint and hardware KeyMint (needs the TrustZone path)
-- **Android on a unit with the HX83112A (Himax) panel: never tested**, because
-  our only Himax phone is a borrowed daily-use phone
-- Packaging and updates (plan in `PACKAGING.md`)
+This branch contains **source only, no firmware**. But an image built from it contains
+**nine small files of Motorola, Qualcomm, Samsung and suppliers of chips (0.3 MB
+together)**:
 
-The newest phone results are in the list above; some docs still say "not run
-yet" about the same work.
+| Files | For |
+|---|---|
+| 2 | touch (FocalTech and Himax) |
+| 1 | vibration motor |
+| 4 | speaker amplifier |
+| 1 | graphics processor |
+| 1 | front camera: code by Samsung for the processor inside the sensor |
 
-Start with:
+They belong to their makers, and we know of no licence that lets us or you pass these
+files on. The regular ROM contains them too, among many more (Samsung's code
+as part of its camera library). The build takes them from the public vendor trees
+that the regular ROM uses.
 
-- `docs/mainline/ANDROID-USERSPACE.md`: the Android side, milestone by
-  milestone (section 9 has the milestone table, sections 12 onward the
-  results)
-- `docs/mainline/README.md`: an index of all docs with a line on each
-- `docs/mainline/LINEAGE-PARITY.md`: what differs for a user from the regular
-  LineageOS build
-- `docs/mainline/SM6125-STATUS.md`: kernel subsystem status
-- `docs/mainline/FIRST-BOOT.md`: how the kernel and boot image are built
-- `docs/clean-room/`: interface documents for the closed Qualcomm/Motorola
-  daemons (radio, GNSS, sensors, netmgrd, fingerprint, ...), written so
-  open replacements can be built without reading the binaries. Read its
-  README for the clean-room rules before you write code from it.
-- one doc per subsystem: `TOUCH.md`, `PANEL-SELECT.md`, `AUDIO.md`,
-  `MODEM.md`, `WIFI.md`, `SENSORS.md`, `PMI632-CHARGER.md`, ...
+**The other closed firmware comes from your own phone.** The modem, Wi-Fi, Bluetooth,
+video and sound processor start from the partitions that Motorola put there. They are
+only read ([`FIRMWARE.md`](docs/mainline/FIRMWARE.md)). Two free files are in the
+image too: settings for the Wi-Fi driver and the table with Wi-Fi rules per country.
 
-## How you can help
+**The cameras.** The kernel drivers (patches 0158, 0196 and 0204) hold lists of
+register settings for the two Samsung sensors. We recorded them while the original
+camera software ran. They are settings only, and for most of them we don't know what
+they mean. The original software also sends the sensors pieces of Samsung's code. That
+code isn't in this repository. The rear camera works without it. The front camera
+doesn't, so the build makes the file `s5k2x5.bin` from the camera library in the
+public vendor tree (`mainline/android/camera/s5k2x5-fw.py`).
 
-### 1. Tell us which variant you have
+## The source
 
-doha shipped with different panels, touch controllers and fingerprint
-sensors. On your phone's current ROM, with adb:
+| Path | What it is |
+|---|---|
+| `mainline/patches/` | 291 kernel patches, on top of Linux v7.4 |
+| `mainline/config-*.fragment`, `mainline/cmdline-doha.txt` | kernel configuration and command line |
+| `mainline/android/` | the Android product (`device/`), patches to Android projects, Mesa build, modem and sensor services, test scripts, the installer package (`package/`) |
+| `mainline/userspace/pins.txt` | the exact versions of the other sources we use |
+| `mainline/firmware/` | scripts that collect firmware for the small kernel-only test image |
+| `mainline/initramfs/` | that test image's own small system |
+| `docs/mainline/` | how everything works, what was tested and what was found |
+| `docs/clean-room/` | descriptions of Qualcomm's and Motorola's closed services, written so that others can build open ones without reading the originals |
+
+**The kernel patches give exactly the source of p1263-alpha's kernel** (we applied them
+to v7.4 and compared), and p1265-alpha uses that kernel too. The Android side
+is what p1265-alpha was built from, apart from names: serial numbers, SIM cards and
+network codes are placeholders here (see below).
+
+**The services for calls, GPS, fingerprint, temperature and vibration** are in a
+repository of their own,
+[qcom-open-daemons](https://github.com/christiaan/qcom-open-daemons), written in Rust
+from the documents in `docs/clean-room/`. `pins.txt` names the commit.
+
+**Relation to the regular ROM.** The branches have no files or history in common. The
+regular branch (`lineage-24.0`) has a manifest, patches and a build script for the
+4.14 kernel and Motorola's drivers. A mainline build starts from the same LineageOS
+sources, with its own product, `amogus_doha_mainline`. Until January 2027 this work
+was in a repository of its own, `christiaan/doha-mainline`; its history is the history
+of this branch.
+
+**Good places to start reading**
+
+- [`docs/mainline/README.md`](docs/mainline/README.md): index of all documents
+- [`ANDROID-USERSPACE.md`](docs/mainline/ANDROID-USERSPACE.md): the Android side, step
+  by step
+- [`SM6125-STATUS.md`](docs/mainline/SM6125-STATUS.md): the kernel, part by part
+- [`FIRST-BOOT.md`](docs/mainline/FIRST-BOOT.md): how kernel and boot image are built
+- [`SLOT-SWITCH-252.md`](docs/mainline/SLOT-SWITCH-252.md): the two slots and what can
+  go wrong
+- [`docs/clean-room/README.md`](docs/clean-room/README.md): read its rules before you
+  write code from those documents
+
+The documents are working notes: detailed, and sometimes older than the state above.
+This branch is a copy that we update now and then. We work in a private repository, so
+numbers like `#225` point to tickets that you can't open.
+
+**Placeholders.** `<test-unit>` is our test phone and `<himax-unit>` a borrowed
+phone with the Himax screen. In scripts they are `TESTUNIT01` and `HIMAXUNIT1`.
+Many scripts refuse any other phone, so put your own serial number there (start with
+`DOHA_TEST_SERIAL` in `mainline/android/lib/doha-test.sh`). `DataSIM` and `othersim`
+are our two SIM cards, and `20499`, `20498` and `20497` stand for network codes.
+
+## Building it yourself
+
+**Nobody has built the Android image from this public copy yet**, and neither have we: we
+build from our private one. Expect paths to adapt and steps that we forgot to write
+down. Please tell us.
+
+You need:
+
+- a LineageOS 24.0 source tree with the phone's repositories, as pinned in
+  `default.xml` on the branch
+  [`lineage-24.0`](https://github.com/christiaan/lineage-23-amogus_doha/tree/lineage-24.0).
+  They include the vendor trees with the nine files;
+- the kernel: Linux v7.4 (`87b69755cfd3`) with our patches
+  (`git am mainline/patches/*.patch`), then `ANDROID=1 mainline/build.sh config kernel`;
+- Mesa (`mainline/android/mesa/`) and the sources in `pins.txt`;
+- `firmware-5.bin` from linux-firmware and the database of wireless-regdb, both free;
+- about 100 GB of memory including swap, and several hundred GB of disk space on btrfs or
+  XFS (the script copies the source tree with `cp --reflink=always`).
+
+Then `mainline/android/build.sh`. The comment at the top of that file has the steps and
+the folders it expects (`BASE` is your source tree). For a normal image set
+`SELINUX_NO_RETURN=1`. Without it the script stops, unless you give it a test key and a
+timer that brings a hanging test phone back.
+
+Things to change first:
+
+- **VoLTE** only starts on networks listed in `persist.vendor.radio.open.ims_plmn` in
+  `mainline/android/device/motorola/amogus_doha_mainline/device.mk`. Put your own
+  network code there. Some SIMs also need an entry in `mbn_fallback` (`VOLTE-PLAN.md`,
+  section 11).
+- **The installer package** (`mainline/android/package/make-sideload-zip.sh`) needs an
+  image built with `androidboot.slot_suffix=_b` in `CMDLINE_EXTRA`, and the checksums
+  of a firmware that is known to work (`--fw-reference`). Make that list from a backup
+  of your own phone ([`PACKAGING.md`](docs/mainline/PACKAGING.md), section 8).
+- **Don't set `ADB_KEY`** for a phone with data you need. Images built with it trust your
+  PC and contain test tools that can erase the phone: by a command, and by the timer
+  if you set one.
+
+`mainline/tests/run-host-tests.sh` runs the tests that need no phone (about 45
+minutes). In this copy four fail, all known: `smoke-test-serial-selftest` tests a
+script that isn't here, `rc-lint/product` doesn't know recovery's own SELinux names,
+and two scripts (`deepsleep-check.sh`, `volte-probe.sh`) aren't on its list.
+
+**Keep an image you build to yourself**: it contains the nine files above. Whoever does
+pass one on has to offer the kernel source with it (GPL).
+
+## Helping and reporting
+
+**Report** in the [issues of this
+repository](https://github.com/christiaan/lineage-23-amogus_doha/issues), with
+"mainline" in the title. Please write:
+
+- which model (XT2019-1 or -2), from which country, and the image name;
+- what you did and what happened;
+- the logs, if you have them: `adb shell dmesg`, `adb logcat -b all -d`, and the files in
+  `/sys/fs/pstore/` after a crash. Look through them first: they can hold phone
+  numbers, network names and your location.
+
+**Never attach firmware, images or copies of partitions.** They aren't yours or ours to
+publish, and some hold your phone's IMEI.
+
+**Which variant do you have?** The G8 Plus was sold with different screens, touch
+chips and fingerprint sensors. With the regular ROM and adb:
 
 ```
 adb shell getprop ro.boot.hardware.sku
@@ -225,159 +360,71 @@ adb shell getevent -p | grep -A1 -i name
 adb shell ls /dev | grep -i -E 'fpc|goodix|fingerprint'
 ```
 
-Or from fastboot: `fastboot getvar all 2>&1 | grep -i -E 'sku|hw|carrier'`.
+A phone with the Himax screen (`dsi_hx83112a_ds_video`) is the most useful to us.
 
-A Himax (HX83112A, "dsi_hx83112a_ds_video") unit is the most valuable,
-because that path has never run on Android.
+**Useful without touching your phone:** reading the kernel patches, and pointing out
+mistakes or work by others that we missed, for example for the battery gauge (PMI632
+QG) or the headset jack (WCD937x).
 
-### 2. Review and research
+### A test that changes nothing on the phone
 
-Useful without touching the phone:
+There is a small test image with only the kernel. `fastboot boot` runs it from
+memory: it checks the hardware, writes a report and restarts. Nothing on the phone is
+written, and the next start is your own ROM again. It needs no Android build.
 
-- read the patches in `mainline/patches/` against upstream Linux and point
-  out bugs or upstream work we missed
-- the open items above: find existing upstream or postmarketOS work for
-  SM6125/SM6115 (PMI632 QG gauge, WCD937x headset jack, DW9767 focus motor)
-
-### 3. Test on the phone
-
-There are no prebuilt test images, and there won't be while the images
-carry Qualcomm/Motorola firmware: that firmware isn't ours to share. Phone
-tests have to wait until the image loads the firmware from the phone's own
-partitions (as stock Android does), or until you build it yourself with
-`mainline/firmware/extract.sh` on your own phone. For reference, there are two
-ways to run the full image, and both **erase userdata**:
-
-- a test run (`mainline/android/test-boot.sh run`) flashes the B slot's system
-  and vendor, then `fastboot boot`s the mainline kernel; the active slot stays
-  A, so a plain reboot returns to your installed ROM (whose data is gone);
-- the installation (`mainline/android/install-slotb.sh`) also flashes
-  `boot_b` and makes slot B active. **This can hard-brick the phone** if slot
-  B's firmware isn't good; we advise against it for now. See "Know before you
-  use it" above and `SLOT-SWITCH-252.md`.
-
-Only do this on a phone whose data you don't need. The build makes enforcing
-images by default and then insists on a bring-up timer (`SELINUX`,
-`SELINUX_NO_RETURN` in `mainline/android/build.sh`).
-
-### 4. Testing with your own firmware (kernel-only boot)
-
-The full Android image is heavy to build (a LineageOS 24.0 tree, ~100 GB
-of memory plus swap). The light route is the **kernel-only test boot**:
-a mainline kernel with a small initramfs that probes the hardware and
-writes a report to the kernel log. You start it with `fastboot boot`: it
-runs from RAM, writes nothing to the phone, and the next reboot is back on
-your installed ROM. This is how our first boots were tested
-(`docs/mainline/FIRST-BOOT.md`, `BOOT2.md` ... `BOOT6.md`), and it's
-enough to check e.g. the Himax panel and touch.
-
-**Your firmware stays with you.** The partitions and everything extracted
-from them, and any boot image built with them, contain Qualcomm/Motorola
-firmware (and your phone's own data): never share, upload or attach them,
-not in an issue either. Send logs only.
-
-1. **Copy three partitions off the phone.** Boot LineageOS recovery, turn
-   on ADB there (Advanced > Enable ADB), and check the active slot
-   (`adb shell getprop ro.boot.slot_suffix`, e.g. `_a`). Then, for that
-   slot:
+1. **Copy three partitions from the phone.** Start LineageOS's recovery, choose
+   "Advanced", "Enable ADB", and look up the active slot with
+   `adb shell getprop ro.boot.slot_suffix`. For slot `_a`:
 
    ```
+   adb root
    adb exec-out "dd if=/dev/block/by-name/modem_a bs=1M 2>/dev/null" > modem_a.img
    adb exec-out "dd if=/dev/block/by-name/bluetooth_a bs=1M 2>/dev/null" > bluetooth_a.img
    adb exec-out "dd if=/dev/block/by-name/vendor_a bs=1M 2>/dev/null" > vendor_a.img
    ```
 
-   This only reads. If `/dev/block/by-name` is missing, look under
-   `ls /dev/block/platform/*/by-name/`. Compare `sha256sum` on the phone
-   and on the PC to be sure the copy is complete.
+   Compare each copy with the phone, to be sure that it is complete:
+   `adb shell sha256sum /dev/block/by-name/modem_a` and `sha256sum modem_a.img`.
 
-2. **Extract the firmware** (`docs/mainline/FIRMWARE.md`):
+2. **Take the firmware out of them** (`docs/mainline/FIRMWARE.md`):
 
    ```
    mainline/firmware/extract.sh --out ~/fw-stage \
        --vendor vendor_a.img --modem modem_a.img --bt bluetooth_a.img
    ```
 
-3. **Build the kernel and boot image** (`docs/mainline/FIRST-BOOT.md`,
-   "Build from scratch"): clone torvalds/linux, check out `v7.4`
-   (`87b69755cfd3`, the series is against it), `git am
-   mainline/patches/*.patch`, then
+3. **Build kernel and boot image** (`docs/mainline/FIRST-BOOT.md`, "Build from
+   scratch"). With Linux v7.4 and our patches in `~/linux`:
 
    ```
-   KSRC=~/linux FW_STAGE=~/fw-stage FW_EFS=0 FW_SENSORS=0 \
-       mainline/build.sh all
+   KSRC=~/linux FW_STAGE=~/fw-stage FW_EFS=0 FW_SENSORS=0 mainline/build.sh all
    ```
 
-   `FW_STAGE` reuses step 2's output; `FW_EFS=0 FW_SENSORS=0` leave out
-   the per-phone files (IMEI copies, sensor calibration) that would
-   otherwise be read from the partition images. `build.sh` expects our
-   AOSP tree for clang and `mkbootimg` (`~/android/doha-24.0`): point it at
-   your own LLVM/clang and an `mkbootimg.py`, and adjust paths; patches
-   for that are welcome.
+   `FW_EFS=0 FW_SENSORS=0` leave out the files that are unique to your phone. The
+   script expects clang and `mkbootimg` from an Android source tree
+   (`~/android/doha-24.0`): point it at your own. This image contains firmware of your
+   phone, so keep it to yourself.
 
-4. **Boot it** from fastboot (power + volume down):
-   `fastboot boot ~/doha/mainline/boot-mainline-7.img` (`OUTDIR` changes
-   that folder). Don't use `fastboot
-   flash`. The init runs its checks and reboots after a while; a long
-   press on power also brings you back.
+4. **Start it** from the bootloader (Power and Volume down) with `fastboot boot
+   ~/doha/mainline/boot-mainline-7.img`. Use `boot`, not `flash`. It restarts by
+   itself after a while; a long press on Power does the same.
 
-5. **Collect the report.** Back on your ROM, the kernel log of the
-   mainline boot is in ramoops: with root adb (LineageOS: Developer
-   options > Rooted debugging, then `adb root`),
-   `adb pull /sys/fs/pstore/` right after the first boot back, before
-   another reboot clears it. Attach those files to an issue, plus which
-   variant you have and what you saw on the screen.
+5. **Collect the report** right after the first start of your own ROM, with root adb
+   (on LineageOS: Developer options, "Rooted debugging"): `adb root`, then `adb pull
+   /sys/fs/pstore/`. The next restart erases it.
 
-### Using an AI assistant (Gemini etc.)
+**Using an AI assistant?** The documents are plain text and can be read on their own.
+Lines marked **guess** weren't checked. Please say in a report what you saw on the
+phone and what the assistant told you.
 
-The docs are plain markdown and were written to be self-contained: upload
-`docs/mainline/ANDROID-USERSPACE.md` plus the subsystem doc for the area you
-look at, and the relevant patches. Statements marked **guess** were not
-verified; everything else was checked on hardware or in source. Please say
-in a report what was tested on the phone and what came from the assistant.
+## Licences
 
-## Reporting back
+- Kernel patches, kernel configuration and the small test system
+  (`mainline/patches/`, `mainline/initramfs/`): **GPL-2.0**, like Linux. Patches keep
+  the licence named in the files they change.
+- The Android product, services and scripts: **Apache-2.0**, like Android. Patches to
+  other projects keep that project's licence.
+- Documents, this README included: **CC-BY-4.0**.
 
-Open an issue in this repo with: your variant (step 1), what you did, and the
-logs as attachments (`dmesg`, `adb logcat -b all -d`, `/sys/fs/pstore/*`
-after a failed boot).
-
-## Layout
-
-- `mainline/patches/`: kernel patches, applied on top of Linux (see
-  `mainline/build.sh`)
-- `mainline/config-*.fragment`, `cmdline-doha.txt`: kernel config and
-  command line
-- `mainline/initramfs/`: the small initramfs used for kernel-only test boots
-- `mainline/firmware/`: scripts that extract the firmware from your own
-  phone's partitions (no firmware is in this repo)
-- `mainline/android/`: the Android product (`device/`), patches to AOSP
-  projects, Mesa build, the modem and sensor services, and the test scripts
-- `mainline/userspace/pins.txt`: pinned userspace sources;
-  `qcom-open-daemons` (clean-room radio, GNSS, sensors and other
-  services) is at github.com/christiaan/qcom-open-daemons, pinned commit
-  `0ddbb85e2729841581f5952d97d26a1f8e9e7207` on its `main` branch
-- `mainline/tests/run-host-tests.sh`: runs the host selftests of the scripts,
-  without a phone. Known failures: the coverage check for `volte-probe.sh` and
-  `deepsleep-check.sh` (the runner doesn't list them; they pass on their own)
-  and, only in this copy, `smoke-test-serial-selftest`, which tests a script
-  that isn't in this repository
-
-Build scripts assume our build host's layout (`~/android/...`, containers);
-expect to adapt paths.
-
-## License
-
-- Kernel patches (`mainline/patches/`), kernel config fragments and the
-  initramfs (`mainline/initramfs/`): GPL-2.0, like the Linux kernel
-  (`LICENSES/GPL-2.0.txt`). Individual patches keep the license stated in
-  the files they touch.
-- The Android product, AOSP patches, services and scripts under
-  `mainline/android/`, `mainline/firmware/` and `mainline/userspace/`, and
-  the other scripts: Apache-2.0, like AOSP (`LICENSES/Apache-2.0.txt`).
-  Patches to AOSP or other projects keep that project's license.
-- Documentation (`docs/`, this README): CC-BY-4.0
-  (`LICENSES/CC-BY-4.0.txt`).
-
-No firmware is included; it stays under its owners' terms and is extracted
-from your own phone.
+The full texts are in [`LICENSES/`](LICENSES/). Firmware isn't included, and none of these
+licences covers it.

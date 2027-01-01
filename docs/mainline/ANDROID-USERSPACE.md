@@ -199,7 +199,7 @@ SurfaceFlinger (HWC3 AIDL client)
 | **Sensors** | Generic AIDL sensors HAL on top of the **IIO** subsystem (`hardware/interfaces/sensors/aidl` exists; AOSP's `iio-sensors-hal`-like HAL is not in tree, **guess**) | Accel/gyro/proximity/light via IIO drivers | medium | Which sensors doha has: SX933x SAR and VL53L0X (STATUS); the main accel/gyro/ALS are on the ADSP SLPI/sensor hub or I2C? not verified here. If they are ADSP-only, the sensor hub (fastrpc/SSC) is closed and the plan changes. Verify in the downstream DT |
 | **Wi-Fi** | `android.hardware.wifi` AIDL (`hardware/interfaces/wifi`) with the generic wifi legacy HAL on **ath10k snoc** (WCN3990) + wpa_supplicant/hostapd from AOSP, via `nl80211` | ath10k_snoc node, `board-2.bin`, `wlan_msa_mem`; **needs modem remoteproc running** (STATUS) | medium once the modem boots | The `wifi.vendor.*` Qualcomm vendor HAL is dropped; ath10k's `cfg80211` is stock. Firmware `wlanmdsp`-style files come from the vendor partition |
 | **Bluetooth** | `android.hardware.bluetooth` AIDL default HAL using the HCI user channel (`/dev/hci0`) with the kernel `hci_qca` + serdev | serdev UART node with 4 supplies (done, `BLUETOOTH.md`) | low | WCN3950 firmware `cmnv12.bin`, `cmbtfw12.tlv` in `/vendor/firmware/qca`; the BD address has to be set from `ro.boot.btmacaddr` before use (unconfigured controller). The Qualcomm `btproperty`/`bt_adv` userspace is not needed |
-| **Power / thermal** | `PRODUCT_USES_PIXEL_POWER_HAL` is already used; keep it (it writes cpufreq/sysfs hints, not Qualcomm-specific; paths must be re-pointed). Thermal: `android.hardware.thermal` AIDL default HAL with `thermal_info_config` mapping mainline `thermal_zone*` | tsens + thermal zones (STATUS: ours, 15 zones read on hardware), cpufreq (STATUS: ours, scales; #232) | low-medium | Power HAL `power.stats` can start empty |
+| **Power / thermal** | The regular build's libperfmgr HAL with the paths re-pointed (section 38; until #1093 the images had AOSP's example HAL, which does nothing). Thermal: `android.hardware.thermal` AIDL default HAL with `thermal_info_config` mapping mainline `thermal_zone*` | tsens + thermal zones (STATUS: ours, 15 zones read on hardware), cpufreq (STATUS: ours, scales; #232) | low-medium | Power HAL `power.stats` can start empty |
 | **Health / battery** | **Default health AIDL** (`android.hardware.health-service.example` style) reading `/sys/class/power_supply` | A `power_supply` for the battery. The PMI632 driver (#153) is built into the Android kernel since #302, report only, with a capacity estimated from the voltage. **No QG (fuel gauge) driver**, so no current, charge counter or cycle count (`PMI632-CHARGER.md`) | medium (see the Charger and fuel gauge row in SM6125-STATUS.md; charging: open) | aospm used exactly this over the SMB2 driver. For early milestones set `ro.charger.disable_init_blank`, report a static battery via a `dummy` power_supply (kernel `test_power`), then replace |
 | **Camera** | None (as the task says). Provide only `android.hardware.camera.provider` absent; remove camera features from the manifest and `PRODUCT_COPY_FILES` feature XML | none | trivial | Apps that need a camera will see none. STATUS puts CAMSS far away |
 | **Codecs** | Software `c2.android.*` only at first. Later Codec2 V4L2 (`android.hardware.media.c2` with `libcodec2_v4l2`, in `external/v4l2_codec2` if present, **guess**) on the **Venus** driver | Venus on SM6125: **missing** (STATUS) | low now, high later | Not needed for first usable phone; video playback runs in software |
@@ -255,6 +255,8 @@ SurfaceFlinger (HWC3 AIDL client)
   it on would mean selecting a carrier MBN through PDC, which writes the
   modem's persistent config, and that needs the owner's explicit OK first.
   Nothing in our images or tools turns IMS on or writes EFS/NV.
+  **Outdated since 2026-12-24:** IMS is on, and since 2026-12-30 `mbn_fallback`
+  selects a carrier MBN for operator B's SIMs (VOLTE-PLAN.md section 11).
 - **Data path.** `netmgrd`'s clean-room version needs `rmnet`
   (mainline `rmnet` + IPA in the kernel, **not** downstream `rmnet_data`).
   The IPA node probes and the modem handshake is done (#197); no data session tested yet (see SM6125-STATUS.md).
@@ -285,6 +287,32 @@ SurfaceFlinger (HWC3 AIDL client)
   2026-12-05". `fpctzapp` used **no `qseecomd` listener** in the traced
   commands (its start-up is still untraced); keymaster64 (command 0x10b)
   and gatekeeper (RPMB) did.
+
+- **The system side as built** (2026-12-31). Enrol and unlock work on the
+  test unit (FPC). Not tested: a touch during suspend, the lockout, after a
+  reboot, removing a finger, Egis units. Results and the way back:
+  `fingerprint-mainline.md`, "Status". The bullets above are the plan from
+  before.
+  - Drivers, TrustZone's listeners (`tz-listenerd`, two processes) and the HAL
+    start one after the other from `rootdir/fingerprint/doha-fingerprint.rc`,
+    only with `ro.vendor.hw.fps_id=fpc`. The HAL is declared and the feature is
+    there only for `ro.boot.product.hardware.sku=fpc`. Both properties are set
+    at `on init`, which waits for `doha_fps_id.sh` (5 s at most): before
+    servicemanager reads the manifest. The SKU stays empty on other phones.
+    Off: `androidboot.doha.fingerprint=0` on the kernel command line.
+  - The trustlets come from each phone's own modem partition, mounted read only
+    at `/vendor/firmware_mnt` (`fstab.doha`, #1091); the image has none.
+  - Gatekeeper is AOSP's software one, compiled unchanged into a service of our
+    own (`gatekeeper/`), on every doha. After a PIN check that succeeded for a
+    challenge (adding a finger, or an app's PIN prompt with a keystore key), it
+    tells a child process, which keeps the secret in locked memory for up to 10
+    minutes. When the fingerprint HAL asks for that challenge over
+    `/dev/socket/tz_gk_token`, the child gets a token from TrustZone's
+    Gatekeeper (qcom-open-daemons, `daemons/gatekeeper-tz`). A process and not
+    a thread, because the HMAC key that keystore shares with the HAL is lost
+    with the HAL's process until the next boot. A third process starts the
+    child again after a crash, three times at most.
+  - Check: `mainline/android/fingerprint-check.sh`.
 
 ### Keymaster / KeyMint, Gatekeeper
 
@@ -465,7 +493,8 @@ told the device is verified when it is not.
   unit address. `/data` f2fs/ext4 with `fileencryption`: FBE via inline
   encryption on eMMC needs the ICE (`qcom,sm6125-ice`, **missing**
   in STATUS; **guess**) so start with `fileencryption=aes-256-xts` without
-  `inlinecrypt` (software crypto; slower).
+  `inlinecrypt` (software crypto; slower). Dropped after p1261: `/data` isn't
+  encrypted, as in the regular build (#1093, LINEAGE-PARITY.md).
 - **ueventd.** Replace `ueventd.qcom.rc` device nodes: add `/dev/dri/*`,
   `/dev/dma_heap/*`, `/dev/qseecom` (Route A), `/dev/hci*`, `/dev/rpmsg*`,
   `/dev/qrtr*`; remove `/dev/ion`, `/dev/kgsl-3d0`, `/dev/msm_*`, `/dev/ipa`
@@ -635,7 +664,8 @@ new product with AOSP generic HALs only.
   and writes `device/motorola/amogus_doha_mainline-kernel/`: `Image.gz-dtb`
   and `dtbs/sm6125-motorola-doha.dtb` from `$KOUT` (the output of
   `mainline/build.sh config kernel`; since M1 with `ANDROID=1`, default `~/android/doha-mainline-kernel-out-m1`), and `kernel.mk` with the command line
-  from `mainline/cmdline-doha.txt` plus `CMDLINE_EXTRA`, the kernel release
+  from `mainline/cmdline-doha.txt` (without `ADB_KEY` changed so that no kernel
+  text shows on the display, section 37) plus `CMDLINE_EXTRA`, the kernel release
   and the `Image.gz` hash. It also runs the Rust unit tests of
   `qcom-open-daemons` at its pinned commit (#358), with cargo and the
   `libc` crate of the source tree, and stops if one fails (log
@@ -677,7 +707,8 @@ new product with AOSP generic HALs only.
   `system_<slot>` + `vendor_<slot>` one 3858759680-byte super (LP metadata
   at the start of `system_<slot>`, `androidboot.super_partition=system`
   on the command line, added by the build), holding `system`,
-  `system_ext`, `product` and `vendor` (EROFS) in group
+  `system_ext`, `product` and `vendor` (EROFS; after p1261 only
+  `vendor`, the others ext4, GAPPS.md) in group
   `doha_dynamic_partitions` (super minus 4 MiB). No GPT change, and the
   other slot's `boot`/`system`/`vendor` keep the 4.14 LineageOS (not
   `/data` and `/metadata`, which both slots share: see "What M1 needs
@@ -692,7 +723,7 @@ new product with AOSP generic HALs only.
   0, offsets kernel 0x8000 / ramdisk 0x1000000 / tags 0x100 / dtb
   0x1f00000, `Image.gz` with the DTB appended plus the DTB in the dtb
   section. The ramdisk is Android's first-stage ramdisk instead of our
-  test init. No recovery (no recovery-as-boot either), no `dtbo` (the
+  test init. No recovery (since #1080 there is one: `RECOVERY.md`), no `dtbo` (the
   bootloader keeps applying the dtbo partition's overlay, as in all
   mainline test boots), no kernel modules.
 - **Command line** adds `androidboot.hardware=doha` (the bootloader
@@ -721,7 +752,8 @@ new product with AOSP generic HALs only.
 - **fstab.doha:** the four logical partitions with `first_stage_mount`;
   `/metadata` ext4; `/data` f2fs with software FBE
   (`aes-256-xts:aes-256-cts:v2`, no `inlinecrypt`, no metadata
-  encryption, which needs Android's `dm-default-key`); zram swap; SD
+  encryption, which needs Android's `dm-default-key`), no encryption at all
+  after p1261 (#1093); zram swap; SD
   card on `soc@0/4784000.mmc`.
 - **init.doha.rc:** `mount_all --early/--late`, `swapon_all`, and a
   ConfigFS USB gadget (UDC `4e00000.usb`): `ffs.adb` for M1's adb, plus
@@ -1302,8 +1334,7 @@ Also in this ticket:
   sysrq resets would lose the `recovery` reason. LineageOS recovery
   (recovery.cpp `--wipe_data` -> `WipeData`, no prompt) formats `/data` and
   `/metadata` (both `formattable` in its recovery.fstab), clears the BCB and
-  reboots into LineageOS. Motorola keeps its own data at 32 KiB of misc
-  (virtual A/B header and more): never touched.
+  reboots into LineageOS. AOSP's virtual A/B area is at 32 KiB of misc: never touched.
   Refusals (no misc, wrong size or name, failed write, read-back differs):
   the old 2 KiB are written back and read back, then the old wipe runs and the phone
   ends in the bootloader with reason `<reason>-nobcb` (fastboot is a safe
@@ -1352,9 +1383,9 @@ Also in this ticket:
   on its boot animation -> owner's power key + volume down to fastboot, then
   the same; for a run that can't risk it, `test-boot.sh return <run>` (B).
   **Clearing a BCB by hand** (fastboot can't: `fastboot erase misc` would
-  also drop Motorola's data at 32 KiB, so don't). From recovery's adb root
+  also drop AOSP's virtual A/B area at 32 KiB, so don't). From recovery's adb root
   shell or LineageOS with root:
-  `dd if=/dev/zero of=/dev/block/by-name/misc bs=832 count=1
+  `dd if=/dev/zero of=/dev/block/by-name/misc bs=2048 count=1
   conv=notrunc,fsync` (or put back the saved copy:
   `dd if=/metadata/doha/misc-before.bin of=/dev/block/by-name/misc bs=2048
   count=1 conv=notrunc,fsync`). Any completed action in recovery's menu
@@ -1656,7 +1687,8 @@ from boot, `input.txt` from `test-boot.sh input`, `dmesg-late.txt`,
   50 s (drm_hwcomposer's first modeset re-inits the panel) and on each
   wake. Touch never started, not even at first boot. Fix (`device.mk`):
   both variants' blobs from the vendor tree go into the first-stage
-  ramdisk at `/lib/firmware/qcom/sm6125/motorola/doha/` (the built-in
+  ramdisk at `/lib/firmware/qcom/sm6125/motorola/doha/` (since #1091
+  `/lib/firmware/` and `/vendor/firmware/` themselves; the built-in
   driver's load at ~2 s comes before init and finds them there, as with
   boot 6's initramfs) and into `/vendor/firmware/qcom/sm6125/motorola/doha/`,
   with `firmware_class.path=/vendor/firmware` (`BoardConfig.mk`) for a load
@@ -1820,12 +1852,13 @@ kept their pids from 129 s to 621 s, and the kernel log from boot to
   `failed to load a630_sqe.fw` at every open). **Variant note:** every
   phone gets the test unit's zap image. It is Motorola-signed, so it
   should load on any doha's TZ (**guess**, untested on other units); once M7 mounts the modem partition, the files can come from
-  each phone's own `/image` instead.
+  each phone's own `/image` instead. (Done in #1091, `FIRMWARE.md`.)
 - **Don't publish these images:** since M5 `super_system.img` carries
   Qualcomm/Motorola firmware (SQE, and the zap shader from the test
   unit's modem backup), which `stage-firmware.sh` says must never be
   published. Fine for test boots; a release would need the files from
-  each phone's own partitions at runtime.
+  each phone's own partitions at runtime. (#1091 does that for all but the small
+  files of the vendor tree, `FIRMWARE.md`.)
 - `vendor.minigbm.debug=nocompression` stays: buffers are linear. UBWC
   needs the DPU and the GPU to agree on the layout; untested.
 
@@ -2463,6 +2496,15 @@ Test plan for the next image (phone plugged in, adb on, no SIM needed):
 
 ### p1215b: host port wedged after boot (desk analysis 2026-12-15)
 
+**What helps (2026-12-31, p1256b):** rebind the PC's USB host controller
+(`mainline/host/doha83-usb-port controller BUS PORT`, as root). The port wedged after an update, and again after a
+power-off for a SIM swap; then ports 1-2 and 1-3 both failed with error -71,
+and moving the cable between them, a port reset and `off`/`on` didn't help.
+Rebinding the controller did, within 5 s, without touching the phone, so the
+fault is on the PC's side. Every other device on that controller drops out for a
+moment. Cause not known; the phone had started with the cable in
+each time.
+
 Full analysis: `~/doha/mainline/m5-orchestration/research/usb-254-p1215b.md`.
 Likely trigger (already in p1215a, which survived it once): init binds
 the UDC for adb at about 64 s, usbd asks the gadget HAL for the same
@@ -2473,8 +2515,10 @@ the host was enumerating. Changes made for it:
    does nothing (no `none` step, no UDC yank).
 2. Keyed test builds (`ro.vendor.doha.adbkey_build=1`) run `svc power
    stayon usb` at `sys.boot_completed=1` (`rootdir/test/doha-test.rc` since
-   #231, formerly `doha-usb-boot.rc`); never in release images. Release builds still suspend with the link active
-   (dwc3-qcom holds no wakeup source): a kernel task, not filed yet.
+   #231, formerly `doha-usb-boot.rc`); never in release images. Since #1043
+   only with the bring-up timer: the kernel itself stays awake while a
+   computer uses USB (patches 0065 and 0290, USB.md "Awake while a computer
+   uses USB").
 3. `doha-usb-dmesg.sh` (keyed builds only since #231) copies at most 60 early dwc3/udc/gadget/ffs/
    configfs lines to kmsg at `sys.boot_completed=1` (prefix `early-usb:`),
    so the bring-up window survives in pstore.
@@ -2828,7 +2872,8 @@ name ends in `-adbkey`) contain:
   the area and logs `-nowipe` and reboots to the bootloader if it is not zero (since backlog 556
   all 64 MiB, with the superblocks written last).
 - `doha_adbwifi`: adb over Wi-Fi that wakes the phone.
-- `doha_stayon`: keeps the phone awake while a cable is plugged in.
+- `doha_stayon`: with the bring-up timer, keeps the screen on while a cable is
+  plugged in; without it, undoes that setting once (#1043, USB.md).
 - `doha_usb_dmesg`: copies the early USB log lines to the kernel log.
 - `doha_bootlog`: once per boot, copies the previous boot's pstore console and
   dmesg to `/data/local/tmp/bootlogs/<start>-<reason>/` (newest 10) and posts a
@@ -3239,8 +3284,8 @@ profiles` x12 and `Failed to mount optional controller schedtune`. 0 avc.
   `/dev/stune` is an empty tmpfs dir and those joins fail with ENOENT.
   Harmless noise: the same names map to cpu/cpuset groups in the newer
   profile files, and with schedtune gone nothing is lost but the legacy
-  boost. A cleaner fix is a vendor `task_profiles.json` override; not done
-  (needs an image test of which names it must redefine).
+  boost. Wrong: nothing joined a `cpu` group at all. Fixed with a vendor
+  `task_profiles.json` (section 38).
 - **EACCES** is the kernel's v1 attach check, not DAC or SELinux: the
   `cpu` (/dev/cpuctl) and `cpuset` (/dev/cpuset) hierarchies are cgroup v1,
   and `__cgroup1_procs_write()` in this tree allows only root or a writer
@@ -3747,3 +3792,215 @@ downstream-only attribute. The radio HAL's own data format sets QMAPv4 UL
 aggregation as a *format flag* only and the modem allows one UL datagram
 (`data.rs`, comment in the constants block near the top), so on mainline there is nothing to
 aggregate. So qod PR 28 is dead code on this kernel either way.
+
+## 37. Charging while switched off: the picture, and no log text (#1051, 2026-12-30, desk, not run yet)
+
+On p1249-install the screen showed the scrolling kernel log instead of the
+battery. The phone was in charger mode and charged, but `vendor.charger`
+(`android.hardware.health-service.example --charger`) got a SIGSEGV about
+0.25 s after its start, and init started it again every 5 s
+(`~/doha/mainline/logs/p1249-charger/pstore.txt`). It never lived long enough
+to switch the screen off, or to switch the phone off 10 s after the cable is
+pulled.
+
+### Cause
+
+minui picks its buffer format from `ro.minui.pixel_format`. The mainline device
+tree didn't set it, and minui then allocates an RGB565 buffer (16 bits per
+pixel), while all its drawing code writes 32 bits. `gr_init` only prints "Only
+4-byte pixel formats supported" (to stdout, so not in our log) and reports
+success. The first `gr_clear()` writes about 9.9 MB into a buffer of 5 MB. The
+regular build gets `RGBX_8888` from `device/motorola/common`.
+
+The log has no backtrace, so this is shown by a host test, not read from the
+phone: minui and `healthd_draw.cpp` from our source tree, unchanged, on a fake
+1080x2280 display with msm's line length rule and the pictures of the image.
+
+| `ro.minui.pixel_format` | result |
+|---|---|
+| not set | the same `No system font` line, then SIGSEGV in `gr_clear()`, called by the first `redraw_screen()` |
+| `RGBX_8888` | battery ring with "85%"; blank, unblank and drawing again work |
+
+On the phone the crash also comes right after the step before the first drawing
+(`device unplugged` at 4504.443, crash_dump at 4504.510).
+
+### Fix
+
+- `TARGET_RECOVERY_PIXEL_FORMAT := RGBX_8888` in `BoardConfig.mk`. The build
+  writes it to `/vendor/build.prop`; AOSP's policy already lets the charger read
+  it. The display driver offers this format (XBGR8888) on every plane, whatever
+  the panel. No AOSP patch.
+- An image **without** `ADB_KEY` gets `console=null vt.global_cursor_default=0`
+  instead of `fbcon=font:TER16x32` (`image_cmdline` in `build-guards.sh`): no
+  kernel text and no cursor on the display, at boot or while charging. fbcon
+  still starts and shows an empty screen, so the order in which the display
+  comes up is the same. The line gets 20 bytes longer: 493 of 511 for the
+  arguments of p1249-install. Test images keep the text until the picture comes.
+- `container-build.sh` refuses an image with the wrong one of the two, without
+  `ignore_loglevel`, or without the pixel format.
+
+ramoops keeps the complete log: pstore's console is enabled whatever `console=`
+says. Checked with the p1250k kernel in QEMU, with a restart in between: both
+command lines gave 293 lines in `console-ramoops-0`, from "Booting Linux" to a
+debug-level line written last. The text screen (`/dev/vcs1`) had 847 characters
+with `console=tty0` and none with `console=null`.
+
+With `console=null`, `/dev/console` can't be opened. Android's init expects that
+(`SetStdioToDevNull`), and its `console` shell only starts with `ro.debuggable=1`.
+
+### Phone test
+
+About 5 minutes, someone at the phone, normal 500 mA PC port. Battery between
+20 and 95 %. Once with a test image, once with an image without `ADB_KEY`.
+
+1. Switch the phone off with the cable out. Wait 10 s, plug the cable in, touch
+   nothing for 30 s.
+2. Press the power button shortly (under 1 s). Wait until the screen is off.
+3. Pull the cable. After 15 s plug it in again and wait for the picture.
+4. Hold the power button for 3-4 s, and let go when the picture disappears.
+5. When Android is up, on the test image:
+   `adb root; adb shell cat /sys/fs/pstore/console-ramoops-0 > charger.txt`, then
+   `grep -cE "charger.*SIGSEGV" charger.txt` and `grep 'charger: .*rebooting' charger.txt`.
+
+| | PASS | FAIL |
+|---|---|---|
+| Picture (1) | ring with the right percentage in the middle of the screen, teal, not orange or brown | log text, black for 30 s, wrong colours, or a skewed picture |
+| Screen off (1) | dark, backlight off, about 7 s after the picture came | stays on longer than 15 s |
+| Short press (2) | the picture again, off again after about 7 s | nothing, or log text |
+| Cable out (3) | the picture for a few seconds, the phone off after about 10 s; plugging in brings the picture back | the picture stays, or the phone is still on after 20 s |
+| Long press (4) | Android starts | the picture comes back, or nothing |
+| Log (5) | 0 crashes, one `rebooting` line | a crash; no `rebooting` line means the PMIC reset the phone, not the charger |
+| Image without `ADB_KEY` | no text or cursor at all, from the Motorola logo to the boot animation and in steps 1-4 | any text or a blinking cursor |
+
+Both panels need it. The Himax phone is in daily use, so there only when the
+owner asks for it.
+
+### Sources
+
+- LineageOS `bootable/recovery` commit `6c0ade30` ("minui: drm: Add support for
+  DRM_FORMAT_XRGB8888"), which says that RGB565 doesn't work with minui. No
+  report of this crash on a mainline kernel was found.
+- AOSP `build/soong/scripts/gen_build_prop.py`: the `TARGET_RECOVERY_*` values
+  "are also needed under charger mode (via libminui)".
+- Kernel v7.4: `kernel/printk/printk.c` (`console_setup`, `register_console`),
+  `fs/pstore/platform.c`, `drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.c`.
+
+## 38. Power HAL (#1093)
+
+Until 2027-01-01 the product had AOSP's `android.hardware.power-service.example`.
+It accepts every hint and does nothing, so a touch or an app start only raised
+the clocks once the load was there, and the phone felt sluggish. The regular
+build has `android.hardware.power-service.moto-common` (Google's libperfmgr HAL,
+`device/motorola/common/power-libperfmgr`) with `powerhint.json` from
+`device/motorola/amogus`. The mainline product now uses the same HAL, and
+`rootdir/power/powerhint.json` is the same file on mainline's nodes.
+
+| Regular node | Mainline |
+|---|---|
+| cpufreq min and max of both clusters | the same paths and values |
+| kgsl devfreq `min_freq`, `max_freq` | `/sys/devices/platform/soc@0/5900000.gpu/devfreq/5900000.gpu/`, the same values. Without a hint the maximum is 950 MHz; the regular file forgets that (LINEAGE-PARITY.md, "Regular build has a bug here") |
+| kgsl `max_pwrlevel` 1 and 0, `min_pwrlevel` 0 | `max_freq` 900 and 950 MHz, `min_freq` 950 MHz |
+| kgsl `idle_timer` 80 / 2000 ms, `force_rail_on`, `force_clk_on` | the GPU's `power/autosuspend_delay_ms`, 66 (the driver's own) / 2000 ms |
+| schedtune boost 10, 40 on a touch, and `prefer_high_cap` 1 on a touch or an app start | `/dev/cpuctl/top-app/cpu.uclamp.min` 10, and 60 on a touch or an app start. Not the same unit: uclamp is a floor in percent of a big core. A little core has 56 (573 of 1024), so 60 keeps the app on the big cores, as `prefer_high_cap` does; 40 leaves it on the little ones |
+| `sched_boost` | none: this kernel has no such switch |
+| CPU to DDR bandwidth (`cpu-cpu-ddr-bw`, `cpu*-cpu-ddr-lat`) | none needed: each CPU and GPU clock has its own DDR vote (INTERCONNECT.md, #310). The touch floor (1804.8 and 1536 MHz) votes 12.4 GB/s, above the regular build's 10.3. An app start asks for 13.8 GB/s there and gets 8.1 from the CPU floor here, 14.4 while the GPU is on |
+| F2FS `gc_urgent` by block device name | through init's link `/dev/sys/fs/by-name/userdata`: mmcN isn't fixed on mainline |
+| `/dev/cpu_dma_latency` | the same |
+| double tap to wake | left out, the touch driver has none (#999) |
+| `EXPENSIVE_RENDERING` (GPU at 820 MHz, CPU floors) | left out: it made scrolling worse, see below |
+
+How long a touch boost lasts: the HAL rounds each hint up to 1.4 s (5.65 s at
+most). On 4.14 it also watches the display's `idle_state` file and stops when
+nothing is drawn: 0.27 s per hint on average in a bug report of 2026-11-15 (522
+hints, 139 s). Mainline's display driver has no such file, so here a boost runs
+its full 1.4 s. The HAL logs "Unable to open fb idle state path" once for it.
+
+The HAL writes the no-hint values when it starts, so one that died during a hint
+leaves no minimum behind. The thermal limits win from it: when the maximum is
+below the minimum, cpufreq lowers the minimum.
+
+The boost of the app on screen needs that app in the `top-app` group, and it
+wasn't: because of first API level 28, libprocessgroup's profiles join
+schedtune groups, which this kernel lacks (section 30), so on p1263 all 1749
+threads were in the root `cpu` group and the top-app group was empty.
+`rootdir/task_profiles.json` (`/vendor/etc/task_profiles.json`, read last) puts
+AOSP's own profiles back, which join the `cpu` groups.
+
+Measured on the test unit (2027-01-01, p1263-alpha, scripted swipes, the arms in
+mixed order, mean over the rounds). "Late" is gfxinfo's share of janky frames;
+the launcher part is the app drawer, SystemUI the notification shade.
+
+| Arm, rounds | Late: launcher | Settings | SystemUI | SurfaceFlinger missed | Cold / warm app start |
+|---|---|---|---|---|---|
+| Before, 4 | 47 % | 6.8 % | 32 % | 19 % | 794 / 133 ms |
+| CPU floors only, 4 | 22 % | 5.0 % | 20 % | 9 % | 744 / 120 ms |
+| uclamp 40 only, 4 | 45 % | 6.4 % | 31 % | 19 % | 779 / 136 ms |
+| CPU floors, GPU 600 MHz, uclamp 40, 4 | 25 % | 4.2 % | 19 % | 9 % | 738 / 113 ms |
+| With `task_profiles.json`: no boost, 4 | 45 % | 7.4 % | 23 % | 15 % | 680 / 140 ms |
+| uclamp 40 only, 4 | 34 % | 4.9 % | 20 % | 11 % | 683 / 147 ms |
+| CPU floors only, 4 | 26 % | 4.5 % | 15 % | 8 % | 660 / 124 ms |
+| CPU floors, uclamp 60, 4 | 24 % | 5.8 % | 13 % | 7 % | 650 / 112 ms |
+| The HAL without hints, 2 | 45 % | 7.4 % | 32 % | 18 % | 669 / 137 ms |
+| The HAL with all regular hints, 6 | 32 % | 5.3 % | 24 % | 13 % | 605 / 109 ms |
+| **The HAL as it is now (no `EXPENSIVE_RENDERING`), 2** | 21 % | 5.9 % | 15 % | 8 % | 604 / 94 ms |
+| The same with uclamp 40, 2 | 25 % | 5.0 % | 21 % | 9 % | 605 / 111 ms |
+
+Compare only inside a block (the framework was restarted between them). The
+CPU floor is what helps; each CPU clock brings its DDR vote along. The GPU floor
+adds nothing.
+
+`EXPENSIVE_RENDERING`: SurfaceFlinger sends it on and off for single frames, when
+it has to draw a blur or layers of another colour space itself. Each time that moved
+both CPU limits and the GPU to 820 MHz and back. Why that costs frames wasn't
+looked into.
+
+Power while scrolling is the same in every arm (about 2.1 W with the
+screen on, +-0.1 W). On a still screen the floors made no difference that stands
+out from the noise: three pairs of 20 s, without and with them, 1.12/0.99,
+0.79/0.96 and 0.84/0.86 W. Use over a whole day wasn't measured.
+
+Checked on the phone with the HAL started by hand under the new policy,
+enforcing: floors up within 50 ms of a touch and gone about 2 s after the finger
+lifts, also when the screen goes off in between; app start floors end with the
+start; the HAL didn't crash. Its only denials came from running it by hand (its
+output file, and a property that had no label yet). Labelling the GPU's whole
+`devfreq` directory for the HAL stopped every app from opening the GPU, so only
+the two limit files have the label.
+
+From an image (p1264, 2027-01-01): the HAL starts from its rc file and stays up over
+two restarts, with its labels, properties and VINTF entry right and no denials;
+the apps are in the cpu groups (`system-background` stays empty there, so its
+`cpu.shares` does nothing). Android didn't restart itself in 15 minutes. As
+shipped, 4 rounds: late frames in the launcher 26.7 % (45 to 47 % without the
+boost), Settings 5.8 %, SystemUI 20.8 %, SurfaceFlinger missed 12.1 % (18 to 19 %),
+cold app start 654 ms (669 to 794 ms). Not tested: other doha variants, battery over a day.
+
+system_server waits for this HAL: with it dead for a minute the watchdog
+restarts Android (seen when the test stopped it).
+
+`init` logs four failed `chown`/`chmod` lines on `/sys/class/sensors/dt-gesture`:
+they are in the HAL's own rc file, for the double tap.
+
+Tests: `mainline/android/tests/test_powerhint.py`, and `container-build.sh` checks
+that the HAL and its file are in the product.
+
+**Background work** (`init.doha.rc`, `on boot`): the regular build's cpusets
+(system-background on 0-1), but background on the little cores 0-3 instead of
+CPU 0 (next paragraph), plus lower `cpu.shares` for
+background, dex2oat and system-background. The regular build needs no shares,
+because schedtune groups don't divide CPU time; cpu groups do, and at the default
+weight dexopt would get as much of a CPU as the app on the screen. SurfaceFlinger's
+threads are in system-background, as in the regular build. Measured without
+background load (4 rounds each): late frames and app starts the same with and
+without the cpusets (launcher 27.5 against 25.2 %, SurfaceFlinger missed 11.1 against
+10.2 %). 
+p1264 had the regular build's background cpuset, CPU 0 only. There a force-stopped
+app took 3.4 s to go with one busy background thread and more than 36 s with eight
+(0.2 s idle), and it can't start again before that. On CPUs 0-3 it
+took 0.2 s with one busy thread, 3.2 s with four and 6.3 s with eight (at nice 10, as most
+background threads have: 0.2, 0.5 and 0.9 s). The regular build
+wasn't tested for this. Under that same load p1264's limits did keep the
+notification shade smooth (18 against 39 % late frames) and the phone cool (52
+against 81 degrees). Real dexopt doesn't run in the background cpuset; `cpu.shares`
+is what holds it back (launcher 47 against 57 % late, three noisy rounds).
+Numbers: `~/doha/mainline/logs/p1264-first/RESULTS.md`, `die2.txt`.

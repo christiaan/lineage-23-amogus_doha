@@ -1,0 +1,82 @@
+From 16036cde0fd1b27a411d8d997a465e86ae84df21 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 31 Dec 2026 14:53:46 +0000
+Subject: [PATCH] software_isp: cpu: No green cast in the dark
+
+The CPU debayer and the statistics use the upper 8 of 10 bits. Leaving out the
+lower ones makes each value 3/8 of a level too low on average, and rounding the
+averages of neighbours down adds to that. The black level was 0.06 too high as
+well: it is a fraction of 255, not of 256. That is nothing in good light, but in
+the dark the whole picture is a few levels above black: red and blue, the
+weakest channels, lost the largest part, and the white balance, measured from
+the same values, went wrong too.
+
+Take the middle of the range that a value stands for, and add the missing part
+to the sums for the white balance.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/libcamera/software_isp/debayer_cpu.cpp | 11 ++++++++++-
+ src/libcamera/software_isp/swstats_cpu.cpp | 12 ++++++++++++
+ 2 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index 3e57dc7..e1d1743 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -1353,7 +1353,16 @@ void DebayerCpu::updateLookupTables(const DebayerParams &params)
+ 			for (unsigned int j = 0; j < 3; j++)
+ 				blockCcm_[i][j] = params.combinedMatrix[2 - i][2 - j];
+ 
+-	const RGB<double> blackIndex = params.blackLevel * kRGBLookupSize;
++	/*
++	 * params.blackLevel has 1.0 for the highest of the 8-bit values. Of
++	 * samples with more bits only the upper 8 are used, and the averages of
++	 * neighbours are rounded down as well, so a value stands for the middle
++	 * of the range up to the next one. Half a level is much in the dark, and
++	 * as it was missing from all channels alike, the picture got a cast.
++	 */
++	const double middle = inputConfig_.bpp > 8 ? 0.5 : 0.0;
++	const RGB<double> blackIndex =
++		params.blackLevel * (kRGBLookupSize - 1) - RGB<double>(middle);
+ 	const RGB<double> gains = params.gains;
+ 	const RGB<double> div = (RGB<double>(kRGBLookupSize) - blackIndex).max(1.0);
+ 
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 006aff5..4446910 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -211,6 +211,16 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 		*luma++ = yVal / (16 * (div));  \
+ 	stats.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++;
+ 
++/*
++ * The lower 2 of 10 bits, which are not used, are 3/8 of a level on average,
++ * and the mean of two greens is rounded down. Without them the white balance is
++ * off in the dark.
++ */
++#define SWSTATS_ADD_LOW_BITS()        \
++	sumR += nSamples * 3 / 8;     \
++	sumG += nSamples * 5 / 8;     \
++	sumB += nSamples * 3 / 8;
++
+ #define SWSTATS_FINISH_LINE_STATS() \
+ 	stats.sum_.r() += sumR;     \
+ 	stats.sum_.g() += sumG;     \
+@@ -321,6 +331,7 @@ void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats)
+ 		SWSTATS_ACCUMULATE_LINE_STATS(1)
+ 	}
+ 
++	SWSTATS_ADD_LOW_BITS()
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
+@@ -348,6 +359,7 @@ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats)
+ 		SWSTATS_ACCUMULATE_LINE_STATS(1)
+ 	}
+ 
++	SWSTATS_ADD_LOW_BITS()
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 

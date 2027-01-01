@@ -1,0 +1,273 @@
+From 0bc7acabef44402e87a65e267ef6d11d53e087cb Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 31 Dec 2026 14:53:46 +0000
+Subject: [PATCH] android: jpeg: Less colour noise in photos in the dark
+
+The software ISP reduces no noise. From a gain of 4, smooth the colours of a
+photo and leave the brightness, which has the detail, as it is. The filter
+measures the noise in the picture itself, so it needs no calibration, and it
+keeps the edges of colours. Only photos: preview and video don't pass here.
+
+The gain comes from libcamera's metadata; put it in the EXIF data as well, which
+always said ISO 100. Make the sensitivity range of the camera match: it was a
+fixed 32-2400, and is now 100-6400 with the digital gain. The separate range for
+gain after the raw data is only for cameras with raw streams.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/android/camera_capabilities.cpp      |  15 +++
+ src/android/jpeg/chroma_noise.h          | 117 +++++++++++++++++++++++
+ src/android/jpeg/post_processor_jpeg.cpp |  38 +++++++-
+ src/android/jpeg/post_processor_jpeg.h   |   2 +
+ 4 files changed, 170 insertions(+), 2 deletions(-)
+ create mode 100644 src/android/jpeg/chroma_noise.h
+
+diff --git a/src/android/camera_capabilities.cpp b/src/android/camera_capabilities.cpp
+index 0b217a4..2e7b64f 100644
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -36,6 +36,9 @@ LOG_DECLARE_CATEGORY(HAL)
+ 
+ namespace {
+ 
++/* The maxDigitalGain of the software ISP's tuning files */
++constexpr float kMaxDigitalGain = 4;
++
+ /*
+  * \var camera3Resolutions
+  * \brief The list of image resolutions commonly supported by Android
+@@ -1317,6 +1320,18 @@ int CameraCapabilities::initializeStaticMetadata()
+ 	int32_t sensitivityRange[] = {
+ 		32, 2400,
+ 	};
++	const auto gains = controlsInfo.find(&controls::AnalogueGain);
++	if (gains != controlsInfo.end()) {
++		/*
++		 * ISO 100 is a gain of 1. With the digital gain of the software
++		 * ISP, as in the EXIF data: a separate range for that
++		 * (postRawSensitivityBoostRange) is only for cameras with raw
++		 * streams.
++		 */
++		sensitivityRange[0] = lround(gains->second.min().get<float>() * 100);
++		sensitivityRange[1] = lround(gains->second.max().get<float>() * 100 *
++					     kMaxDigitalGain);
++	}
+ 	staticMetadata_->addEntry(ANDROID_SENSOR_INFO_SENSITIVITY_RANGE,
+ 				  sensitivityRange);
+ 
+diff --git a/src/android/jpeg/chroma_noise.h b/src/android/jpeg/chroma_noise.h
+new file mode 100644
+index 0000000..ea45559
+--- /dev/null
++++ b/src/android/jpeg/chroma_noise.h
+@@ -0,0 +1,117 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Colour noise of a photo taken in the dark (doha_android#347)
++ *
++ * The software ISP reduces no noise. In the dark that shows most as blotches
++ * of colour, which can go without a loss of detail: the detail is in the luma,
++ * which stays as it is.
++ *
++ * Each colour sample becomes the mean of itself and the 4 samples on each side,
++ * first up and down, then left and right. A sample that differs more than the
++ * noise can explain has another colour and doesn't count, so the edges stay.
++ * The noise is measured in the picture itself, so it holds for each sensor, gain
++ * and tuning.
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <math.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <vector>
++
++/*
++ * The standard deviation of the noise in interleaved U and V. From samples a
++ * few apart, as interpolation makes neighbours alike. The median ignores edges.
++ */
++inline double chromaNoise(const uint8_t *uv, unsigned int stride,
++			  unsigned int width, unsigned int height)
++{
++	constexpr unsigned int kDistance = 4;
++	std::array<uint32_t, 256> histogram{};
++	uint32_t total = 0;
++
++	for (unsigned int y = 0; y < height; y += 8) {
++		const uint8_t *row = uv + static_cast<size_t>(y) * stride;
++		for (unsigned int i = 0; i + 2 * kDistance < 2 * width; i++, total++)
++			histogram[abs(row[i + 2 * kDistance] - row[i])]++;
++	}
++	if (!total)
++		return 0;
++
++	/* A bin holds the differences from half a level under to half above it */
++	double below = 0;
++	unsigned int bin = 0;
++	while (below + histogram[bin] < total / 2.0)
++		below += histogram[bin++];
++	const double part = (total / 2.0 - below) / histogram[bin];
++	const double median = bin ? bin - 0.5 + part : 0.5 * part;
++
++	/* Of the difference of two samples with normally distributed noise */
++	return median / 0.954;
++}
++
++/* \a width and \a height are in samples of U and V, strides in bytes */
++inline void smoothChroma(const uint8_t *src, unsigned int srcStride,
++			 uint8_t *dst, unsigned int dstStride,
++			 unsigned int width, unsigned int height, double noise)
++{
++	constexpr int kRadius = 4;
++	/* Rounded, 1 / (2 * kRadius + 1) in 16 bits */
++	constexpr int32_t kScale = 65536 / (2 * kRadius + 1);
++	/* The second pass gets less noise */
++	const int16_t limitDown = std::clamp<long>(lround(3 * noise), 1, 60);
++	const int16_t limitAcross = std::clamp<long>(lround(2 * noise), 1, 40);
++	const unsigned int bytes = 2 * width;
++
++	if (!width || !height)
++		return;
++
++	/* Simple loops over a row, which the compiler makes vector code of */
++	std::vector<int16_t> sums(bytes);
++	auto add = [&](const uint8_t *centre, const uint8_t *other, int16_t limit) {
++		int16_t *sum = sums.data();
++		for (unsigned int i = 0; i < bytes; i++) {
++			const int16_t difference = other[i] - centre[i];
++			const bool alike = difference <= limit && difference >= -limit;
++			sum[i] += alike ? difference : 0;
++		}
++	};
++	auto finish = [&](const uint8_t *centre, uint8_t *out) {
++		for (unsigned int i = 0; i < bytes; i++)
++			out[i] = centre[i] + ((sums[i] * kScale + 32768) >> 16);
++	};
++
++	/* One row after the first pass, with a border left and right */
++	std::vector<uint8_t> padded(bytes + 4 * kRadius);
++	uint8_t *middle = padded.data() + 2 * kRadius;
++
++	for (unsigned int y = 0; y < height; y++) {
++		const uint8_t *in = src + static_cast<size_t>(y) * srcStride;
++
++		std::fill(sums.begin(), sums.end(), 0);
++		for (int k = -kRadius; k <= kRadius; k++) {
++			const int other = std::clamp<int>(y + k, 0, height - 1);
++			if (k)
++				add(in, src + static_cast<size_t>(other) * srcStride, limitDown);
++		}
++		finish(in, middle);
++
++		for (int i = 1; i <= kRadius; i++) {
++			for (int c = 0; c < 2; c++) {
++				middle[-2 * i + c] = middle[c];
++				middle[static_cast<int>(bytes) - 2 + 2 * i + c] =
++					middle[bytes - 2 + c];
++			}
++		}
++
++		std::fill(sums.begin(), sums.end(), 0);
++		for (int k = -kRadius; k <= kRadius; k++)
++			if (k)
++				add(middle, middle + 2 * k, limitAcross);
++		finish(middle, dst + static_cast<size_t>(y) * dstStride);
++	}
++}
+diff --git a/src/android/jpeg/post_processor_jpeg.cpp b/src/android/jpeg/post_processor_jpeg.cpp
+index 3796a37..56e894f 100644
+--- a/src/android/jpeg/post_processor_jpeg.cpp
++++ b/src/android/jpeg/post_processor_jpeg.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <math.h>
+ #include <string.h>
+ 
+ #include "../camera_device.h"
+@@ -20,10 +21,12 @@
+ #else /* !defined(OS_CHROMEOS) */
+ #include "encoder_libjpeg.h"
+ #endif
++#include "chroma_noise.h"
+ #include "exif.h"
+ 
+ #include <libcamera/base/log.h>
+ 
++#include <libcamera/control_ids.h>
+ #include <libcamera/formats.h>
+ 
+ using namespace libcamera;
+@@ -31,6 +34,13 @@ using namespace std::chrono_literals;
+ 
+ LOG_DEFINE_CATEGORY(JPEG)
+ 
++namespace {
++
++/* Smooth the colours of a photo from this gain on */
++constexpr double kNoisyGain = 4;
++
++} /* namespace */
++
+ PostProcessorJpeg::PostProcessorJpeg(CameraDevice *const device)
+ 	: cameraDevice_(device)
+ {
+@@ -158,6 +168,30 @@ void PostProcessorJpeg::process(Camera3RequestDescriptor::StreamBuffer *streamBu
+ 		view = { scaled_.data(), scaled_.data() + luma, streamSize_.width, streamSize_ };
+ 	}
+ 
++	/* With much gain the colour noise shows; else spare the time */
++	const ControlList &metadata = streamBuffer->request->request_->metadata();
++	const double gain = metadata.get(controls::AnalogueGain).value_or(1.0f) *
++			    metadata.get(controls::DigitalGain).value_or(1.0f);
++	if (gain >= kNoisyGain) {
++		const auto start = std::chrono::steady_clock::now();
++		const unsigned int width = view.size.width / 2;
++		const unsigned int height = view.size.height / 2;
++		const double noise = chromaNoise(view.uv, view.stride, width, height);
++
++		/* Not in place: a sample needs the original ones around it */
++		chroma_.resize(static_cast<size_t>(view.stride) * height);
++		smoothChroma(view.uv, view.stride, chroma_.data(), view.stride,
++			     width, height, noise);
++		view.uv = chroma_.data();
++
++		LOG(JPEG, Info)
++			<< "Gain " << gain << ", colour noise " << noise
++			<< " smoothed in "
++			<< std::chrono::duration_cast<std::chrono::milliseconds>(
++				   std::chrono::steady_clock::now() - start).count()
++			<< " ms";
++	}
++
+ 	const CameraMetadata &requestMetadata = streamBuffer->request->settings_;
+ 	CameraMetadata *resultMetadata = streamBuffer->request->resultMetadata_.get();
+ 	camera_metadata_ro_entry_t entry;
+@@ -188,8 +222,8 @@ void PostProcessorJpeg::process(Camera3RequestDescriptor::StreamBuffer *streamBu
+ 	if (ret)
+ 		exif.setAperture(*entry.data.f);
+ 
+-	ret = resultMetadata->getEntry(ANDROID_SENSOR_SENSITIVITY, &entry);
+-	exif.setISO(ret ? *entry.data.i32 : 100);
++	/* ISO 100 is a gain of 1, as with the vendor's HAL */
++	exif.setISO(std::clamp(lround(gain * 100), 1L, 65535L));
+ 
+ 	exif.setFlash(Exif::Flash::FlashNotPresent);
+ 	exif.setWhiteBalance(Exif::WhiteBalance::Auto);
+diff --git a/src/android/jpeg/post_processor_jpeg.h b/src/android/jpeg/post_processor_jpeg.h
+index 5997e70..4e43c64 100644
+--- a/src/android/jpeg/post_processor_jpeg.h
++++ b/src/android/jpeg/post_processor_jpeg.h
+@@ -38,4 +38,6 @@ private:
+ 	EncoderLibJpeg thumbnailEncoder_;
+ 	/* The picture at the size of the photo, if the source has another */
+ 	std::vector<uint8_t> scaled_;
++	/* Its colours without the noise, for a photo in the dark */
++	std::vector<uint8_t> chroma_;
+ };

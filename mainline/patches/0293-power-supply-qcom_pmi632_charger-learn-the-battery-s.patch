@@ -1,0 +1,610 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 14:31:57 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: learn the battery's full
+ capacity
+
+The level is a count of charge against a fixed 4000 mAh. doha phones are
+years old and the test unit's battery holds roughly 2400 mAh
+(doha_android#302). There the level rises too slowly during a charge: 59 %
+at Full, where the voltage says 85 %. On battery it falls too slowly, and
+the voltage corrections pull it along.
+
+Learn the capacity: the charge counted between two rest voltages at least
+40 points apart, divided by that difference. Only voltages the count
+already trusts are used, and only once two of them in a row agree, so the
+cell has relaxed. VBAT isn't used on battery while there is no current
+reading, as it may be under load then. One result can be 10 % off, mostly because the voltage
+curve is flat around 20-40 %. So each result moves the value only half of
+the way and by at most 400 mAh, implausible results are dropped, and the
+value stays between 1600 and 4200 mAh. A changed capacity scales the count,
+so the shown level doesn't move at that moment.
+
+Report it as charge_full, next to charge_full_design. Until something is
+learned charge_full has no data: Android takes the ratio of the two as the
+battery's health, and 100 % would be made up.
+
+The value has to survive a reboot. The new attribute cc_full gives it
+together with the battery id, and takes the same text back once per boot,
+if the id is the same. User space keeps it in /data (doha_battery.sh), not
+in the PMIC, where it would need writes to SDAM. Writing "none" forgets it.
+It then reads "forgotten" instead of "none", so that user space drops its
+copy only on request and not after a boot that never got the value.
+
+Nothing that controls the charger uses the count, the level or the
+capacity, so a wrong value can only show a wrong level.
+
+Replaying the 2026-12-29 charge log on the host gives 1644 mAh from 20 to
+86 %, so 2490 mAh. The level is then at most 25, 21, 15, 9, 5 and 3 points
+off during the first six charges. New batteries stay within 4 % of 4000 mAh
+in a simulation, also with the wrong voltage table. Not run on the phone
+yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 310 ++++++++++++++++++---
+ 1 file changed, 273 insertions(+), 37 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index 6630eb8a9..b20c01c2f 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -40,6 +40,7 @@
+ #include <linux/alarmtimer.h>
+ #include <linux/bitfield.h>
+ #include <linux/bits.h>
++#include <linux/ctype.h>
+ #include <linux/device.h>
+ #include <linux/iio/consumer.h>
+ #include <linux/kernel.h>
+@@ -525,10 +526,10 @@ static_assert(ARRAY_SIZE(pmi632_ocv_scud) == ARRAY_SIZE(pmi632_ocv_pct));
+  * CC_LOW_FASTER times as fast: a level that is too high there ends in a
+  * phone that switches off without a warning.
+  * Full does not mean 100 %: charging stops at a 4.2 V float, but the
+- * table and BAT_DESIGN_UAH are for the cell's 4.4 V profile, so a
++ * table and the full capacity are for the cell's 4.4 V profile, so a
+  * finished charge reads about 87 %, the same scale as LineageOS (#302).
+  * Full capacity: the design 4000 mAh (profile FCC 3891-4128 mAh by
+- * temperature), no learning, nothing stored: every boot starts again.
++ * temperature) until it is learned, see CL_DELTA_PCT.
+  */
+ #define CC_PERIOD_MS		10000
+ #define CC_PERIOD		msecs_to_jiffies(CC_PERIOD_MS)
+@@ -659,6 +660,51 @@ MODULE_PARM_DESC(ocv_r_mohm,
+ #define CC_SAVED_TOL_UV		120000
+ #define CC_SAVED_TOL_PCT	10
+ 
++/*
++ * Learning the full capacity (#302). doha phones are years old: the test
++ * unit's cell holds roughly 2400 of its 4000 mAh, so a count against 4000
++ * mAh rose too slowly while charging (59 % at Full, where the voltage says
++ * 85 %) and fell too slowly on battery, and the voltage pulled it along.
++ *
++ * Between two rest points, the count's own current integral (without any
++ * correction) divided by the difference in OCV level is the full capacity:
++ * the low point is the lowest one in the last CL_POINT_MAX_S, the high one
++ * comes CL_DELTA_PCT or more points above it, so only a charge can do it
++ * (shorter unplugged spells in between are counted too). A rest point is a
++ * voltage the count already trusts (resume OCV, VBAT at rest on battery or
++ * at Full, S3 good OCV; not VBAT in a hold on battery), if the one before it, CL_REST_S to CL_REST_MAX_S
++ * earlier, was within CL_REST_TOL_UV: the cell has then relaxed. Downstream
++ * (fg-alg.c) wants a 50 point charge from 10-15 % to Full and TI's gauges
++ * 37 % of the design capacity between two relaxed OCVs. 40 points because
++ * our Full is only about 86 %. A 10 mV error at the low point is 2-4 points,
++ * so one result can be 10 % off. Therefore each result only moves the
++ * learned value half of the way, at most CL_STEP_UAH, results outside
++ * CL_RAW_MIN_UAH..CL_RAW_MAX_UAH are dropped and the value stays within
++ * CL_MIN_UAH..CL_MAX_UAH. Temperature: the table is the 25 C one. Phones
++ * that are only charged in small steps never learn and stay at the design
++ * capacity, as before.
++ *
++ * The level doesn't change when the capacity does: the count is scaled with
++ * it. Nothing that controls the charger uses the count, the level or this
++ * capacity, so a wrong value can't change how long or how high it charges.
++ *
++ * User space (doha_battery.sh) keeps the value in /data: it reads cc_full
++ * on shutdown and writes the same text back at boot, before cc_saved. It
++ * holds the battery id, so a value from another type of cell is refused.
++ */
++#define CL_DELTA_PCT		40
++#define CL_POINT_MAX_S		(24 * 60 * 60)
++#define CL_REST_S		(5 * 60)
++#define CL_REST_MAX_S		(60 * 60)
++#define CL_REST_TOL_UV		5000
++#define CL_TEMP_MIN		150	/* decidegrees C, as downstream */
++#define CL_TEMP_MAX		450
++#define CL_STEP_UAH		(BAT_DESIGN_UAH / 10)
++#define CL_MIN_UAH		(BAT_DESIGN_UAH / 100 * 40)
++#define CL_MAX_UAH		(BAT_DESIGN_UAH / 100 * 105)
++#define CL_RAW_MIN_UAH		(BAT_DESIGN_UAH / 100 * 30)
++#define CL_RAW_MAX_UAH		(BAT_DESIGN_UAH / 100 * 130)
++
+ /*
+  * The PMI632's own PON block, read once at probe for the log only: whether
+  * this boot was a warm reset, to learn whether a warm reset renews the
+@@ -810,6 +856,18 @@ struct pmi632_chg {
+ 	bool cc_saved_shown;	/* the last capacity read reported it */
+ 	bool cc_saved_taken;	/* cc_saved was written this boot (once only) */
+ 	s64 cc_adj_nah;		/* saved level or S3 OCV still to move to, see CC_STEP_MS */
++
++	/* learning the full capacity, under lock, see CL_DELTA_PCT */
++	int full_uah;		/* what 100 % is: learned, or the design capacity */
++	bool cl_learned;	/* full_uah is learned, now or in an earlier boot */
++	bool cl_forgotten;	/* user space wrote "none", nothing learned since */
++	bool cl_valid;		/* there is a low point, and the count ran since */
++	int cl_pct;		/* its level */
++	time64_t cl_at;		/* its boottime */
++	s64 cl_nah;		/* charge counted since, without corrections */
++	int cl_rest_uv;		/* the last rest voltage, settled or not */
++	time64_t cl_rest_at;	/* its boottime, 0: none */
++	char batt_id[33];	/* from the bootloader, one word, "none" if missing */
+ 	char reason[96];	/* why paused or switched off */
+ };
+ 
+@@ -1687,11 +1745,17 @@ static ssize_t cc_saved_show(struct device *dev, struct device_attribute *attr,
+ static ssize_t cc_saved_store(struct device *dev, struct device_attribute *attr,
+ 			      const char *buf, size_t count);
+ static DEVICE_ATTR_RW(cc_saved);
++static ssize_t cc_full_show(struct device *dev, struct device_attribute *attr,
++			    char *buf);
++static ssize_t cc_full_store(struct device *dev, struct device_attribute *attr,
++			     const char *buf, size_t count);
++static DEVICE_ATTR_ADMIN_RW(cc_full);
+ 
+ static struct attribute *pmi632_chg_attrs[] = {
+ 	&dev_attr_charge_control.attr,
+ 	&dev_attr_regs.attr,
+ 	&dev_attr_cc_saved.attr,
++	&dev_attr_cc_full.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(pmi632_chg);
+@@ -1872,13 +1936,13 @@ static const enum power_supply_property pmi632_bat_qg_props[] = {
+ 	POWER_SUPPLY_PROP_CURRENT_NOW,
+ 	POWER_SUPPLY_PROP_CURRENT_AVG,
+ 	POWER_SUPPLY_PROP_CHARGE_COUNTER,
++	POWER_SUPPLY_PROP_CHARGE_FULL,
+ 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+ 	POWER_SUPPLY_PROP_CAPACITY,
+ 	POWER_SUPPLY_PROP_TEMP,
+ };
+ 
+ #define BAT_DESIGN_UAH		4000000
+-#define BAT_DESIGN_NAH		(BAT_DESIGN_UAH * 1000LL)
+ 
+ static int pmi632_qg_raw(struct pmi632_chg *chg, u16 off, unsigned int *raw)
+ {
+@@ -2101,6 +2165,7 @@ static void pmi632_ocv_select(struct pmi632_chg *chg)
+ {
+ 	struct device_node *np = of_find_node_by_path("/chosen");
+ 	const char *sn = NULL, *cell;
++	char *p;
+ 
+ 	if (np && of_property_read_string(np, "mmi,battid", &sn))
+ 		sn = NULL;
+@@ -2115,18 +2180,34 @@ static void pmi632_ocv_select(struct pmi632_chg *chg)
+ 		cell = "ATL (default)";
+ 	}
+ 	dev_info(chg->dev, "battery id %s: %s OCV table\n", sn ? sn : "none", cell);
++	/* one word for cc_full */
++	strscpy(chg->batt_id, sn && *sn ? sn : "none");
++	for (p = chg->batt_id; *p; p++)
++		if (!isalnum(*p))
++			*p = '_';
+ 	of_node_put(np);
+ }
+ 
++static s64 pmi632_full_nah(struct pmi632_chg *chg)
++{
++	return chg->full_uah * 1000LL;
++}
++
++/* One point is full_uah / 100 uAh, so full_uah x 10 nAh */
++static int pmi632_nah_pct(struct pmi632_chg *chg, s64 nah)
++{
++	return clamp_t(int, DIV_ROUND_CLOSEST_ULL(max_t(s64, nah, 0),
++						  chg->full_uah * 10), 0, 100);
++}
++
+ static int pmi632_cc_pct(struct pmi632_chg *chg)
+ {
+-	return clamp_t(int, DIV_ROUND_CLOSEST_ULL(max_t(s64, chg->cc_nah, 0) * 100,
+-				      BAT_DESIGN_NAH), 0, 100);
++	return pmi632_nah_pct(chg, chg->cc_nah);
+ }
+ 
+-static s64 pmi632_cc_nah(int pct)
++static s64 pmi632_cc_nah(struct pmi632_chg *chg, int pct)
+ {
+-	return div_s64(BAT_DESIGN_NAH * clamp(pct, 0, 100), 100);
++	return chg->full_uah * 10LL * clamp(pct, 0, 100);
+ }
+ 
+ static bool pmi632_uv_plausible(int uv)
+@@ -2164,8 +2245,7 @@ static void pmi632_cc_saved_check(struct pmi632_chg *chg)
+ 			 CC_SAVED_MAX_BOOT_S);
+ 		return;
+ 	}
+-	pct = clamp_t(int, DIV_ROUND_CLOSEST_ULL(saved * 100, BAT_DESIGN_NAH),
+-		      0, 100);
++	pct = pmi632_nah_pct(chg, saved);
+ 	if (!chg->cc_first) {
+ 		dev_info(chg->dev, "coulomb counter: saved level %d %% (%d s old) ignored: the count was restarted or reset by S3\n",
+ 			 pct, chg->cc_saved_age);
+@@ -2182,7 +2262,7 @@ static void pmi632_cc_saved_check(struct pmi632_chg *chg)
+ 	if (shown) {
+ 		/* already the reported level: a gradual move would dip */
+ 		chg->cc_nah = clamp_t(s64, chg->cc_nah + saved - chg->cc_start_nah,
+-				      0, BAT_DESIGN_NAH);
++				      0, pmi632_full_nah(chg));
+ 		chg->cc_adj_nah = 0;
+ 	} else {
+ 		chg->cc_adj_nah = saved - chg->cc_start_nah;
+@@ -2204,8 +2284,7 @@ static int pmi632_cc_pending_pct(struct pmi632_chg *chg, int vbat_pct)
+ 	if (chg->cc_started || chg->cc_saved_nah < 0 ||
+ 	    ktime_get_boottime_seconds() > CC_SAVED_MAX_BOOT_S)
+ 		return -1;
+-	pct = clamp_t(int, DIV_ROUND_CLOSEST_ULL(chg->cc_saved_nah * 100,
+-						 BAT_DESIGN_NAH), 0, 100);
++	pct = pmi632_nah_pct(chg, chg->cc_saved_nah);
+ 	/*
+ 	 * Once shown, keep showing it: a VBAT sag under load must not flip
+ 	 * the level for a read. The start judges it against cc_start_pct.
+@@ -2251,7 +2330,7 @@ static void pmi632_cc_start(struct pmi632_chg *chg, int avg_uv, int ua,
+ 	dev_info(chg->dev, "coulomb counter starts at %d %% (PON OCV %d uV = %d %%, %s %d uV at %d uA = %d %%, window %d uV, VBAT %d uV)\n",
+ 		 pct, pon_uv, pon_pct, from_vbat ? "no S2 sample, VBAT" : "S2 avg",
+ 		 avg_uv, ua, est_pct, tol, vbat);
+-	chg->cc_nah = pmi632_cc_nah(pct);
++	chg->cc_nah = pmi632_cc_nah(chg, pct);
+ 	chg->cc_valid = true;
+ 	chg->cc_started = true;
+ 	chg->cc_rest = 0;
+@@ -2260,6 +2339,7 @@ static void pmi632_cc_start(struct pmi632_chg *chg, int avg_uv, int ua,
+ 	chg->cc_sleep_ms = 0;
+ 	chg->cc_rest_sleep_ms = 0;
+ 	chg->cc_anchor_ns = ktime_get_boottime_ns();
++	chg->cl_valid = false;
+ 	if (pmi632_qg_read16(chg, QG_S3_GOOD_OCV_V, false, &raw))
+ 		chg->cc_s3_raw = -1;
+ 	else
+@@ -2280,11 +2360,80 @@ static void pmi632_cc_stop(struct pmi632_chg *chg, const char *why)
+ 		dev_warn(chg->dev, "coulomb counter stops at %d %%: %s, level from VBAT\n",
+ 			 pmi632_cc_pct(chg), why);
+ 	chg->cc_valid = false;
++	chg->cl_valid = false;	/* the current is unknown for a while */
+ 	chg->cc_hold = false;
+ 	chg->cc_first = false;
+ 	chg->cc_adj_nah = 0;
+ }
+ 
++/*
++ * Under lock: a new full capacity. Everything counted against the old one is
++ * scaled, so the level stays. Not cc_saved_nah: until the start it waits for
++ * the capacity it was saved with, and it is gone before anything is learned.
++ */
++static void pmi632_set_full(struct pmi632_chg *chg, int uah)
++{
++	int old = chg->full_uah;
++
++	uah = clamp(uah, CL_MIN_UAH, CL_MAX_UAH);
++	/* at most 4.2e9 nAh x 4.2e6 uAh: fits */
++	chg->cc_nah = div_s64(chg->cc_nah * uah, old);
++	chg->cc_hold_nah = div_s64(chg->cc_hold_nah * uah, old);
++	chg->cc_start_nah = div_s64(chg->cc_start_nah * uah, old);
++	chg->cc_adj_nah = div_s64(chg->cc_adj_nah * uah, old);
++	chg->full_uah = uah;
++}
++
++/* Under lock: uv is the OCV of a battery at rest, see CL_DELTA_PCT */
++static void pmi632_learn(struct pmi632_chg *chg, int uv)
++{
++	time64_t now = ktime_get_boottime_seconds();
++	int temp, pct, from, old = chg->full_uah;
++	bool settled;
++	s64 uah;
++
++	if (chg->cl_rest_at && now - chg->cl_rest_at < CL_REST_S)
++		return;
++	settled = chg->cl_rest_at && now - chg->cl_rest_at <= CL_REST_MAX_S &&
++		  abs(uv - chg->cl_rest_uv) <= CL_REST_TOL_UV;
++	chg->cl_rest_at = now;
++	chg->cl_rest_uv = uv;
++	if (!settled || pmi632_bat_temp(chg, &temp) || temp < CL_TEMP_MIN ||
++	    temp >= CL_TEMP_MAX)
++		return;
++
++	pct = pmi632_capacity(chg, uv);
++	from = chg->cl_pct;
++	if (chg->cl_valid && now - chg->cl_at <= CL_POINT_MAX_S && pct > from) {
++		if (pct - from < CL_DELTA_PCT)
++			return;
++		uah = div_s64(chg->cl_nah, (pct - from) * 10);
++		if (uah < CL_RAW_MIN_UAH || uah > CL_RAW_MAX_UAH) {
++			dev_info(chg->dev, "full capacity: %lld uAh from %d to %d %% ignored: implausible\n",
++				 uah, from, pct);
++		} else {
++			pmi632_set_full(chg, old + clamp((int)(uah - old) / 2,
++							 -CL_STEP_UAH, CL_STEP_UAH));
++			chg->cl_learned = true;
++			dev_info(chg->dev, "full capacity: %lld uAh counted from %d to %d %%, now %d uAh (was %d)\n",
++				 div_s64(chg->cl_nah, 1000), from, pct,
++				 chg->full_uah, old);
++		}
++	}
++	/* a new low point */
++	chg->cl_valid = true;
++	chg->cl_pct = pct;
++	chg->cl_at = now;
++	chg->cl_nah = 0;
++}
++
++/* Under lock: charge that went in (or out), as opposed to a correction */
++static void pmi632_cc_count(struct pmi632_chg *chg, s64 nah)
++{
++	chg->cc_nah += nah;
++	chg->cl_nah += nah;
++}
++
+ /* Under lock: see CC_RESUME_REST_UA. avg_uv and ua are valid S2 averages. */
+ static void pmi632_cc_resume_anchor(struct pmi632_chg *chg, int avg_uv, int ua)
+ {
+@@ -2299,12 +2448,13 @@ static void pmi632_cc_resume_anchor(struct pmi632_chg *chg, int avg_uv, int ua)
+ 		return;
+ 	pct = pmi632_capacity(chg, ocv);
+ 	/* what cc_adj_nah still moves is on its way already */
+-	chg->cc_nah += div_s64(pmi632_cc_nah(pct) - chg->cc_nah - chg->cc_adj_nah,
++	chg->cc_nah += div_s64(pmi632_cc_nah(chg, pct) - chg->cc_nah - chg->cc_adj_nah,
+ 			       CC_REST_DIV);
+-	chg->cc_nah = clamp_t(s64, chg->cc_nah, 0, BAT_DESIGN_NAH);
++	chg->cc_nah = clamp_t(s64, chg->cc_nah, 0, pmi632_full_nah(chg));
+ 	dev_info(chg->dev, "coulomb counter: resume OCV %d uV = %d %% (S2 avg %d uV at %d uA, %lld s asleep), %d %% -> %d %%\n",
+ 		 ocv, pct, avg_uv, ua, div_s64(asleep, MSEC_PER_SEC), old,
+ 		 pmi632_cc_pct(chg));
++	pmi632_learn(chg, ocv);
+ }
+ 
+ /*
+@@ -2313,7 +2463,7 @@ static void pmi632_cc_resume_anchor(struct pmi632_chg *chg, int avg_uv, int ua)
+  */
+ static s64 pmi632_cc_limit(struct pmi632_chg *chg, s64 move, s64 whole, s64 step)
+ {
+-	if (whole < 0 && chg->cc_nah + whole <= pmi632_cc_nah(CC_LOW_PCT))
++	if (whole < 0 && chg->cc_nah + whole <= pmi632_cc_nah(chg, CC_LOW_PCT))
+ 		step *= CC_LOW_FASTER;
+ 	return clamp_t(s64, move, -step, step);
+ }
+@@ -2412,14 +2562,14 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 	if (ret == -EAGAIN) {
+ 		chg->cc_sleep_ms += slept_ms;
+ 		ua = chg->cc_last_ua;
+-		chg->cc_nah += div_s64((s64)ua * min_t(s64, dt_ms, CC_PERIOD_MS),
+-				       3600);
+-		chg->cc_nah = clamp_t(s64, chg->cc_nah, 0, BAT_DESIGN_NAH);
++		pmi632_cc_count(chg, div_s64((s64)ua *
++					     min_t(s64, dt_ms, CC_PERIOD_MS), 3600));
++		chg->cc_nah = clamp_t(s64, chg->cc_nah, 0, pmi632_full_nah(chg));
+ 		goto stamp;
+ 	}
+ 
+ 	/* the most the level is corrected in this poll, see CC_STEP_MS */
+-	step = div_s64(BAT_DESIGN_NAH / 100 *
++	step = div_s64(pmi632_cc_nah(chg, 1) *
+ 		       clamp_t(s64, dt_ms + slept_ms, 0, 100 * CC_STEP_MS),
+ 		       CC_STEP_MS);
+ 
+@@ -2454,11 +2604,11 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 		chg->cc_hold = false;
+ 	}
+ 
+-	chg->cc_nah += div_s64(((s64)ua + chg->cc_last_ua) * dt_ms, 2 * 3600);
++	pmi632_cc_count(chg, div_s64(((s64)ua + chg->cc_last_ua) * dt_ms, 2 * 3600));
+ 	/* time in suspend with this poll's S2 average (0 mA in a hold) */
+ 	chg->cc_sleep_ms += slept_ms;
+ 	if (chg->cc_sleep_ms) {
+-		chg->cc_nah += div_s64((s64)ua * chg->cc_sleep_ms, 3600);
++		pmi632_cc_count(chg, div_s64((s64)ua * chg->cc_sleep_ms, 3600));
+ 		slept = chg->cc_sleep_ms;
+ 		chg->cc_sleep_ms = 0;
+ 	}
+@@ -2470,7 +2620,7 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 		chg->cc_nah += move;
+ 		chg->cc_adj_nah -= move;
+ 	}
+-	chg->cc_nah = clamp_t(s64, chg->cc_nah, 0, BAT_DESIGN_NAH);
++	chg->cc_nah = clamp_t(s64, chg->cc_nah, 0, pmi632_full_nah(chg));
+ 
+ 	/*
+ 	 * A new S3 good OCV: QG measured the battery at rest after deep
+@@ -2487,11 +2637,12 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 			dev_info(chg->dev, "coulomb counter: S3 good OCV %d uV, %d %% -> %d %%, at most 1 point per minute\n",
+ 				 pmi632_qg_uv(raw), pmi632_cc_pct(chg), pct);
+ 			/* a rested OCV beats a saved level: replaces its move */
+-			chg->cc_adj_nah = pmi632_cc_nah(pct) - chg->cc_nah;
++			chg->cc_adj_nah = pmi632_cc_nah(chg, pct) - chg->cc_nah;
+ 			chg->cc_s3_raw = raw;
+-			chg->cc_hold_nah = pmi632_cc_nah(pct);
++			chg->cc_hold_nah = pmi632_cc_nah(chg, pct);
+ 			chg->cc_anchor_ns = ktime_get_boottime_ns();
+ 			chg->cc_first = false;
++			pmi632_learn(chg, pmi632_qg_uv(raw));
+ 		}
+ 	}
+ 
+@@ -2507,16 +2658,24 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 	} else {
+ 		chg->cc_rest = 0;
+ 	}
+-	if (chg->cc_rest >= CC_REST_POLLS && !chg->cc_adj_nah &&
++	if (chg->cc_rest >= CC_REST_POLLS &&
+ 	    !pmi632_iio(chg->vbat, &uv) && pmi632_uv_plausible(uv)) {
+-		target = pmi632_cc_nah(pmi632_capacity(chg, uv));
++		target = pmi632_cc_nah(chg, pmi632_capacity(chg, uv));
+ 		if (chg->cc_hold && status != POWER_SUPPLY_STATUS_FULL)
+ 			target = clamp_t(s64, target,
+-					 chg->cc_hold_nah - pmi632_cc_nah(CC_HOLD_MAX_DRIFT),
+-					 chg->cc_hold_nah + pmi632_cc_nah(CC_HOLD_MAX_DRIFT));
+-		chg->cc_nah += pmi632_cc_limit(chg,
+-			div_s64(target - chg->cc_nah, CC_REST_DIV),
+-			target - chg->cc_nah, step);
++					 chg->cc_hold_nah - pmi632_cc_nah(chg, CC_HOLD_MAX_DRIFT),
++					 chg->cc_hold_nah + pmi632_cc_nah(chg, CC_HOLD_MAX_DRIFT));
++		/* what cc_adj_nah moves to is an OCV as well */
++		if (!chg->cc_adj_nah)
++			chg->cc_nah += pmi632_cc_limit(chg,
++				div_s64(target - chg->cc_nah, CC_REST_DIV),
++				target - chg->cc_nah, step);
++		/*
++		 * In a hold on battery "at rest" only means that there is no
++		 * current reading: VBAT may be under load then.
++		 */
++		if (status == POWER_SUPPLY_STATUS_FULL || !chg->cc_hold)
++			pmi632_learn(chg, uv);
+ 	}
+ 
+ 	/* see CC_RESUME_REST_UA */
+@@ -2529,7 +2688,7 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 			pmi632_cc_resume_anchor(chg, avg_uv, ua);
+ 	}
+ 
+-	chg->cc_nah = clamp_t(s64, chg->cc_nah, 0, BAT_DESIGN_NAH);
++	chg->cc_nah = clamp_t(s64, chg->cc_nah, 0, pmi632_full_nah(chg));
+ stamp:
+ 	chg->cc_last_ns = now;
+ 	chg->cc_last_bt_ns = bt;
+@@ -2565,7 +2724,7 @@ static ssize_t cc_saved_show(struct device *dev, struct device_attribute *attr,
+ 	if (chg->cc_valid)
+ 		n = sysfs_emit(buf, "%lld\n",
+ 			       div_s64(clamp_t(s64, chg->cc_nah + chg->cc_adj_nah,
+-					       0, BAT_DESIGN_NAH), 1000));
++					       0, pmi632_full_nah(chg)), 1000));
+ 	else if (!chg->cc_started && chg->cc_saved_nah >= 0)
+ 		n = sysfs_emit(buf, "pending %lld %lld\n",
+ 			       div_s64(chg->cc_saved_nah, 1000),
+@@ -2604,7 +2763,7 @@ static ssize_t cc_saved_store(struct device *dev, struct device_attribute *attr,
+ 		return -EINVAL;
+ 	*age_s++ = '\0';
+ 	if (kstrtoll(p, 10, &uah) || kstrtoint(strim(age_s), 10, &age) ||
+-	    uah < 0 || uah > BAT_DESIGN_UAH || age < 0)
++	    uah < 0 || uah > CL_MAX_UAH || age < 0)
+ 		return -EINVAL;
+ 
+ 	mutex_lock(&chg->lock);
+@@ -2624,6 +2783,75 @@ static ssize_t cc_saved_store(struct device *dev, struct device_attribute *attr,
+ 	return ret ? ret : count;
+ }
+ 
++/*
++ * cc_full (charger's sysfs), see CL_DELTA_PCT. Read: "<uAh> <battery id>",
++ * or "none" until a capacity is learned. Write: the same text back at boot;
++ * not once this boot has a learned value. "none" forgets it, for a new
++ * battery, and then it reads "forgotten": user space drops its copy only
++ * then, not when this boot never got it.
++ */
++static ssize_t cc_full_show(struct device *dev, struct device_attribute *attr,
++			    char *buf)
++{
++	struct pmi632_chg *chg = power_supply_get_drvdata(to_power_supply(dev));
++	ssize_t n;
++
++	mutex_lock(&chg->lock);
++	if (chg->cl_learned)
++		n = sysfs_emit(buf, "%d %s\n", chg->full_uah, chg->batt_id);
++	else
++		n = sysfs_emit(buf, "%s\n", chg->cl_forgotten ? "forgotten" : "none");
++	mutex_unlock(&chg->lock);
++	return n;
++}
++
++static ssize_t cc_full_store(struct device *dev, struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	struct pmi632_chg *chg = power_supply_get_drvdata(to_power_supply(dev));
++	char tmp[64], *p, *id;
++	int uah, ret = 0;
++
++	if (sysfs_streq(buf, "none")) {
++		mutex_lock(&chg->lock);
++		pmi632_set_full(chg, BAT_DESIGN_UAH);
++		chg->cl_learned = false;
++		chg->cl_forgotten = true;
++		chg->cl_valid = false;
++		mutex_unlock(&chg->lock);
++		dev_info(chg->dev, "full capacity: back to the design %d uAh\n",
++			 BAT_DESIGN_UAH);
++		return count;
++	}
++	if (count >= sizeof(tmp))
++		return -EINVAL;
++	memcpy(tmp, buf, count);
++	tmp[count] = '\0';
++	p = strim(tmp);
++	id = strchr(p, ' ');
++	if (!id)
++		return -EINVAL;
++	*id++ = '\0';
++	if (kstrtoint(p, 10, &uah) || uah < CL_MIN_UAH || uah > CL_MAX_UAH)
++		return -EINVAL;
++
++	mutex_lock(&chg->lock);
++	if (chg->cl_learned) {
++		ret = -EBUSY;
++	} else if (strcmp(id, chg->batt_id)) {
++		dev_info(chg->dev, "full capacity: %d uAh ignored: learned with battery id %s\n",
++			 uah, id);
++		ret = -ESTALE;
++	} else {
++		pmi632_set_full(chg, uah);
++		chg->cl_learned = true;
++		dev_info(chg->dev, "full capacity: %d uAh, learned before this boot\n",
++			 uah);
++	}
++	mutex_unlock(&chg->lock);
++	return ret ? ret : count;
++}
++
+ /*
+  * Never an error, and never 0 from a failed, implausible or single low read
+  * (see VBAT_EMPTY_UV). Without any good read yet it is 1: low enough to be
+@@ -2724,6 +2952,13 @@ static int pmi632_bat_get(struct power_supply *psy,
+ 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+ 		val->intval = BAT_DESIGN_UAH;
+ 		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++		/* Not the design value: Android takes the ratio for the health */
++		mutex_lock(&chg->lock);
++		val->intval = chg->full_uah;
++		ret = chg->cl_learned ? 0 : -ENODATA;
++		mutex_unlock(&chg->lock);
++		return ret;
+ 	case POWER_SUPPLY_PROP_CAPACITY:
+ 		val->intval = pmi632_bat_capacity(chg);
+ 		return 0;
+@@ -2731,7 +2966,7 @@ static int pmi632_bat_get(struct power_supply *psy,
+ 		/*
+ 		 * The software coulomb counter's charge left, or the saved
+ 		 * level while capacity reports it; else the level times the
+-		 * design capacity, as downstream reports it (full_soc x
++		 * full capacity, as downstream reports it (full_soc x
+ 		 * charge_full).
+ 		 */
+ 		ret = pmi632_bat_capacity(chg);
+@@ -2741,7 +2976,7 @@ static int pmi632_bat_get(struct power_supply *psy,
+ 		else if (chg->cc_saved_shown)
+ 			val->intval = (int)div_s64(chg->cc_saved_nah, 1000);
+ 		else
+-			val->intval = ret * (BAT_DESIGN_UAH / 100);
++			val->intval = ret * (chg->full_uah / 100);
+ 		mutex_unlock(&chg->lock);
+ 		return 0;
+ 	case POWER_SUPPLY_PROP_TEMP:
+@@ -2994,6 +3229,7 @@ static int pmi632_chg_probe(struct platform_device *pdev)
+ 	chg->fcc_ua = FCC_DEFAULT_UA;
+ 	chg->icl_ua = ICL_UA;
+ 	chg->fv_uv = FV_DEFAULT_UV;
++	chg->full_uah = BAT_DESIGN_UAH;
+ 	chg->cc_saved_nah = -1;
+ 	ratelimit_state_init(&chg->cc_rs, CC_LOG_INTERVAL, CC_LOG_BURST);
+ 	ret = devm_mutex_init(dev, &chg->lock);
+-- 
+2.53.0
+

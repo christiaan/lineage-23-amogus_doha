@@ -24,7 +24,7 @@ dtsi but the doha overlay disables it.
 | Feature | State | Evidence |
 |---|---|---|
 | Plug-in wake from suspend (#244) | Passed, 5 of 5 rounds (kernel nfc-235, dwc3 SetAddress fix); PR #250 merged | #244 comment 10210, logs `~/doha/mainline/logs/combo-run6/plug.txt` |
-| Unplug release, suspend with link active | Unplug release passed 2026-12-13. Release builds still suspend with the link active (no dwc3-qcom wakeup source): a kernel task, not filed | `SM6125-STATUS.md` USB row; ANDROID-USERSPACE.md "p1215b" |
+| Awake while a computer uses USB, screen off (#195, #1043) | Works since patch 0065 (`dwc3-link`): USB adb stayed up with the screen off, and the source is released at unplug (2026-12-13). Patch 0290 repairs the 5 s for enumeration: compiled, not tested on the phone. See "Awake while a computer uses USB" below | ANDROID-USERSPACE.md section 14 (`u195f`), SLEEP.md "Plan" 1 (p1221z: held 6401 of 6420 s) |
 | UsbDeviceManager exists (`/sys/class/udc` patch) | Passed: `dumpsys usb` has device_manager, `svc usb setFunctions` applies | image `p1215e-adbkey`, logs `~/doha/mainline/logs/p1215e/` (ANDROID-USERSPACE.md "p1215e results") |
 | `svc usb setFunctions mtp`, `ptp`, `rndis`, `none` | Applied each time, host ids 4ee2 / 4ee6 / 4ee4, adb stayed up; `setFunctions none` gives 4ee7 | image `p1215e-adbkey`, same section |
 | MTP download from the phone | Passed, 1 MB sha256 matches | image `p1215e-adbkey`, run `p1215e` |
@@ -71,6 +71,116 @@ Tickets: #244 (comments 10210, 10222), #254 (comments 12742, 12745, 12867,
 - `mainline/android/usb-host-check.sh`: host-side mode check, see "Host check" below.
 - PR 843 (#254, #256): `usb-unbind-check.sh`, `usb-host-check.sh` and `simswap-251.sh` refuse `HOLD`, `PHONE_TMO`, `USB_WD_SECS` and `SIMSWAP_GUARD_SECS` outside 1..99999999 (hold 0 allowed) or with a leading zero (octal), with rc 2, before USB goes off or any adb call. The phone-side watchdog ignores a heartbeat of 11 or more digits or over 2147483647 instead of acting on a wrapped age.
 - On branches, not master: `run-tether.sh` (`usb-tether-254`, `test-lib-87`).
+
+## Awake while a computer uses USB (#195, #1043)
+
+A USB device link does not survive system suspend: dwc3 disconnects, and the
+computer has to enumerate the phone again. So the kernel holds the wakeup
+source `dwc3-link` while a computer uses the link. The screen has nothing to do
+with it: it goes off at its own timeout and the copy or adb goes on.
+
+| Situation | `dwc3-link` |
+|---|---|
+| Computer resets or addresses the phone (type-C role `device`) | held |
+| Computer suspends the port, or the cable is pulled, with the phone configured | released at once |
+| Type-C role leaves `device` (what every unplug ends in) | released at once |
+| Cable in, resume from sleep, gadget bound: a computer may enumerate | 5 s |
+| Bus idle before the phone is configured (before the first reset, between a computer's attempts) | what is left of the 5 s; if it was held, 5 s more (0290) |
+| Gadget unbound or `soft_connect` `disconnect` while it was held (function switch, `adb root`) | 5 s, then released (0290; at once before) |
+| Charger | never held; only the 5 s after the attach and after each resume |
+| On battery | never |
+
+Patch 0065 (2026-12-13) introduced it, so ticket #1043's "the USB driver holds
+nothing awake" was already out of date; that text came from the old comment at
+`doha_stayon`. What 0065 did get wrong is the 5 s: an idle bus counted as "the
+computer suspended the port" and ended them at once, and the bus is always idle
+between the pullup and the first reset. The saved `wakeup_sources` of the test
+unit show it: in all of them `event_count` equals `active_count`, i.e. no reset
+ever arrived while the 5 s were running. Patch 0290 fixes that and three
+smaller cases (its commit message lists them).
+
+**Test images and images for daily use.** `doha_stayon` (keyed images,
+`rootdir/test/doha_stayon.sh`) keeps the **screen** on with the cable in only
+when the image has the bring-up timer (`androidboot.doha.timeout`). Without the
+timer it puts `stay_on_while_plugged_in` back to 0 once, only if it has the
+value that the old helper wrote (2), and remembers that in
+`persist.vendor.doha.stayon` (`done`). The Developer options switch writes 15,
+which is left alone. An image without the adb key has no helper at all: if
+`/data` comes from a keyed image, run `settings put global
+stay_on_while_plugged_in 0` by hand.
+
+**Upstream** (searched 2026-12-30): nothing merged that keeps a system awake for
+a connected gadget. The closest is an
+[RFC for dwc3 of March 2023](https://lkml.iu.edu/hypermail/linux/kernel/2303.2/09337.html)
+(`snps,gadget-keep-connect-sys-sleep`), which refuses system suspend with
+`-EBUSY` unless the link is in U3; the thread as read there ends without a
+decision. Mainline's
+[system wakeup for dwc3](https://code.opensuse.org/kernel/kernel-source/blob/56c36f4826bd8e8f1d72bb696e89674a807518e4/f/patches.suse/usb-dwc3-Properly-set-system-wakeup.patch)
+is the other way round: it lets a gadget wake a sleeping system. Vendor kernels do
+it in the glue: [dwc3-msm](https://android.googlesource.com/kernel/msm.git/+/e3d20b6a0b0ced654fd9e035cda7b1c74a7d1281/drivers/usb/dwc3/dwc3-msm.c)
+stays awake from its resume to its low power mode. Userspace is not the better
+place: Android has no wakelock of its own for this, and by the time it hears of
+the link (`UsbDeviceManager`) the enumeration is over.
+
+### Phone test (#1043, not run yet)
+
+Needs a keyed image with kernel `p1249k` or later and **without** the bring-up
+timer, mobile data off. On the test unit `wall_charge` stays off. Steps 1 to 4
+need nobody, 5 to 7 need somebody at the cable. Logger: `tools/plug-log.sh`
+(`susp` = suspends so far, `cnt`/`ev` = activations/events of `dwc3-link`,
+`active_ms` = held now if over 0). Its numbers stay below 2^31; compare them on
+the host, because Android's sh does 32-bit arithmetic.
+
+```
+S=<serial>; A="adb -s $S"; cd ~/doha_android
+$A root; $A wait-for-device
+$A shell 'uname -r; cat /proc/cmdline | tr " " "\n" | grep doha.timeout; echo "timer rc $?"'   # rc 1 = no timer
+# 1. the setting
+$A shell 'settings get global stay_on_while_plugged_in; getprop persist.vendor.doha.stayon'
+# 2. screen off by itself, adb stays, no suspend
+$A shell 'settings get system screen_off_timeout'          # note it, put it back at the end
+$A shell 'settings put system screen_off_timeout 30000; input keyevent KEYCODE_WAKEUP; cat /sys/power/suspend_stats/success'
+sleep 120
+$A shell 'dumpsys power | grep -m1 mWakefulness=; cat /sys/power/suspend_stats/success'
+# 3. large copy with the screen off (about 1 to 2 minutes over USB 2)
+head -c 2G /dev/urandom > /tmp/u1043; sha256sum /tmp/u1043
+time $A push /tmp/u1043 /data/local/tmp/u1043
+$A shell 'sha256sum /data/local/tmp/u1043; rm /data/local/tmp/u1043; dumpsys power | grep -m1 mWakefulness=; cat /sys/power/suspend_stats/success'
+# 4. gadget unbound and bound again with the screen off
+for i in 1 2 3 4 5; do $A unroot; sleep 3; $A wait-for-device; $A root; sleep 3; timeout 60 adb -s $S wait-for-device && echo "round $i ok"; done
+$A shell 'dumpsys power | grep -m1 mWakefulness=; cat /sys/power/suspend_stats/success'
+# 5. start the logger, then: cable out 2 min, in a computer 1 min, five times
+$A push mainline/android/tools/plug-log.sh /data/local/tmp/
+$A shell 'setsid sh /data/local/tmp/plug-log.sh -n < /dev/null > /dev/null 2>&1 &'
+# 6. cable out, into a wall charger, 5 min, out, back into the computer
+# 7. suspend the computer (systemctl suspend) with the cable in, 5 min, wake it
+$A pull /data/local/tmp/plug.txt /tmp/u1043-plug.txt
+# clean up
+$A shell 'pkill -f plug-log.sh; settings put system screen_off_timeout <noted value>'; rm /tmp/u1043
+```
+
+PASS:
+1. `0` (or `null` on a fresh `/data`) and `done`. After `settings put global
+   stay_on_while_plugged_in 2` and a reboot it is still `2`; set it back to 0.
+2. `mWakefulness=Asleep` or `Dozing`, adb answers, `success` unchanged.
+3. Both sums equal, `Asleep` or `Dozing`, `success` unchanged. Do the same
+   once by MTP from a file manager (unlock the phone, choose "File transfer",
+   start a copy of over a minute, let the screen go off).
+4. `round 1 ok` to `round 5 ok`, `success` unchanged. A weak check: the rebind
+   is faster than a suspend, so an older kernel would pass it too.
+5. Cable out: `active_ms=0` in the first line with `role=none`, and `susp`
+   goes up. Cable in: adb is back without touching the phone, `susp` stops
+   going up, and `active_ms` is over 5000 while the computer uses it. Each
+   attach raises `cnt` by exactly 1: the hold of the attach was still there
+   when the reset came. By 2 is a FAIL of 0290: the idle bus ended the hold and
+   the reset took a new one. Don't use `ev` for this, an attach raises it twice
+   without any reset.
+6. `role=device`, `active_ms=0` from 10 s after the attach, `susp` goes up.
+7. `active_ms=0` within 10 s after the computer sleeps, and `susp` goes up.
+
+Then measure the sleep current on battery as in the last run (#1043 names 36 mA)
+and compare: neither the kernel change nor the helper acts without a cable, so a
+difference has another cause.
 
 ## Host check: `usb-host-check.sh` (#254)
 

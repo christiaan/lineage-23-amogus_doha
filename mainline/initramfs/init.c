@@ -2320,7 +2320,7 @@ static void first_udc(char *first, int firstlen)
 	closedir(d);
 }
 
-static void gadget(const char *udc)
+static void gadget(const char *udc, const char *product, const char *serial)
 {
 	const char *g = "/config/usb_gadget/doha";
 
@@ -2333,8 +2333,8 @@ static void gadget(const char *udc)
 	put("/config/usb_gadget/doha/idProduct", "0x0104");
 	mkdir("/config/usb_gadget/doha/strings/0x409", 0755);
 	put("/config/usb_gadget/doha/strings/0x409/manufacturer", "doha mainline");
-	put("/config/usb_gadget/doha/strings/0x409/product", "Moto G8 Plus mainline boot 5");
-	put("/config/usb_gadget/doha/strings/0x409/serialnumber", "doha-mainline");
+	put("/config/usb_gadget/doha/strings/0x409/product", product);
+	put("/config/usb_gadget/doha/strings/0x409/serialnumber", serial);
 	mkdir("/config/usb_gadget/doha/configs/c.1", 0755);
 	mkdir("/config/usb_gadget/doha/functions/acm.usb0", 0755);
 	symlink("/config/usb_gadget/doha/functions/acm.usb0",
@@ -3139,7 +3139,7 @@ int main(void)
 		if (!udc[0])
 			usleep(100000);
 	}
-	gadget(udc);
+	gadget(udc, "Moto G8 Plus mainline boot 5", "doha-mainline");
 
 	if (fork() == 0)
 		kmsg_pump();

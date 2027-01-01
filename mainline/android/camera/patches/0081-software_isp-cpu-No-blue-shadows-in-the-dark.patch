@@ -1,0 +1,370 @@
+From f1b9be4c91f2e48670fbc6ec6a07edd74a2ba3b8 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 31 Dec 2026 17:21:36 +0000
+Subject: [PATCH] software_isp: cpu: No blue shadows in the dark
+
+The first photos in the dark had blue where it should be black: 10, 9, 24
+instead of three times the same. Noise around the black level is cut off below
+it, so its mean stays above black, and the colour gains make most of that in
+the channel with the highest gain: blue in warm light. With digital gain 4 and
+the steep start of the gamma curve that is 15 levels, and more in the preview,
+which has half the size and doesn't average interpolated samples.
+
+A lookup table can't correct it without making dark grey yellow, as it sees one
+sample at a time. Subtract it from U and V, which have a sign, per block of 2x2
+pixels, where the colour matrix is already applied: about 9 vector instructions
+for 32 pixels. How much follows from the noise of the sensor (new in the
+tuning files), the gains and the tone curve.
+
+The white balance isn't touched: its sums are not cut off.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../internal/software_isp/debayer_params.h    |   5 +
+ src/ipa/softisp/algorithms/agc.cpp            |  10 ++
+ src/ipa/softisp/algorithms/agc.h              |   3 +
+ src/ipa/softisp/data/s5k2x5.yaml              |   3 +
+ src/ipa/softisp/data/s5kgm1.yaml              |   3 +
+ src/libcamera/software_isp/debayer_cpu.cpp    | 125 +++++++++++++++---
+ src/libcamera/software_isp/debayer_cpu.h      |  13 ++
+ 7 files changed, 146 insertions(+), 16 deletions(-)
+
+diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
+index 820350e..ed8eb44 100644
+--- a/include/libcamera/internal/software_isp/debayer_params.h
++++ b/include/libcamera/internal/software_isp/debayer_params.h
+@@ -26,6 +26,11 @@ struct DebayerParams {
+ 	float gamma = 1.0;
+ 	float contrastExp = 1.0;
+ 	RGB<double> gains = RGB<double>({ 1.0, 1.0, 1.0 });
++	/**
++	 * Standard deviation of the noise of a black sample, with 1.0 for the
++	 * highest value as for the black level. 0 if not known.
++	 */
++	float blackNoise = 0.0;
+ 
+ 	/**
+ 	 * Whether to measure the focus: not at all, on the frames that have
+diff --git a/src/ipa/softisp/algorithms/agc.cpp b/src/ipa/softisp/algorithms/agc.cpp
+index a80eff4..350227a 100644
+--- a/src/ipa/softisp/algorithms/agc.cpp
++++ b/src/ipa/softisp/algorithms/agc.cpp
+@@ -8,6 +8,8 @@
+ #include "agc.h"
+ 
+ #include <algorithm>
++#include <cmath>
++#include <vector>
+ 
+ #include <libcamera/base/log.h>
+ 
+@@ -59,6 +61,11 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
+ 	/* 1, the default, turns it off */
+ 	maxDigitalGain_ = std::max(tuningData["maxDigitalGain"].get<double>().value_or(1.0), 1.0);
+ 
++	/* Without it the ISP doesn't correct what noise does to black */
++	const auto noise = tuningData["blackNoise"].get<std::vector<double>>();
++	if (noise && noise->size() == 2)
++		blackNoise_ = { (*noise)[0], (*noise)[1] };
++
+ 	return agc_.init(tuningData, context.camHelper.get(), {
+ 		.sensorInfo = context.sensorInfo,
+ 		.sensorControls = context.sensorControls,
+@@ -98,6 +105,9 @@ void Agc::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 			std::clamp(context.activeState.agc.automatic.digitalGain,
+ 				   1.0, maxDigitalGain_);
+ 	params->gains *= frameContext.digitalGain;
++
++	params->blackNoise = std::hypot(blackNoise_[0], blackNoise_[1] * frameContext.agc.gain) /
++			     65535;
+ }
+ 
+ void Agc::process(IPAContext &context,
+diff --git a/src/ipa/softisp/algorithms/agc.h b/src/ipa/softisp/algorithms/agc.h
+index aec34ac..1650b7a 100644
+--- a/src/ipa/softisp/algorithms/agc.h
++++ b/src/ipa/softisp/algorithms/agc.h
+@@ -7,6 +7,8 @@
+ 
+ #pragma once
+ 
++#include <array>
++
+ #include <libipa/agc.h>
+ 
+ #include "algorithm.h"
+@@ -36,6 +38,7 @@ public:
+ private:
+ 	AgcAlgorithm agc_;
+ 	double maxDigitalGain_ = 1;
++	std::array<double, 2> blackNoise_ = {};
+ };
+ 
+ } /* namespace ipa::softisp::algorithms */
+diff --git a/src/ipa/softisp/data/s5k2x5.yaml b/src/ipa/softisp/data/s5k2x5.yaml
+index c69142e..aec9b9b 100644
+--- a/src/ipa/softisp/data/s5k2x5.yaml
++++ b/src/ipa/softisp/data/s5k2x5.yaml
+@@ -44,4 +44,7 @@ algorithms:
+           exposureTime: [ 33200, 66600, 125000 ]
+           gain: [ 4.0, 8.0, 16.0 ]
+       maxDigitalGain: 4.0
++      # Noise of a black sample, as the blackLevel: without gain and per unit of gain.
++      # The S5KGM1's; with gain 1 this sensor measured the same.
++      blackNoise: [ 38, 12.8 ]
+ ...
+diff --git a/src/ipa/softisp/data/s5kgm1.yaml b/src/ipa/softisp/data/s5kgm1.yaml
+index f254760..a729885 100644
+--- a/src/ipa/softisp/data/s5kgm1.yaml
++++ b/src/ipa/softisp/data/s5kgm1.yaml
+@@ -56,4 +56,7 @@ algorithms:
+           exposureTime: [ 33200, 66600, 125000 ]
+           gain: [ 4.0, 8.0, 16.0 ]
+       maxDigitalGain: 4.0
++      # Noise of a black sample, as the blackLevel: without gain and per unit of gain.
++      # Measured with gain 1 and 8.
++      blackNoise: [ 38, 12.8 ]
+ ...
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index e1d1743..807216e 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -996,6 +996,9 @@ void DebayerCpuThread::process2(uint32_t frame, const uint8_t *src, uint8_t *dst
+  * luma of its 4 pixels. The matrix is for linear values, but these have had
+  * their gamma and contrast. Squaring them is close enough to undo that, and
+  * needs no tables.
++ *
++ * Then take away the colour that noise gives to black, see blackCast(). U and V
++ * have a sign, so noise around the right mean stays around it here.
+  */
+ void DebayerCpuThread::rgbToNV12(uint8_t *y0, uint8_t *y1, uint8_t *uv,
+ 				 unsigned int width)
+@@ -1003,6 +1006,7 @@ void DebayerCpuThread::rgbToNV12(uint8_t *y0, uint8_t *y1, uint8_t *uv,
+ 	const uint8_t *p0 = rgbLines_[0].data(), *p1 = rgbLines_[1].data();
+ 	const std::array<std::array<float, 3>, 3> &ccm = debayer_->blockCcm_;
+ 	const bool useCcm = debayer_->blockCcmEnabled_;
++	const DebayerCpu::BlackCast &cast = debayer_->blackCast_[debayer_->half_];
+ 	const bool swapUV = debayer_->swapUV_;
+ 	unsigned int x = 0;
+ 
+@@ -1049,6 +1053,7 @@ void DebayerCpuThread::rgbToNV12(uint8_t *y0, uint8_t *y1, uint8_t *uv,
+ 		int16x8_t b = mean(l0.val[0], l1.val[0]);
+ 		int16x8_t g = mean(l0.val[1], l1.val[1]);
+ 		int16x8_t r = mean(l0.val[2], l1.val[2]);
++		int16x8_t dark = vdupq_n_s16(0);
+ 
+ 		if (useCcm) {
+ 			const float32x4_t linear[3][2] = {
+@@ -1072,7 +1077,8 @@ void DebayerCpuThread::rgbToNV12(uint8_t *y0, uint8_t *y1, uint8_t *uv,
+ 			r = row(ccm[2]);
+ 
+ 			/* Each block's change, for 2 pixels of both lines */
+-			const int16x8_t d = vsubq_s16(lumaOfMean(b, g, r), before);
++			const int16x8_t after = lumaOfMean(b, g, r);
++			const int16x8_t d = vsubq_s16(after, before);
+ 			const int16x8_t lo = vzip1q_s16(d, d), hi = vzip2q_s16(d, d);
+ 			auto add = [&](uint8x16_t l) {
+ 				const uint8x8_t a0 = vqmovun_s16(vreinterpretq_s16_u16(
+@@ -1083,6 +1089,9 @@ void DebayerCpuThread::rgbToNV12(uint8_t *y0, uint8_t *y1, uint8_t *uv,
+ 			};
+ 			luma0 = add(luma0);
+ 			luma1 = add(luma1);
++
++			dark = vreinterpretq_s16_u16(vqsubq_u16(vdupq_n_u16(cast.until),
++								vreinterpretq_u16_s16(after)));
+ 		}
+ 
+ 		vst1q_u8(y0 + x, luma0);
+@@ -1094,6 +1103,8 @@ void DebayerCpuThread::rgbToNV12(uint8_t *y0, uint8_t *y1, uint8_t *uv,
+ 		int16x8_t v = vshlq_n_s16(r, 7);
+ 		v = vmlsq_n_s16(v, g, 107);
+ 		v = vmlsq_n_s16(v, b, 21);
++		u = vqsubq_s16(u, vmulq_n_s16(dark, cast.u));
++		v = vqsubq_s16(v, vmulq_n_s16(dark, cast.v));
+ 
+ 		const int16x8_t offset = vdupq_n_s16(128);
+ 		u = vrshrq_n_s16(u, 8);
+@@ -1115,7 +1126,7 @@ void DebayerCpuThread::rgbToNV12(uint8_t *y0, uint8_t *y1, uint8_t *uv,
+ 		};
+ 
+ 		int blue = meanOf(0), green = meanOf(1), red = meanOf(2);
+-		int change = 0;
++		int change = 0, dark = 0;
+ 		if (useCcm) {
+ 			const float b2 = blue * blue, g2 = green * green, r2 = red * red;
+ 			auto row = [&](const std::array<float, 3> &m) {
+@@ -1126,7 +1137,9 @@ void DebayerCpuThread::rgbToNV12(uint8_t *y0, uint8_t *y1, uint8_t *uv,
+ 			blue = row(ccm[0]);
+ 			green = row(ccm[1]);
+ 			red = row(ccm[2]);
+-			change += (29 * blue + 150 * green + 77 * red + 128) >> 8;
++			const int after = (29 * blue + 150 * green + 77 * red + 128) >> 8;
++			change += after;
++			dark = std::max(cast.until - after, 0);
+ 		}
+ 
+ 		y0[x] = std::clamp(lumaOf(a) + change, 0, 255);
+@@ -1134,8 +1147,10 @@ void DebayerCpuThread::rgbToNV12(uint8_t *y0, uint8_t *y1, uint8_t *uv,
+ 		y1[x] = std::clamp(lumaOf(b) + change, 0, 255);
+ 		y1[x + 1] = std::clamp(lumaOf(b + 3) + change, 0, 255);
+ 
+-		const int u = ((128 * blue - 85 * green - 43 * red + 128) >> 8) + 128;
+-		const int v = ((128 * red - 107 * green - 21 * blue + 128) >> 8) + 128;
++		const int u = ((128 * blue - 85 * green - 43 * red -
++				dark * cast.u + 128) >> 8) + 128;
++		const int v = ((128 * red - 107 * green - 21 * blue -
++				dark * cast.v + 128) >> 8) + 128;
+ 
+ 		uv[x + swapUV] = std::clamp(u, 0, 255);
+ 		uv[x + !swapUV] = std::clamp(v, 0, 255);
+@@ -1315,22 +1330,94 @@ void DebayerCpuThread::process4(uint32_t frame, const uint8_t *src, uint8_t *dst
+ 	}
+ }
+ 
+-void DebayerCpu::updateGammaTable(const DebayerParams &params)
++/* Contrast and gamma of a linear value of 0 to 1, as 0 to 255 */
++static double toneCurve(float normalized, const DebayerParams &params)
+ {
+-	const float gamma = params.gamma;
+ 	const float contrastExp = params.contrastExp;
+ 
++	/* Convert 0..2 to 0..infinity; avoid actual inifinity at tan(pi/2) */
++	/* Apply simple S-curve */
++	if (normalized < 0.5)
++		normalized = 0.5 * std::pow(normalized / 0.5, contrastExp);
++	else
++		normalized = 1.0 - 0.5 * std::pow((1.0 - normalized) / 0.5, contrastExp);
++	return UINT8_MAX * std::pow(normalized, params.gamma);
++}
++
++void DebayerCpu::updateGammaTable(const DebayerParams &params)
++{
+ 	const float divisor = gammaTable_.size() - 1.0;
+-	for (auto [i, value] : utils::enumerate(gammaTable_)) {
+-		float normalized = i / divisor;
+-		/* Convert 0..2 to 0..infinity; avoid actual inifinity at tan(pi/2) */
+-		/* Apply simple S-curve */
+-		if (normalized < 0.5)
+-			normalized = 0.5 * std::pow(normalized / 0.5, contrastExp);
+-		else
+-			normalized = 1.0 - 0.5 * std::pow((1.0 - normalized) / 0.5, contrastExp);
+-		value = UINT8_MAX * std::pow(normalized, gamma);
++	for (auto [i, value] : utils::enumerate(gammaTable_))
++		value = toneCurve(i / divisor, params);
++}
++
++/*
++ * What noise makes of black. Samples below the black level become 0 and those
++ * above it stay, so the mean of black is more than 0. The gains and the gamma
++ * make most of that where the gain is highest: blue shadows in warm light.
++ * Where the picture is brighter less is cut off, and from some luma on nothing.
++ *
++ * The lookup tables can't help it, as they see one sample at a time: a table
++ * that makes noise of blue as dark as that of green makes dark grey yellow.
++ *
++ * In the dark the tone curve is nearly a power of about 0.55. The mean of what
++ * it makes of noise, half of it cut off, is what it makes of a fixed part of the
++ * noise: 0.194 for single samples. For the mean of two it is 0.138, and 0.14 for
++ * the mix of single samples and means of 2 and 4 of the full size. The colour
++ * matrix cuts off too, so the spread of the blocks counts there: the samples in
++ * a block of the full size are interpolated from each other, so take the blocks
++ * as half or one and a half times the mean. Those of the half size are
++ * independent, and their mean spreads little.
++ *
++ * That, and up to which luma, was fitted to a simulation of grey surfaces in
++ * noise (doha_android#347): with gains of 4 to 64, warm and cool light, the cast
++ * of black goes from up to 16 levels to at most 5.
++ */
++DebayerCpu::BlackCast DebayerCpu::blackCast(const DebayerParams &params, bool half) const
++{
++	if (!blockCcmEnabled_ || params.blackNoise <= 0)
++		return {};
++
++	const RGB<double> part = half ? RGB<double>({ 0.194, 0.138, 0.194 })
++				      : RGB<double>(0.14);
++	const double spread = half ? 0.0 : 0.5;
++	const double untilFactor = half ? 6.0 : 3.5;
++
++	/* In the order B, G, R, as the matrix */
++	std::array<double, 3> mean;
++	for (unsigned int i = 0; i < 3; i++) {
++		const double level = params.gains[2 - i] * part[2 - i] * params.blackNoise /
++				     std::max(1.0 - params.blackLevel[2 - i], 0.1);
++		mean[i] = toneCurve(std::clamp(level, 0.0, 1.0), params);
++	}
++
++	const double until = untilFactor * (29 * mean[0] + 150 * mean[1] + 77 * mean[2]) / 256;
++	if (until < 1)
++		return {};
++
++	double u = 0, v = 0;
++	for (unsigned int combination = 0; combination < 8; combination++) {
++		std::array<double, 3> in, out;
++		for (unsigned int i = 0; i < 3; i++) {
++			const double value = mean[i] * (combination & (1 << i) ? 1 + spread
++									       : 1 - spread);
++			in[i] = value * value;
++		}
++		for (unsigned int i = 0; i < 3; i++)
++			out[i] = std::sqrt(std::max(blockCcm_[i][0] * in[0] +
++						    blockCcm_[i][1] * in[1] +
++						    blockCcm_[i][2] * in[2], 0.0));
++		u += (128 * out[0] - 85 * out[1] - 43 * out[2]) / 256 / 8;
++		v += (128 * out[2] - 107 * out[1] - 21 * out[0]) / 256 / 8;
+ 	}
++
++	/* This is at the luma of black, the line up to there starts at luma 0 */
++	auto slope = [&](double value) {
++		value *= untilFactor / (untilFactor - 1);
++		return static_cast<int16_t>(std::lround(256 * std::clamp(value, -40.0, 40.0) / until));
++	};
++
++	return { static_cast<uint16_t>(std::lround(std::min(until, 255.0))), slope(u), slope(v) };
+ }
+ 
+ void DebayerCpu::updateLookupTables(const DebayerParams &params)
+@@ -1353,6 +1440,11 @@ void DebayerCpu::updateLookupTables(const DebayerParams &params)
+ 			for (unsigned int j = 0; j < 3; j++)
+ 				blockCcm_[i][j] = params.combinedMatrix[2 - i][2 - j];
+ 
++	if (gammaUpdateNeeded || params.gains != params_.gains ||
++	    params.blackNoise != params_.blackNoise ||
++	    matrixChanged(params.combinedMatrix, params_.combinedMatrix))
++		blackCast_ = { blackCast(params, false), blackCast(params, true) };
++
+ 	/*
+ 	 * params.blackLevel has 1.0 for the highest of the 8-bit values. Of
+ 	 * samples with more bits only the upper 8 are used, and the averages of
+@@ -1412,6 +1504,7 @@ void DebayerCpu::updateLookupTables(const DebayerParams &params)
+ 		<< "; gamma=" << params.gamma
+ 		<< "; contrastExp=" << params.contrastExp
+ 		<< "; gains=" << params.gains
++		<< "; blackNoise=" << params.blackNoise
+ 		<< "; matrix=" << params.combinedMatrix;
+ 
+ 	params_ = params;
+diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+index 744f59a..6a927b1 100644
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -154,6 +154,19 @@ private:
+ 	 */
+ 	std::array<std::array<float, 3>, 3> blockCcm_;
+ 	bool blockCcmEnabled_ = false;
++
++	/*
++	 * The colour that noise gives to black, to subtract from U and V: 256
++	 * times this much for each level of luma below \a until.
++	 */
++	struct BlackCast {
++		uint16_t until = 0;
++		int16_t u = 0;
++		int16_t v = 0;
++	};
++	BlackCast blackCast(const DebayerParams &params, bool half) const;
++	/* For the full size and for half the size */
++	std::array<BlackCast, 2> blackCast_;
+ 	DebayerParams params_;
+ 
+ 	debayerFn debayer0_;

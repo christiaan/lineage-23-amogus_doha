@@ -274,116 +274,20 @@ controls present. The patch re-queues each control's add work in
 `wm_adsp2_component_remove()`; cause and check in
 `docs/mainline/AUDIO.md`. No config fragment.
 
-## 0251: SX933x SAR driver and node (#226, backlog item 1006)
+## 0251: SX933x SAR driver (#226), now in `mainline/patches/`
 
-Drafted 2026-12-24, untested on hardware, not in any image. A standalone,
-read-only IIO driver `drivers/iio/proximity/sx933x.c` (`semtech,sx9331`),
-its binding `semtech,sx9331.yaml` and `proximity@28` in `&i2c3` of
-`sm6125-motorola-doha.dts` (NIRQ tlmm 43, `vreg_l21a`, the 83-pair init
-table copied unchanged from downstream as `semtech,reg-init`). Why not
-`sx_common`: 16-bit registers and 32-bit values (`SENSORS.md` section 4).
-The driver reads INFO (0x42d8, expects 0x3113), soft-resets, writes
-CLKGEN and the table, sends PHEN and COMPEN, and offers DIFF and USEFUL of
-phases 0-4 as `in_proximityN_{diff,useful}_raw`; the IRQ only releases
-NIRQ. No events. The compatible assumes SX9331 (five phases); the part
-number is unconfirmed. Number 0251 was free on master, every open PR branch
-and this directory on 2026-12-24 (0250 highest). Needs
-`CONFIG_SX933X=m` (or y) by hand at first; `config-doha.fragment` sets `=y` since 2026-12-26. Checked: `git apply
---check` on kernel `p1227k`'s HEAD, also after 0248; the doha DTB builds
-with cpp and dtc and contains the node; `checkpatch.pl --strict` only the
-missing Signed-off-by and the "binding should be a separate patch" note
-(one draft by design). Not compiled: no `flex`/`bison` and no arm64
-cross compiler on the host, and no idle build container. No
-`dt_binding_check`.
+Promoted 2027-01-01, regenerated from the kernel branch's commit (the draft
+here was the older first version), so that `git am mainline/patches/*.patch`
+gives the image kernel. The first version failed to probe on the phone (p1231a). The present one binds
+(p1261-alpha, 2027-01-01: `1-0028`, iio name `sx933x`); its readings weren't checked.
 
-### Risks and test
+## 0252: FPC1020 sideband driver (#130), now in `mainline/patches/`
 
-- **Risk: the register table is downstream's, not checked against the
-  datasheet.** A wrong write could leave the part scanning wrongly (wrong
-  readings, no harm) but the SAR sensor is the modem's only input here.
-- **Risk: probe disturbs the shared i2c3 bus** (the VL53L0X, 0248, and the
-  CS35L41 amps live on it): a stuck transfer would slow or break them.
-  The probe is a handful of 6-byte transfers.
-- **Risk: IRQ storm.** The handler only reads IRQSRC; if NIRQ isn't
-  released, the falling-edge line stays quiet rather than storming.
-- **No effect on the modem is expected:** the modem gets SAR data from
-  the ADSP/vendor side, not from this driver. Check that the call, LTE
-  attach and `vendor.ril.radio.sar_sensor_distance` behave as before.
-- **Phone test plan** (`fastboot boot` image only): (1) before loading
-  the driver, `i2cget`-style read of 0x42d8 at 0x28 on i2c-1/3 (two address
-  bytes, four data bytes) gives 0x00003113; any other value, stop and fix
-  the compatible. (2) Load with `CONFIG_SX933X=m`: `dmesg` shows no
-  "unexpected chip id" or "init failed". (3) Read
-  `/sys/bus/iio/devices/iio:deviceN/in_proximity*_raw`, then bring a hand
-  near the sensor edge of the phone: DIFF of the used phase moves. (4)
-  `/proc/interrupts` count rises on a touch or release. (5) Make a call and
-  an LTE attach with the driver bound: unchanged.
-
-## 0252: FPC1020 sideband driver and the doha fingerprint node (#130, backlog item 1024)
-
-Drafted 2026-12-24, untested on hardware, not in any image. A small
-platform driver `drivers/misc/fpc1020-tee.c` (`fpc,fpc1020`,
-`CONFIG_FPC1020_TEE`), its binding `misc/fpc,fpc1020.yaml`, the new `fpc`
-vendor prefix, and in `sm6125-motorola-doha.dts` two fixed regulators
-(`fp_1p8` on tlmm 128, `fp_3p3` on tlmm 127), the `fingerprint` node
-(IRQ tlmm 92, reset tlmm 93, active low) and four pin states. The sensor's
-SPI bus belongs to TrustZone, so the driver only powers the sensor,
-releases reset and passes the IRQ on. It gives the closed FPC HAL the
-interface it opens (`docs/clean-room/fingerprint-fpc.md` section B, which
-the driver is written from): `/sys/class/fingerprint/fpc1020/` with `irq`
-(level, `sysfs_notify` on each rising edge for `POLLPRI`), `irq_cnt`,
-`hw_reset` (100 µs released, 5 ms asserted, 5 ms released), `modalias`
-`fpc1020` and `vendor` `fpc`. The IRQ is a wake IRQ. Left out: `dev_enable`
-(Motorola's notifier to the touch driver; nothing on mainline listens).
-
-The node is enabled on every unit: the boot loader doesn't say FPC or Egis,
-so userspace reads `fps_id` from the `hw` partition and loads the module
-only on FPC units (`docs/clean-room/fingerprint-mainline.md`, "Variant
-ident"; that reader isn't written yet). Build it as a module
-(`CONFIG_FPC1020_TEE=m`, by hand at first; `config-doha.fragment` sets `=y` since 2026-12-26). Number 0252 was free on
-master, every open PR branch and this directory on 2026-12-24 (0251
-highest). Checked: `git apply --check` on kernel `p1230k`'s HEAD, also after
-0248 and 0251; `fpc1020-tee.o` compiles with no warnings (clang r596125,
-`W=1`, `.config` from `doha-mainline-kernel-out-p1230k`, AOSP prebuilt
-flex/bison); the doha DTB builds and contains the node. `checkpatch.pl
---strict`: the missing Signed-off-by, `Co-Authored-By` spelling, MAINTAINERS
-and "binding should be a separate patch" (one draft by design). Not checked:
-modpost (no `vmlinux` symbols in a module-only build), `dt_binding_check`
-(no dtschema on the host). Logs: `~/doha/mainline/logs/0252/`.
-
-### Risks and test
-
-- **Phone check ready:** `mainline/android/fpc-sideband-check.sh run <name>` (read-only; `--reset` pulses `hw_reset` once, off by default; exit 4 on an Egis unit) reports driver bound, the five sysfs nodes, `irq`/`irq_cnt`, wake IRQ, the `fp_1p8`/`fp_3p3` regulators, dmesg and the PR 951 `fps_id` properties. Selftest with fake trees; not yet run on the phone.
-- **Untested names and timings.** The sysfs names, modes and reset timing
-  come from the clean-room doc's description of the 4.14 driver, not from
-  a mainline run. The HAL runs as `system`, so init still has to `chown
-  system:system /sys/class/fingerprint/fpc1020/irq` as stock does (the
-  attributes are root-only, `0400`/`0200`).
-- **Guesses in the DT.** The 1.8 V / 3.3 V values only come from the
-  downstream pin names, the regulators' inputs aren't known, and the IRQ
-  pull-down and reset `bias-disable` are guesses (downstream sets no bias
-  on the IRQ pin). Downstream keeps both LDOs on for good; here they are on
-  only while the driver is bound, so the sensor is unpowered until then.
-- **Egis units.** Both sensors use the same four lines. If the driver were
-  built in or loaded on an Egis unit, it would power the ET516 and pulse its
-  reset; probably harmless, never tested. Hence module only, loaded per
-  `fps_id`.
-- **Wake-ups.** A noisy IRQ line would keep the phone awake (`pm_wakeup_event`
-  1 s per edge). `irq_cnt` and `/proc/interrupts` show it.
-- **No TA here.** Capture needs Route A (0051/0052 plus a HAL); this patch
-  alone gives no working fingerprint.
-- **Phone test plan** (`fastboot boot` image only, test unit, no `/data`
-  or `persist` writes): (1) `insmod fpc1020-tee.ko`: probe without error,
-  `ls /sys/class/fingerprint/fpc1020/` lists the five files, `cat modalias
-  vendor` gives `fpc1020` and `fpc`. (2) `cat irq` gives `0` with no finger;
-  `/proc/interrupts` shows `fpc1020` on tlmm 92 with a stable count over a
-  minute (no storm). (3) `echo 1 > hw_reset`, then `cat irq`: still `0` or a
-  single edge, and `irq_cnt` grows by at most one. (4) Optional, after the
-  sensor has been set up by the TA (Route A test image): a finger on the
-  sensor raises `irq_cnt`; with the screen off and the phone suspended
-  (`/sys/power/wakeup_count` before and after) a touch wakes it. (5)
-  `rmmod` and `insmod` again: no warnings, the class device comes back.
-  Pass for (1)-(3) is enough to promote the DT part; (4) needs the TA work.
+Promoted 2026-12-31: fingerprint unlock ran on it on the test unit, and the
+series needs it (0289 does not apply without it). `CONFIG_FPC1020_TEE=m` in
+`config-doha.fragment`. Design and results:
+`docs/clean-room/fingerprint-mainline.md`. The node is enabled on every unit;
+init loads the module only where `fps_id` is `fpc`.
 
 ## 0253: cpufreq.ignore_inefficient debug switch (#232/#365, backlog item 1042)
 
@@ -393,3 +297,30 @@ cpufreq table search ignore the energy model's inefficient flags, so the
 same image can run the screen-off A/B for the 300 MHz skip (protocol in
 `docs/mainline/THERMAL.md`, "A/B for the 300 MHz skip"). Default off:
 behaviour unchanged. No config fragment needed.
+
+## 0302-0304: QSEECOM listeners and `/dev/qseecom_app` (#130), in `mainline/patches/`
+
+Written 2026-12-31, run on the test unit the same day
+(`docs/clean-room/fingerprint-mainline.md`, "Status"). They are in
+`mainline/patches/`, not here; this entry is only their description.
+
+| patch | what |
+|---|---|
+| 0302 | `qcom_scm`: register and unregister a listener; one loop that serves listener requests for every send, load and unload (changes 0051's functions, and 0052, which calls them) |
+| 0303 | `qcom_qseecom_app.ko`: `/dev/qseecom_app` with lookup, load (also `cmnlib`) and send, for `fingerprint` (`fpctzapp`) and `keymaster64` only |
+| 0304 | the same module: a daemon can serve a listener (RPMB, time) |
+
+Based on linux-perpetua (GPL-2.0-only; authors named in each patch). The
+interface is in `include/uapi/linux/qcom_qseecom.h`. The driver does not look
+at RPMB requests: the daemon must refuse to program the RPMB key.
+
+- Config: `CONFIG_QCOM_QSEECOM_APP=m` and `CONFIG_FPC1020_TEE=m` in
+  `config-doha.fragment`. `build.sh kernel` builds both modules,
+  `android/build.sh` packs them.
+- `rootdir/fingerprint/doha-fingerprint.sh` loads them, only when
+  `ro.vendor.hw.fps_id` is `fpc`. `carveout=0` makes the bridge use normal
+  memory instead of the carveout at 0x5e400000: an experiment, not needed.
+- The kernel can't tell an FPC phone from an Egis one: both TAs call themselves
+  `fingerprint`. The `fps_id` check in init is what keeps them apart.
+- Don't load the module in a boot with `doha.tatest=1`: 0052 uses the same
+  carveout.

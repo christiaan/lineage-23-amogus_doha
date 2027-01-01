@@ -46,7 +46,9 @@ Downstream `trinket.dtsi` and `trinket-vidc.dtsi`, with mainline's
 (`/image`), version VIDEO.VE.5.4-00032. Loaded by the AP through PAS 9
 into `venus_mem`, `firmware-name = "qcom/sm6125/motorola/doha/venus.mdt"`.
 `mainline/firmware/stage-firmware.sh` stages them with the modem firmware
-(`FW_MODEM=1`). Never committed.
+(`FW_MODEM=1`) for the kernel-only images. Never committed. The Android image reads
+them from the phone's own modem partition since #1091; the driver is a module
+there, loaded once that is mounted (`FIRMWARE.md`).
 
 ## Test results (hardware, 2026-12-13)
 Logs: `~/doha/mainline/logs/v223a-run1`, `-run2`.

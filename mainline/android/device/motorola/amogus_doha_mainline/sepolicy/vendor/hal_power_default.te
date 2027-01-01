@@ -1,0 +1,16 @@
+# Power HAL (#1093, device/motorola/common/power-libperfmgr): writes the nodes
+# in /vendor/etc/powerhint.json. The top-app group's uclamp file needs no rule:
+# it is `cgroup`, which AOSP lets every vendor domain write.
+# CPU clock limits
+r_dir_file(hal_power_default, sysfs_devices_system_cpu)
+allow hal_power_default sysfs_devices_system_cpu:file w_file_perms;
+# GPU clock limits and autosuspend delay
+allow hal_power_default sysfs_doha_gpu_perf:file rw_file_perms;
+# CPU idle latency limit
+allow hal_power_default latency_device:chr_file rw_file_perms;
+# F2FS garbage collection in deep doze, through init's by-name link
+allow hal_power_default userdata_sysdev:lnk_file read;
+r_dir_file(hal_power_default, sysfs_fs_f2fs)
+allow hal_power_default sysfs_fs_f2fs:file w_file_perms;
+# dumpsys reads the uclamp value back
+allow hal_power_default cgroup:file r_file_perms;

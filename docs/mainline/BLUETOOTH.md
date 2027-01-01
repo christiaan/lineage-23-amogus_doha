@@ -245,7 +245,9 @@ unattended (`test-boot.sh bt`, logs
     init has already parsed the bootloader's `androidboot.btmacaddr`; and
     the address is each phone's own, never hard-coded. Cost: one more
     vendor daemon with its own SELinux domain (#231).
-- **Firmware:** `qca/cmbtfw10-12.tlv` and `qca/cmnv10-12.bin` (all
+- **Firmware:** since #1091 from the phone's own `bluetooth` partition, and
+  `hci_uart` is a module that `doha-firmware` loads once that is mounted
+  (`FIRMWARE.md` has it all). Before, until p1261: `qca/cmbtfw10-12.tlv` and `qca/cmnv10-12.bin` (all
   WCN3950 files of the partition) in the **ramdisk** `/lib/firmware/qca/`,
   because `hci_qca` registers `hci0` and downloads them at 1.1 s, before
   first-stage init (if that first setup fails, `hci0` stays in setup and

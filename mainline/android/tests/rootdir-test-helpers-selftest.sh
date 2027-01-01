@@ -183,7 +183,7 @@ done
 # off: disarm and release; exit 0; no loop
 mk; : > "$t/fw.iptables"; cl env MAXSLEEP=1 sh "$wifi" off; rc=$?
 doha_expect off_removes_firewall "$(grep -c '^iptables.* -D INPUT -p tcp --dport 5555 -j doha_adb' "$t/fw.log")$(grep -c '^ip6tables.* -X doha_adb' "$t/fw.log")" 21
-doha_expect off "$rc|$(cat "$t/iw.log")|$(cat "$S/power/wake_unlock")|$(kmsg 'off')|$(cat "$t/sleeps" 2>/dev/null)" "0|phy phy0 wowlan disable|adbwifi|1|"
+doha_expect off "$rc|$(paste -sd, "$t/iw.log")|$(cat "$S/power/wake_unlock")|$(kmsg 'off')|$(cat "$t/sleeps" 2>/dev/null)" "0|phy phy0 wowlan disable,phy phy0 wowlan enable disconnect magic-packet|adbwifi|1|"
 mk; rm "$S/class/net/wlan0/phy80211/name"; cl sh "$wifi" off; rc=$?
 doha_expect off_no_phy "$rc$([ -e "$t/iw.log" ] && echo iw)$(cat "$S/power/wake_unlock")" 0adbwifi
 doha_expect adbwifi_defaults "$(grep -c 'DOHA_SYS:-/sys\|DOHA_PROC:-/proc\|DOHA_KMSG:-/dev/kmsg' "$wifi")" 7

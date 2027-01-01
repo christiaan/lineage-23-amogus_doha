@@ -106,12 +106,12 @@ on property:persist.vendor.doha.adbwifi=0
     stop doha_adbwifi
     start doha_adbwifi_off
 
-# Keep the screen and the system awake while a cable is plugged in. The
-# mainline dwc3-qcom holds no wakeup source while the gadget is connected
-# (the downstream dwc3-msm did), so without this the phone suspends at the
-# screen timeout with the link active, and a host that is still trying to
-# enumerate it loses it (p1215b).
-service doha_stayon /system/bin/svc power stayon usb
+# With the bring-up timer: keep the screen on while a cable is plugged in.
+# Without it (an image for daily use): undo that once (#1043). Not needed for
+# USB: the kernel stays awake while a host uses the link, and for 5 s while
+# one enumerates the phone (dwc3-link, patches 0065 and 0290), which is what
+# p1215b lacked.
+service doha_stayon /system/bin/sh /vendor/bin/doha_stayon.sh
     user root
     oneshot
     disabled

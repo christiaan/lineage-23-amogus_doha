@@ -25,6 +25,19 @@ check_idle() {
 	esac
 }
 
+# The kernel command line for kernel.mk, from the text of cmdline-doha.txt
+# ($1). A build without ADB_KEY is for daily use and shows no kernel text on
+# the display, at boot or while charging switched off (#1051): console=null
+# keeps the log off the screen, the other argument hides the blinking cursor.
+# ramoops still gets every line, as pstore registers its console whatever
+# console= says and ignore_loglevel stays. The screen font goes: nothing is
+# written, and the whole line has to fit in 511 bytes.
+image_cmdline() {
+	[ -z "${ADB_KEY:-}" ] || { printf '%s\n' "$1"; return; }
+	case " $1 " in *" fbcon=font:TER16x32 "*) ;; *) die "no fbcon=font:TER16x32 in cmdline-doha.txt to replace (image_cmdline)" ;; esac
+	printf '%s\n' "${1/fbcon=font:TER16x32/console=null vt.global_cursor_default=0}"
+}
+
 # df's free space in GiB of the filesystem holding $1 (or its nearest
 # existing parent)
 free_gib() {

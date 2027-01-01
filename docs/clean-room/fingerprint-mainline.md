@@ -1,5 +1,122 @@
 # Fingerprint on mainline: can it work at all? (#130 step 1)
 
+## Status 2026-12-31: unlock works on the test unit
+
+Enrol and unlock by finger work on mainline, on the test unit (FPC sensor).
+This is option A below (TrustZone's Gatekeeper makes the enrolment token).
+The sections after "Results" are the research that led here, in the order it
+was done. Where they say something is missing or blocked, this section is
+newer.
+
+### Design
+
+- **Kernel:** 0252 (`fpc1020-tee.ko`: the sensor's power, reset and IRQ) and
+  0302-0304 (`qcom_qseecom_app.ko`, `/dev/qseecom_app`: load and send for the
+  fingerprint and keymaster TAs, TrustZone's listeners). Both are modules,
+  loaded only with `ro.vendor.hw.fps_id=fpc`.
+- **Userspace** (qcom-open-daemons): `tz-listenerd` (RPMB and time
+  listeners), `daemons/fingerprint-hal` (AIDL, over `fpctzapp`),
+  `daemons/gatekeeper-tz` (the TrustZone half of the Gatekeeper HAL).
+- **Start:** `rootdir/fingerprint/doha-fingerprint.rc`: mount the phone's
+  modem partition read only (it has `fpctzapp` and `cmnlib`; the image has
+  none), check the kernel build ID, load the modules, start the listeners, then
+  the HAL. The HAL is declared and the feature is there only with the hardware
+  SKU `fpc`, set at `on init`, which waits for `doha_fps_id.sh` (5 s at
+  most). On Egis or an unreadable `fps_id` none of it starts, except the
+  Gatekeeper HAL.
+- **Gatekeeper:** AOSP's software one, compiled unchanged into our own service,
+  with `verify` wrapped. After a PIN check that succeeded for a challenge
+  (adding a finger, or an app's PIN prompt with a keystore key) a child process
+  keeps the secret in locked memory for at most 10 minutes. TrustZone is asked
+  for a token only when the fingerprint HAL asks for that challenge over
+  `/dev/socket/tz_gk_token`.
+- **TrustZone's record:** user 941000 + Android user id, in the RPMB. Its
+  handle is in `/data/vendor/gatekeeper`. At most one new record per Android
+  user and boot, noted on disk before the command goes out; no command is
+  repeated. `deleteUser` and `deleteAllUsers` are never passed to TrustZone.
+- **By design:** the sensor is WEAK and sends Android no auth token, so
+  banking apps don't accept it, and the PIN is needed after a reboot. 5 wrong
+  fingers lock for 30 s, 20 until the PIN. If the fingerprint HAL crashes,
+  fingerprint may stay off until a reboot; the PIN isn't affected.
+- **SELinux:** `sepolicy/vendor/doha_fingerprint.te`, with neverallows on
+  `/dev/qseecom_app`, the RPMB device, the token socket, the handle and
+  module loading.
+
+### How the PIN is protected
+
+1. Same software Gatekeeper sources, so the handles the old service made
+   still verify (checked on the phone, see "Results").
+2. Android's answer to a PIN check is complete before TrustZone is thought of,
+   and nothing later can change it. The hand-over to the child is one
+   non-blocking send.
+3. A hang, crash or missing part of the TrustZone side stays in the child. It
+   is a separate process because the HMAC key that keystore agrees on with the
+   HAL would be lost with the HAL's process until the next boot.
+4. The build refuses an image with both Gatekeepers or with none.
+
+### Way back
+
+- Install the previous image over it, no wipe: the handles are the same
+  software handles. Left behind: `/data/vendor/gatekeeper` and the RPMB
+  record 941000 (it can't be removed safely).
+- Only fingerprint off: `androidboot.doha.fingerprint=0` on the kernel
+  command line.
+- PIN refused after an update: that is the Gatekeeper HAL. Don't try again and
+  again; install the previous image, don't wipe, keep the logs.
+
+### Results (test unit, 2026-12-31)
+
+Image `p1256b-install` (enforcing, keyed), kernel `p130k-qseecom` `a94301105`,
+qcom-open-daemons `21a9417`. Installed over p1255 without a wipe; the PIN set
+on p1255 unlocks `/data` and still verifies with the same handle. The first
+image, p1256, lacked `allow init hal_gatekeeper_doha:unix_stream_socket
+listen`, so the Gatekeeper HAL had no token socket and no child.
+
+- `fingerprint-check.sh`: 30 PASS, 0 FAIL, 2 INCONCLUSIVE (the child process
+  check: adb failed; the RPMB counter was no longer in the log). By hand the
+  child runs as user system and is not dumpable. Log:
+  `~/doha/mainline/logs/p1256b-1`.
+- init waited 0.30 s for `doha_fps_id` (11.12 s to 11.42 s after the kernel
+  start), the SKU was `fpc` in time and Android saw one declared HAL.
+- Settings, add fingerprint: the TrustZone record for 941000 was made in
+  50 ms over the existing one and the token handed out. Cancelling and trying
+  again works and reuses the record.
+- With the owner's finger: enrolled in about 10 s; unlock with the screen on 2
+  of 2; two touches refused in the wrong-finger step; unlock from a dark screen
+  9 s after screen off (cable in, so the phone was not suspended). No HAL
+  death.
+
+### Asleep, and the lockout (2026-12-31, p1256b, cable out)
+
+- Two minutes with the screen off and the cable out, then one touch: unlocked
+  and the screen came on, "almost instant" (owner). The suspend count went
+  from 44 to 50 during these tests, so the phone did sleep.
+- Five wrong touches on the sleeping phone: it woke with "too many attempts".
+  After the PIN the finger worked again.
+- After a reboot: Android didn't ask for a finger before the PIN; after it, the
+  finger enrolled before the reboot unlocked at the first touch.
+- **SystemUI loop during the lockout.** Keyguard asked for the sensor about 150
+  times a second (3576 errors in 23 s, until the PIN):
+  `KeyguardUpdateMonitor.isUnlockingWithBiometricAllowed` ends with
+  `!isFaceLockedOut || !isFingerprintLockedOut`, which is always true without
+  face unlock, and only a class 3 sensor is excluded before that. Ours is
+  WEAK. The framework refused each request, so nothing got to the HAL and
+  nobody got in, but it costs battery. Fixed by
+  `mainline/android/patches/frameworks/base/0003-*`: keyguard doesn't listen
+  while such a sensor is locked out.
+- **The lockout lasts until the PIN, not 30 s.** The HAL ends it after 30 s,
+  but `AuthSessionCoordinator.resetLockoutFor` ignores resets by a sensor that
+  isn't STRONG; only the PIN's general reset counts. After the 30 s keyguard
+  asks once more, is refused and then waits for the PIN.
+
+### Not tested, what is left
+
+- Patch 0003 for SystemUI (below): not in an image yet.
+- Removing the finger in Settings.
+- Egis units, and FPC units other than ours.
+
+## Step 1 (2026-12-04): research
+
 Date 2026-12-04. Research only, no phone used. I could not read
 lore.kernel.org or git.kernel.org sources, so claims marked **[unverified]**
 come from search snippets or reasoning, not from reading the code.
@@ -341,6 +458,12 @@ mainline kernel *(third party, linux-perpetua PR 287; its sensor is a
 Chipone, not FPC)*.
 
 ### Missing in the kernel (for A)
+
+**2026-12-31: built and working, see "Status" at the top.** Patches 0302-0304
+fill the open rows
+below (`cmnlib`, memory, device node, listeners, suspend), and 0252 is a module
+now (in `mainline/patches/`; see `mainline/patches-draft/README.md`,
+"0302-0304"). The table is the state before that.
 
 | part | state |
 |---|---|
@@ -731,6 +854,9 @@ config, checked in the 24.0 tree; not yet seen on a mainline image).
   `hw_block_device` (`/dev/block/by-name/hw`), `r_file_perms` for
   `doha_fps_id` and `neverallow ... blk_file { append write }` for
   everyone but `su` on test builds; the sepolicy host check passes.
+- Since 2026-12-31 init runs the script at `on init` and the chain in
+  `doha-fingerprint.rc` loads the module and starts the HAL (see "Status").
+  The two items below are the state of 2026-12-24.
 - Module and HAL triggers (`on property:ro.vendor.hw.fps_id=fpc`:
   `insmod` the 0252 module, `start vendor.fps_hal`; the same for `egis`)
   are **commented out** in `init.doha.rc`: the image has no FPC module

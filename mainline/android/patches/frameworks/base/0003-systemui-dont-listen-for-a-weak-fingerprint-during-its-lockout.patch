@@ -1,0 +1,35 @@
+--- a/packages/SystemUI/src/com/android/keyguard/KeyguardUpdateMonitor.java
++++ b/packages/SystemUI/src/com/android/keyguard/KeyguardUpdateMonitor.java
+@@ -1157,7 +1157,10 @@
+         final boolean changed = (mFingerprintLockedOut != wasLockout)
+                 || (mFingerprintLockedOutPermanent != wasLockoutPermanent);
+ 
+-        if (isUdfpsEnrolled()) {
++        // doha (#130): below class 3 too. After the PIN the sensor's own reset comes here before
++        // the general one, which is what ends the lockout for the service. A request in between
++        // would be refused, and keyguard wouldn't listen again until the next PIN.
++        if (isUdfpsEnrolled() || !isFingerprintClass3()) {
+             // TODO(b/194825098): update the reset signal(s)
+             // A successful unlock will trigger a lockout reset, but there is no guarantee
+             // that the events will arrive in a particular order. Add a delay here in case
+@@ -3150,9 +3153,19 @@
+                 || !mFingerprintInteractiveToAuthProvider.isEnabled(user)
+                 || (isDeviceInteractive() && !mGoingToSleep);
+ 
++        // doha (#130): isUnlockingWithFingerprintAllowed() stays true during the lockout of a
++        // fingerprint sensor below class 3, as a class 3 lockout is the only one it looks at when
++        // there is no face unlock. The service then refuses each request at once and the error
++        // makes keyguard ask again, about 150 times a second. For such a sensor the service ends
++        // even a timed lockout only at the PIN (AuthSessionCoordinator#resetLockoutFor), so wait
++        // for handleFingerprintLockoutReset().
++        final boolean shouldListenLockoutState =
++                isFingerprintClass3() || !isFingerprintLockedOut();
++
+         boolean shouldListen = shouldListenKeyguardState && shouldListenUserState
+                 && shouldListenBouncerState && shouldListenUdfpsState && !mBiometricPromptShowing
+-                && shouldListenSecureLockDeviceState && shouldListenFpsState;
++                && shouldListenSecureLockDeviceState && shouldListenFpsState
++                && shouldListenLockoutState;
+         logListenerModelData(
+                 new KeyguardFingerprintListenModel(
+                     System.currentTimeMillis(),

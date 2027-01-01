@@ -10,4 +10,16 @@
          see docs/mainline/WIFI.md: 802.11ac, automatic channel selection
          and WPA3 for the hotspot. -->
     <bool name="config_wifi5ghzSupport">true</bool>
+    <!-- Look for known networks with the screen off (#1031). ath10k has no
+         scheduled scan (config_wifi_background_scan_support stays false), so
+         the framework does it with alarms and normal scans ("software PNO").
+         Also needs wifi/software_pno_enabled, which is set through
+         SimpleDeviceConfig (overlay/packages/apps/SimpleDeviceConfig).
+         Schedule after a disconnect: at once, after 20 s and 40 s more (60 s
+         and 120 s when the phone lies still), every 5 minutes for an hour,
+         then every 20 to 30 minutes. AOSP stops after 10 of those, about 5
+         hours, and then nothing reconnects until the screen goes on. -->
+    <bool name="config_wifiSwPnoEnabled">true</bool>
+    <integer name="config_wifiSwPnoFastTimerIterations">12</integer>
+    <integer name="config_wifiSwPnoSlowTimerIterations">1000</integer>
 </resources>

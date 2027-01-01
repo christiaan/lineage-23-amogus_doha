@@ -5,9 +5,9 @@
 # keeps every camera module out of the kernel from the next boot on. So does
 # androidboot.doha.camera=0 on the kernel command line, for a phone that Android
 # can't be reached on, or whose /data was wiped.
-# A failed or hung attempt leaves /data/vendor/doha_camera/loading behind, and
-# then the next boots leave the camera alone until that file is removed. A
-# provider that stops in its first minute does so only at three boots in a row.
+# A failed or hung attempt, or a provider that stops in its first minute, is
+# counted in /data/vendor/doha_camera/loading. At three in a row the next boots
+# leave the camera alone, until an update or ten boots later.
 on post-fs-data
     mkdir /data/vendor/doha_camera 0700 root root
     # The features the camera service and SystemUI see (#253): with

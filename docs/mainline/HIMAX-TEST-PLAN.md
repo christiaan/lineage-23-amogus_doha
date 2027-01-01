@@ -1,7 +1,231 @@
 # HX83112A panel and touch on the Himax unit: review and test plan
 
 Ticket #237 (part of #87). Written 2026-12-22 with no phone and no build; first
-run on 2026-12-27, see the next section.
+run on 2026-12-27, see "First run". The next session is prepared in the section
+right below.
+
+## Session image himax-6a: suspend, five fingers, facts and sound (2026-12-30, run)
+
+**Result on the Himax unit: everything passed except sound** (log
+`~/doha/mainline/logs/himax-6a-run-2110/`; nothing written, the phone went back
+to its own ROM on slot b by itself).
+
+- Brightness steps and screen off/on 3 times: clean, seen by the owner.
+- Touch: 5 fingers at once, 16 contacts, none outside the panel.
+- Sleep: 3 of 3 rounds of s2idle, clock stopped for 10.0 to 10.6 s, woken by
+  the RTC; each time a clean picture and touch worked.
+- Hardware: apart from the panel and touch controller the same as the test unit
+  (battery id SB18C52858 with about 249 kohm, front camera 0x2185, rear camera
+  0x08d1, two CS35L41, CS48L32, AW8695, SX9331, PN553, hwrev 0xC000, the same
+  boot loader and TrustZone). The charger driver picks the SCUD battery table.
+  Touch firmware 0x510a0441.
+- Fingerprint sensor: FPC. `ro.vendor.hw.fps_id` is empty on its own ROM, but its FPC
+  service runs and its driver has an interrupt.
+- Not covered: Android itself on this panel, the ultra-wide camera, sound.
+
+**Sound doesn't work in this image.** The first rehearsal left `adsp.b02`
+behind (fixed after 6a). With all files the DSP starts, but it refuses the
+codec's clock request (`q6afe cmd = 0x100f3 returned error = 0x16`), so
+`va_macro` fails to probe and there is no sound card. See the next section;
+skip the step (`s`) until it has worked on the test unit.
+
+### Why there was no sound, and himax-6d (desk work, 2026-12-30, not run yet)
+
+**Most likely the codec asks too early.** The driver `va_macro` asks the DSP
+for its clocks as soon as the DSP's audio service appears. The logs of 178
+starts of the DSP, in Android and in small images, show:
+
+| Time from "adsp is now up" to the codec's probe | Starts | Refused with 0x16 |
+|---|---|---|
+| 43 and 48 ms (himax-6c, himax-6b) | 2 | 2 |
+| 53 ms and later | about 175 | 0 |
+
+The session image has little else to do, so it gets there first. In Android the
+same request comes a little later (78 ms in p1250), only because the phone is
+busy. The driver core doesn't try a failed probe again.
+
+**The retries of himax-6c never reached the DSP.** They wrote to the driver's
+`bind` file, which doesn't exist (`suppress_bind_attrs` in the driver). The log
+says `codec probe again: 0`, where 0 means that the write failed, and has no new
+kernel line after it. So "the same error for 30 s" was wrong.
+
+0x16 isn't in the kernel's list of DSP errors, nor in the stock kernel's audio
+one; both end at 0x15. Another list in the stock kernel (`cpe_err.h`, for a
+different Qualcomm audio core) calls it "terminated".
+
+What it isn't: the kernel options for sound, clocks and the DSP are the same as
+in the Android image. In Android the card also comes up before the modem runs
+and with no CDSP start in the log, and the DSP is started by hand there too. So
+no pd-mapper, qrtr service or other helper is needed, and none was added.
+
+One other difference is left: both failed images are also the only ones without
+the eMMC driver. One run tells the two apart.
+
+**himax-6d** has the kernel and device tree of himax-6c; in the ramdisk only
+`/init` changed. It asks again through `/sys/bus/platform/drivers_probe`, which
+does work for this driver: 1, 2 and 3 s after the DSP start, then every 5 s
+until 30 s. Built with the two steps `initramfs` and `bootimg` and
+`NAME=himax-6d` (sha256 in `himax-6d.sha256`); `--inspect` ends in "image OK".
+In the log of the `audio` step:
+
+- `codec probe again, 1 s after the DSP start: ok, the first one was too early`,
+  then a sound card and two beeps: the cause was the timing, sound works. The
+  first 0x16 error stays in the log and is harmless.
+- `refused again` every time, with a new 0x16 line each time, and
+  `done ... audio FAIL no sound card, the DSP gives the codec no clocks`: not
+  the timing. Look at the eMMC driver next.
+- `FAIL no sound card, but the codec has its clocks`: the clocks work and
+  something after them fails; the log lines above it say what.
+- No `codec probe again` line at all, and two beeps: the first request was late
+  enough this time. That says nothing about the cause.
+
+Android has the same weak spot: a boot in which the request comes within about
+50 ms would have no sound until the next one. Not seen in any log. A lasting fix
+belongs in the kernel (wait or ask again when the DSP refuses).
+
+Sources: a report of the same code 0x16 from q6afe on another phone, for the
+command 0x100f4, with a failed `va_macro` and no cause found
+(https://lkml.iu.edu/2604.2/07556.html); a "wait until the DSP is ready" check
+that was added for the newer audio firmware
+(https://lkml.iu.edu/hypermail/linux/kernel/2301.1/05205.html, title only read).
+Nothing found for SM6125, SM6115 or QCM2290.
+
+**When only the power key helps** (desk audit of the image): a hang inside the
+sleep, a hard hang while awake, and a driver stuck in a step, because the
+restart itself can then block. So the restart after 25 minutes isn't guaranteed.
+
+For lines 6 to 9 of the checklist in #87. One RAM-only image, one session of
+about 12 minutes (at most 25, then the phone restarts by itself). It works in
+steps: the phone does nothing until the PC sends the next step, and the PC
+sends the steps with something to see or do only after Enter.
+
+- Image: `~/doha/mainline/himax-6a.img` (sha256 in `himax-6a.sha256`), kernel
+  branch p1250k with `config-doha.fragment` + `config-himax-session.fragment`.
+- On the phone: `mainline/initramfs/himax-session.c`. On the PC:
+  `mainline/android/himax-check.sh --session` and `mainline/acm-session.sh`.
+- Built with (own out dir):
+  ```
+  export KSRC=~/android/doha-mainline-kernel-p1227k KOUT=~/android/doha-mainline-kernel-out-himax6
+  export EXTRA_FRAGMENTS=himax-session SESSION=1 FW_DSP=1 FW_SENSORS=0 FW_MODEM=0 FW_BT=0 NAME=himax-6a
+  for s in config kernel camera headers initramfs bootimg; do mainline/build.sh $s || break; done
+  ```
+
+### Why it can't write to the phone
+
+- `fastboot boot` runs it from RAM. The eMMC driver is switched off
+  (`initcall_blacklist=sdhci_msm_driver_init`), so the image has no storage
+  device at all. The `facts` step lists the block devices, and the script stops
+  if one of them is storage.
+- No modem, rmtfs, sensor daemons or CDSP. The ADSP (sound) is started only by
+  the sound step; it has no way to the storage either.
+- The charger driver is loaded report-only (`allow_control=0`): it writes no
+  charger register, so charging stays as the boot loader set it.
+- **The PMIC watchdog is not used, and is now refused.** It could restart a
+  phone that hangs asleep, but it stays armed through that restart and the
+  phone's own system never disarms it, so the phone then restarts every minute
+  (test unit, 2026-12-24, #232). On a daily-use phone that's worse than a hang.
+
+### Before the session
+
+1. Rehearsal on the test unit passed (below).
+2. Battery 40 % or more, cable in this PC, the phone unlocked once.
+3. Both phones may be connected. The script calls adb and fastboot only with
+   the serial of `DOHA_SERIAL`, refuses any other serial, checks that the
+   phone in fastboot gives the same one, and opens only a USB port that calls
+   itself `doha-himax6`.
+4. Fingerprint sensor type: the image can't tell. It's only in the phone's
+   `hw` partition, and the sensor's own bus belongs to TrustZone
+   (`docs/clean-room/fingerprint-mainline.md`, "Variant ident"). Read it from
+   the phone's own system instead, with adb and no image:
+   `adb -s <serial> shell getprop ro.vendor.hw.fps_id` (`fpc` or `egis`). Not
+   tried on its own ROM; it may be empty.
+
+### Commands
+
+```
+C=~/doha_android/mainline/android/himax-check.sh
+bash $C --inspect ~/doha/mainline/himax-6a.img       # must end in "image OK"
+# rehearsal, test unit (TEST_SERIAL in the script)
+DOHA_SERIAL=<test unit> bash $C --rehearse --session --run himax-6a-rehearsal ~/doha/mainline/himax-6a.img
+# the run, borrowed phone (HIMAX_SERIAL in the script), after the owner's go
+DOHA_SERIAL=<borrowed phone> bash $C --i-have-the-owners-ok --session --run himax-6a-run1 ~/doha/mainline/himax-6a.img
+```
+
+It asks its questions on the terminal: Enter = start this step, `s` = skip it,
+`q` = stop and send the phone home. No answer for 5 minutes also stops it.
+Results: `check.txt`, `facts.txt`, `log-once.txt` in the run's log folder. The
+raw log holds the phone's serial (kernel command line): keep it on this PC.
+
+### Steps
+
+| Min | Step | What the owner does and sees | PASS | FAIL |
+|---|---|---|---|---|
+| 0-2 | start | `y` to restart into fastboot (only if the phone runs its own system), type `boot`; then TEST IMAGE RUNNING in large letters | `link`, `variant` (DS panel), `screen` yes | no link in 150 s: the phone restarts by itself 4 minutes after the boot |
+| 2-3 | `facts` | nothing | values in `facts.txt`; `no_storage` PASS | a storage device is visible: the script stops |
+| 3-4 | `bright` | watches 5, 25, 60, 100, 5 %, 3 s each | all writes accepted, owner saw the steps | no change seen, or flicker |
+| 4-5 | `blank` | the screen goes off and on 3 times | clean picture each time | stays dark or garbled |
+| 5-6 | `touch` | puts 1 to 5 fingers down, moves them, lifts them; a coloured block follows each finger | 5 at once, all inside the panel, each with its own slot and id | fewer than 5, or positions outside 1080x2280 |
+| 6 | `camera` | nothing | `chip ID` 0x2185 (front) and 0x08d1 (rear) | no answer, or another id (another sensor: a finding, not a fault) |
+| 7-8 | `audio` | quiet room; hears 2 soft beeps of 1 s | both played, heard; amplifier shows `no errors`; the microphone hears 1 kHz | see "Sound" |
+| 8-11 | `suspend` | hands off; 3 times dark for about 20 s, then it lights up; touches it once | 3 of 3 slept, woken by the RTC, screen and touch back | a round that didn't sleep, no touch, or a hang |
+| 11-13 | `bye` | the phone starts its own system; unlocks it and looks around | back on adb | see below |
+
+`facts` reads the battery id resistor (and what the charger driver makes of
+the battery's id string), battery voltage, current and temperature, the boot
+loader's properties (`/chosen` and command line, serials and addresses left
+out), panel, touch chip id, touch firmware version and CRC, I2C and SPI
+devices with their drivers, and the firmware versions the boot loader left in
+shared memory.
+
+**Sleep.** Each round: screen off, USB off, 6 s for the cable's wake lock,
+RTC alarm for 10 s, s2idle the way Android enters it (`wakeup_count`), screen
+on, 15 s for a touch. Before the first round the alarm has to fire once while
+the phone is awake; if it doesn't, nothing sleeps. The alarm is always the
+earlier of the wake time and the automatic restart, and is never left off.
+`system_sleep` stays 0, so this isn't the deepest sleep that Android uses
+(#232). The log stays in RAM and comes over USB after the last round.
+
+**Sound.** One 1 kHz beep of 1 s at 3 % of full scale (-30 dBFS), played
+twice: first with the amplifier's own current and voltage recorded, then with
+the main microphone. The amplifier's temperature in degrees isn't available:
+only its protection firmware reports that (AUDIO.md, "Is the amp temperature
+readable?"), and this image doesn't load it. The log has its over-temperature,
+short-circuit and boost error bits.
+
+### If something goes wrong
+
+- **Dark for more than a minute in the sleep step:** press Power shortly (it
+  is a wake source). Nothing: hold Power 10 to 15 s, then switch the phone on
+  normally. No watchdog covers a hang inside the sleep, which is why the owner
+  has to be there. A driver that hangs on the way in or out restarts the phone
+  after about 50 s by itself.
+- **The PC script dies or the link is gone:** wait. The phone restarts 10
+  minutes after its last step, and at the latest 25 minutes after the boot
+  (counting sleep).
+- **Phone in fastboot:** press Power on START.
+- Never: any write from fastboot, a slot change, recovery, a factory reset.
+
+### Rehearsal on the test unit
+
+Same image, same script, `--rehearse`. The boot loader's answer picks the
+Tianma panel there, and FocalTech touch.
+
+- It can show: the image boots and reaches the PC, the storage is gone, all
+  steps and the way back work, the sleep and wake path with USB off, the
+  camera ids, the DSP, sound card and microphone path.
+- It can't show: anything about the Himax panel or touch (their sleep, wake
+  and five fingers), the other battery's id, or how the speaker and microphone
+  sound: the test unit's amplifier is broken (#366).
+
+### Checked at the desk
+
+`himax-check.sh --inspect` passes and its selftest too (107 checks). In QEMU,
+with this kernel: the init's steps, the large letters, five fingers from a fake
+touchscreen, three s2idle rounds woken by an RTC alarm, both automatic
+restarts (no PC, and the deadline), and loading of all modules but
+`motorola-doha-camera` (it needs the phone's device tree). Not tried anywhere
+yet: the USB link with a phone, everything that needs the phone's hardware,
+and a kernel without the eMMC driver on the phone.
 
 ## First run on the Himax unit (2026-12-27, image `himax-237a`)
 
@@ -33,8 +257,8 @@ went back to its own OS by itself on the same slot.
   50 touches down and 50 up in the first two minutes, x 0-1079 and y 0-2279,
   events about every 10 ms, no all-zero event, checksum error or firmware
   reload.
-- **Not tried:** more than one finger, blank/unblank and suspend, brightness,
-  and Android itself. The unit is a daily-use phone, so only RAM-only images
+- **Not tried:** more than one finger, blank/unblank and suspend, brightness
+  (all four are in the session image above), and Android itself. The unit is a daily-use phone, so only RAM-only images
   run on it.
 
 ## State of the code (read from kernel branch `qg-risk-302`)
@@ -71,7 +295,7 @@ answer (log line `doha-variant: ... from doha.panel "ds"`). Not built or booted
 
 ## Test plan, `fastboot boot` only (owner lends the phone, ask each time)
 
-Nothing is flashed or wiped; the next reboot is back on /e/. Say to the owner
+Nothing is flashed or wiped; the next reboot is back on its own ROM. Say to the owner
 what will run before borrowing. **The image must be the initramfs-only one
 (`mainline/build.sh`), never the Android product image: see "Minute-by-minute
 checklist" below, which replaces the loose steps in this list for the actual
@@ -185,7 +409,7 @@ So for this phone:
   `mainline/initramfs/init.c`). It "never touches block devices or
   storage" (init.c header) and returns by itself: after `HOLD_SECONDS`
   (180 s) it syncs pseudo-filesystems and does a PSCI reboot, which boots
-  the **active slot**, i.e. /e/. That is the timer. No wipe, nothing
+  the **active slot**, i.e. its own ROM. That is the timer. No wipe, nothing
   mounted, no `doha_return.sh`, no `debug.doha.return`.
 - Never run `test-boot.sh` (its `run ... super` flashes slot B and erases
   userdata), never `fastboot flash|erase|format|set_active|oem`, never
@@ -214,7 +438,18 @@ So for this phone:
 - a block-device or wipe string in an ELF or script: `userdata`,
   `/dev/block`, `/dev/mmcblk`, `/dev/sd`, `/dev/nvme`, `by-name`,
   `BLKDISCARD`, `/data/`, `modemst`;
-- no `ds_Himax_firmware.bin` in the ramdisk.
+- no `ds_Himax_firmware.bin` in the ramdisk;
+- since 2026-12-30: `pm8916_wdt.keep_in_suspend` or a charger control
+  parameter on the command line; `/dev/watchdog` or `keep_in_suspend` in an
+  ELF or script (the PMIC watchdog, see the session image); modem or WLAN
+  firmware or an `efs` folder; a kernel module outside the charger, camera
+  sensor and CCI modules;
+- a session image (`doha.himax6=`) without the eMMC driver switched off, or
+  with an automatic restart outside 300-1800 s.
+
+No older rule was loosened. One new permission: `--rehearse` lets the script
+call the test unit, and only that one, for a session image. The images of
+2026-12-27 and 28 still pass.
 
 Run it on each image before the loan; it makes no phone call.
 
@@ -249,10 +484,10 @@ Run it on each image before the loan; it makes no phone call.
    firmware is inside: `xz -dc <ramdisk> | cpio -t | grep -i himax` lists
    `ds_Himax_firmware.bin`.
 3. Tell the owner what will run: "boots a test kernel from RAM for about 4
-   minutes, the phone restarts into /e/ by itself, nothing is written".
+   minutes, the phone restarts into its own ROM by itself, nothing is written".
    Ask for the OK, a USB cable
    to the host, and which way the phone is booted to fastboot: if adb on
-   /e/ is authorised for this host, `adb reboot bootloader` is fine (sets a
+   Its own ROM is authorised for this host, `adb reboot bootloader` is fine (sets a
    reboot reason, writes no partition); otherwise the owner powers off and
    holds Vol-down + Power. Do not ask for Developer options changes.
 
@@ -262,7 +497,7 @@ Run it on each image before the loan; it makes no phone call.
 |---|---|---|---|---|
 | 0:00 | Start the capture before booting: `mainline/acm-capture.sh ~/doha/mainline/logs/hw/himax237a-acm.txt 240 &` | log file | script waits for `/dev/ttyACM0` | - |
 | 0:00 | Phone in fastboot: `fastboot getvar securestate; fastboot getvar current-slot` (both read-only; this loader has no `unlocked`) | record the answers | `securestate: flashing_unlocked`; note the slot (A or B), it must be the same after the test | locked: stop, return the phone, nothing was run |
-| 0:30 | `fastboot boot ~/doha/mainline/himax-237a.img` | the fastboot output | `Booting OKAY` | `FAILED`: `fastboot reboot` (back on /e/), report. Do not retry with other options |
+| 0:30 | `fastboot boot ~/doha/mainline/himax-237a.img` | the fastboot output | `Booting OKAY` | `FAILED`: `fastboot reboot` (back on its own ROM), report. Do not retry with other options |
 | 0:35-0:45 | watch the phone and the ACM log | first dmesg | ACM port appears, log starts with kernel boot, init prints `report in 20` | no ACM and a black screen after 60 s: not a failure of the plan, read pstore later |
 | ~0:45 | ACM log: `grep doha-variant` | the line | `doha-variant: DS HX83112A panel and touchscreen, from /chosen/mmi,panel_name "..."` (or `msm_drm.dsi_display0`) | `unknown panel ... keeping the DT default Tianma`: **variant selector failed**. Do not wait: abort run a (below), then run b |
 | ~0:45 | ACM log: `grep -E 'hx83112a\|panel\|dsi\|drm'` | lines | no `Failed to initialize panel`, no `Panel not on after init`; msm-kmsdrmfb takes over from simplefb; screen shows the init console | any of those: panel finding, keep the log; the touch checks still run |
@@ -271,10 +506,10 @@ Run it on each image before the loan; it makes no phone call.
 | ~1:00 | init report `input:` lines | device list | `Himax HX83112A Touchscreen` present; the FocalTech node is not bound | missing: touch not bound |
 | 1:00-2:00 | **Ask the owner to tap, hold and swipe on the glass for about 10 s.** The init logs `doha6: touch down/up x=.. y=..` itself (100 lines max); no root or getevent is needed (no adb on this image) | ACM log | x within 0..1079, y within 0..2279, down/up pairs; swipe moves x/y | `doha6: touch: no touchscreen input device`, or no lines while tapping: touch fail |
 | ~1:00-1:30 | for image b only, `doha.blanktest` blanks and unblanks 3 times | `blank`/`lcdb` lines, then touch reload lines | panel returns each time; touch reloads firmware (`controller stopped reporting, reloading` is a finding, one reload per unblank is fine) | panel stays black after unblank |
-| 3:00 | init reaches `HOLD_SECONDS` (180 s after its start, about 3:15 on the clock), prints `rebooting`, PSCI reset | last ACM lines | phone restarts, shows the /e/ boot, lock screen, ACM capture ends | no restart 60 s after the last log line: abort path below |
-| 4:00-5:30 | /e/ is booting; owner unlocks it | - | /e/ boots normally, **no "encryption unsuccessful", no factory reset prompt**, apps and data present | any data or boot problem: stop, tell the owner at once (should be impossible, nothing mounted) |
-| after | read pstore from /e/ if the ACM log was short: `adb shell cat /sys/fs/pstore/console-ramoops-0 > ...` (read-only, never `rm`) | full console | same lines as above | - |
-| after | `fastboot`/`adb` not needed any more; return the phone | `fastboot getvar current-slot` is not available from /e/: skip, the slot was never touched | - | - |
+| 3:00 | init reaches `HOLD_SECONDS` (180 s after its start, about 3:15 on the clock), prints `rebooting`, PSCI reset | last ACM lines | phone restarts, shows its own ROM's boot, lock screen, ACM capture ends | no restart 60 s after the last log line: abort path below |
+| 4:00-5:30 | its own ROM is booting; owner unlocks it | - | its own ROM boots normally, **no "encryption unsuccessful", no factory reset prompt**, apps and data present | any data or boot problem: stop, tell the owner at once (should be impossible, nothing mounted) |
+| after | read pstore from its own ROM if the ACM log was short: `adb shell cat /sys/fs/pstore/console-ramoops-0 > ...` (read-only, never `rm`) | full console | same lines as above | - |
+| after | `fastboot`/`adb` not needed any more; return the phone | `fastboot getvar current-slot` is not available from its own ROM: skip, the slot was never touched | - | - |
 
 If image a's selector failed (black screen, or `keeping the DT default
 Tianma`), repeat the table with `himax-237b` (forces `ds`). Do this only
@@ -285,10 +520,10 @@ doha.panel "ds"`.
 ### Abort paths (none writes anything)
 
 - Any time the phone is in fastboot: `fastboot reboot` (boots the active
-  slot, /e/).
+  slot, its own ROM).
 - Kernel running, no screen, no ACM: wait for `HOLD_SECONDS` once; if
   nothing after 4 minutes, the owner holds Power about 10-15 s (hard power
-  off), then powers on normally: /e/.
+  off), then powers on normally: its own ROM.
 - Phone stuck in fastboot after `Booting OKAY` (the Motorola loader resets
   to fastboot when it dislikes the image, boots 1-5): `fastboot reboot`.
 - Never as an abort: `fastboot erase`, `fastboot set_active`, `adb root`
@@ -296,8 +531,9 @@ doha.panel "ds"`.
 
 ### What could write to the phone (audit)
 
+(For the session image see "Why it can't write to the phone" at the top.)
 Nothing in this plan. Reviewed: `fastboot boot` (RAM only), `fastboot
-getvar` (read-only), `adb reboot bootloader` (reboot reason only), the init
+getvar` (read-only), `adb reboot bootloader` (Android's init writes the boot loader command to `misc`, as with any such reboot), the init
 (no block device opened, no mount, writes only to /dev/kmsg, configfs,
 `ttyGS0`, its own initramfs; with `FW_MODEM=0` no remoteproc is started).
 Residual, not controllable from here: the Motorola boot loader's own

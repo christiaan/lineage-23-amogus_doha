@@ -209,8 +209,8 @@ if [ ${#VENDOR_SRCS[@]} -eq 0 ]; then
 else
 	# Touch: zero flash, both panel variants (Tianma FT8719 FocalTech,
 	# Himax HX83112A) because the image is for every G8 Plus (#13).
-	fetch_vendor focaltech-ft8719-a0-0000-doha.bin $DOHA/focaltech-ft8719-a0-0000-doha.bin P 'touch, FocalTech panel variant' "$LIC_MOTO"
-	fetch_vendor ds_Himax_firmware.bin $DOHA/ds_Himax_firmware.bin P 'touch, Himax panel variant' "$LIC_MOTO"
+	fetch_vendor focaltech-ft8719-a0-0000-doha.bin focaltech-ft8719-a0-0000-doha.bin P 'touch, FocalTech panel variant' "$LIC_MOTO"
+	fetch_vendor ds_Himax_firmware.bin ds_Himax_firmware.bin P 'touch, Himax panel variant' "$LIC_MOTO"
 	fetch_vendor aw8695_haptic_doha.bin aw8695_haptic_doha.bin P 'AW8695 haptics (#234)' 'Awinic/Motorola proprietary: not redistributable'
 	for f in cs35l41-dsp1-prot.wmfw cs35l41-dsp1-diag.wmfw cs35l41-dsp1-spk-prot.bin \
 		cs35l41-dsp1-rcv-prot.bin cs35l41-dsp1-spk-cali.bin cs35l41-dsp1-rcv-cali.bin; do

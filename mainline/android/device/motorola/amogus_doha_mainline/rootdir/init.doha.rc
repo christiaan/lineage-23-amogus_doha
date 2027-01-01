@@ -33,33 +33,32 @@ on property:vendor.doha.nfc=present
 # "Variant ident"): doha_fps_id.sh reads fps_id from the hw partition (read
 # only) and reports fpc, egis or none in vendor.doha.fps_id; init sets the
 # name stock uses, ro.vendor.hw.fps_id, once. No default vendor: "none"
-# starts nothing. Only the property is set here. The module and HAL
-# triggers below are commented out because the image has neither yet: the
-# FPC IRQ/reset module is draft patch 0252 (untested), the HAL is not built.
-# Enable each when its piece lands, and rename the module path to match.
-# A service, not "exec": exec blocks init's main loop until the script
-# exits, so a hung read of the partition would stall the boot at post-fs.
-# The service is killed after 20 s (timeout_period) and then reports
-# nothing: the property stays unset, which is the same as "none".
-# Nothing needs the property early; the trigger below fires when it is set.
+# starts nothing, and there is no driver or HAL for Egis. What an FPC phone
+# starts is in doha-fingerprint.rc.
+#
+# At "on init" and waited for, because it decides which HALs the device
+# manifest declares (the SKU): that has to be settled before early_hal, when
+# servicemanager first reads the manifest. Property triggers can't do it:
+# init doesn't look at any before it has run all of late-init's events, boot
+# included (enable_property_trigger, at 22 s; zygote starts at 21 s).
+# "trigger" can: late-init hasn't run yet, so its events come after this one.
+#
+# The wait ends after 5 s at most: init goes on looking at timeout_period
+# while it waits for an exec, and kills the script (a read normally takes
+# 0.1 s). Nothing is reported then, and that means "none". The script reads
+# once and doesn't retry: a failed read is a boot without fingerprint. Accepted
+# risk: a read that hangs inside the kernel can't be killed, so init waits on;
+# with an eMMC in that state Android couldn't start either.
 service doha_fps_id /vendor/bin/doha_fps_id.sh
     user root
     oneshot
     disabled
-    timeout_period 20
+    timeout_period 5
 
-on post-fs
-    start doha_fps_id
-
-on property:vendor.doha.fps_id=*
-    setprop ro.vendor.hw.fps_id ${vendor.doha.fps_id}
-
-#on property:ro.vendor.hw.fps_id=fpc
-#    insmod /vendor/lib/modules/fpc1020_tee.ko
-#    start vendor.fps_hal
-#on property:ro.vendor.hw.fps_id=egis
-#    # no Egis module or HAL yet
-#    start vendor.fps_hal
+on init
+    exec_start doha_fps_id
+    setprop ro.vendor.hw.fps_id ${vendor.doha.fps_id:-none}
+    trigger doha-fps-id
 
 # Battery level across reboots (#302): the coulomb counter's level is
 # saved on shutdown and given back to the driver at post-fs-data, which
@@ -70,6 +69,8 @@ on post-fs-data
     mkdir /data/vendor/doha 0700 root root
     # NXP NFC HAL config state (#235)
     mkdir /data/vendor/nfc 0770 nfc nfc
+    # The Gatekeeper HAL's handle for TrustZone (#130)
+    mkdir /data/vendor/gatekeeper 0700 system system
     # /data/nfc (and /data/nfc/param) come from the stock init.rc (system
     # init, "mkdir /data/nfc 0770 nfc nfc encryption=Require"). Don't repeat
     # it here: vendor_init can't open the encrypted dir (avc read on
@@ -110,6 +111,15 @@ on init
 # are parsed after init.rc, so this runs after it and turns it back on.
 on init
     write /proc/sys/kernel/hung_task_timeout_secs 60
+
+# #998 (a CPU stopped dead and the phone hung for 5 minutes): panic at an RCU
+# stall, i.e. when a CPU has not passed a quiescent state for 21 s
+# (CONFIG_RCU_CPU_STALL_TIMEOUT). watchdogd keeps running on the other CPUs
+# then, so the hardware watchdog doesn't end such a hang. The phone restarts
+# about 45 s after the CPU stopped, and kernel patch 0298 puts that CPU's task
+# and calls in pstore (docs/mainline/WATCHDOG.md, "One CPU stops dead").
+on init
+    write /proc/sys/kernel/panic_on_rcu_stall 1
 
 on init
     # USB gadget for adb through ConfigFS (AOSP init.usb.configfs.rc does
@@ -355,6 +365,9 @@ service doha_usb_wd /vendor/bin/doha_usb_wd.sh
 
 on fs
     mount_all --early
+    # The firmware partitions are mounted now: the drivers that wait for them
+    # (doha-firmware.rc)
+    start vendor.doha_firmware
     swapon_all /vendor/etc/fstab.doha
 
 on late-fs
@@ -430,3 +443,21 @@ on property:persist.vendor.doha.deepsleep=0
     write /sys/module/cpuidle_psci_domain/parameters/system_sleep 0
     write /sys/module/irq_qcom_mpm/parameters/wake_limit_s 0
     write /sys/module/pm8916_wdt/parameters/keep_in_suspend 0
+
+# Background work stays out of the way of the app on the screen (#1093). The
+# cpusets are the regular build's (init.amogus.rc), except background: 0 there,
+# the four little cores here. On one core a closing app's threads wait behind any
+# busy background thread, and until they are gone the app can't start again.
+# The cpu.shares aren't the regular build's: there the apps join schedtune
+# groups, which don't divide CPU time, so a background thread's nice value keeps
+# it behind the app's. Here they join cpu groups (task_profiles.json), which all
+# weigh 1024 by default, and nice only counts inside a group: dexopt would get as
+# much of a CPU as the app's UI thread. 128 is about what nice 10 is worth
+# against nice 0.
+on boot
+    write /dev/cpuset/foreground/cpus 0-7
+    write /dev/cpuset/background/cpus 0-3
+    write /dev/cpuset/system-background/cpus 0-1
+    write /dev/cpuctl/background/cpu.shares 128
+    write /dev/cpuctl/dex2oat/cpu.shares 128
+    write /dev/cpuctl/system-background/cpu.shares 512

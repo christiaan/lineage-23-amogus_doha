@@ -112,19 +112,43 @@ BOARD_DOHA_DYNAMIC_PARTITIONS_PARTITION_LIST := \
 TARGET_COPY_OUT_PRODUCT := product
 TARGET_COPY_OUT_SYSTEM_EXT := system_ext
 TARGET_COPY_OUT_VENDOR := vendor
-BOARD_SYSTEMIMAGE_FILE_SYSTEM_TYPE := erofs
-BOARD_SYSTEM_EXTIMAGE_FILE_SYSTEM_TYPE := erofs
-BOARD_PRODUCTIMAGE_FILE_SYSTEM_TYPE := erofs
+# ext4 with room to spare, as in device/motorola/amogus, so that recovery can
+# mount them read-write and add a package such as MindTheGapps (#1093,
+# docs/mainline/GAPPS.md). Nobody adds to vendor, so it stays compressed.
+# The smaller of LineageOS's two reserves for product (1.1 GiB): the other
+# one doesn't fit in the group above.
+BOARD_SYSTEMIMAGE_FILE_SYSTEM_TYPE := ext4
+BOARD_SYSTEM_EXTIMAGE_FILE_SYSTEM_TYPE := ext4
+BOARD_PRODUCTIMAGE_FILE_SYSTEM_TYPE := ext4
 BOARD_VENDORIMAGE_FILE_SYSTEM_TYPE := erofs
+BOARD_PRODUCTIMAGE_MINIMAL_PARTITION_RESERVED_SIZE := true
+ifneq ($(wildcard vendor/gapps/arm64/arm64-vendor.mk),)
+# GAPPS=1: the Google apps are in the images already
+WITHOUT_RESERVED_SIZE := true
+endif
+include vendor/lineage/config/BoardConfigReservedSize.mk
 TARGET_USERIMAGES_USE_EXT4 := true
 TARGET_USERIMAGES_USE_F2FS := true
 # Android 17's aconfigd keeps its flag storage in /metadata/aconfig.
 BOARD_USES_METADATA_PARTITION := true
 
-# No recovery for now: boot is a plain Android boot image with the
-# first-stage ramdisk. The 4.14 build uses recovery-as-boot instead.
-TARGET_NO_RECOVERY := true
-BOARD_USES_RECOVERY_AS_BOOT := false
+# Recovery is in the boot image (#1080): doha has no recovery partition, and
+# the 4.14 build does the same. The ramdisk is recovery's; first-stage init
+# starts Android from its first_stage_ramdisk/ unless the bootloader says
+# androidboot.mode=recovery (patches/system/core/0003). docs/mainline/RECOVERY.md
+BOARD_USES_RECOVERY_AS_BOOT := true
+TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/rootdir/fstab.doha
+# Below the camera notch, as in the 4.14 build
+TARGET_RECOVERY_UI_MARGIN_HEIGHT := 80
+TARGET_RECOVERY_UI_BRIGHTNESS_FILE := /sys/class/backlight/5e94000.dsi.0/brightness
+TARGET_RECOVERY_UI_MAX_BRIGHTNESS_FILE := /sys/class/backlight/5e94000.dsi.0/max_brightness
+
+# Not only for recovery: this becomes ro.minui.pixel_format in
+# /vendor/build.prop, which the charging picture (vendor.charger) uses too.
+# Without it minui takes an RGB565 buffer but draws 32-bit pixels, writes
+# past its end and crashes (#1051). The 4.14 build has the same value from
+# device/motorola/common.
+TARGET_RECOVERY_PIXEL_FORMAT := RGBX_8888
 
 # AVB off: no vbmeta, no dm-verity during bring-up (CONFIG_DM_VERITY
 # isn't in the mainline config either). Turn on with --flags 2 later.
@@ -160,6 +184,10 @@ WIFI_HAL_INTERFACE_COMBINATIONS := {{{STA}, 1}, {{AP}, 1}}, {{{STA}, 1}, {{P2P},
 
 # VINTF
 DEVICE_MANIFEST_FILE := $(DEVICE_PATH)/manifest.xml
+# Added to it on phones with the FPC fingerprint sensor (#130):
+# /vendor/odm/etc/vintf/manifest_fpc.xml, for ro.boot.product.hardware.sku=fpc
+ODM_MANIFEST_SKUS := fpc
+ODM_MANIFEST_FPC_FILES := $(DEVICE_PATH)/fingerprint/manifest_fpc.xml
 # Vendor interfaces our HALs declare (the NXP NFC HAL's INxpNfc, #235):
 # with target level 202604 check_vintf refuses any manifest HAL that no
 # framework matrix lists.
@@ -180,7 +208,6 @@ VENDOR_SECURITY_PATCH = $(PLATFORM_SECURITY_PATCH)
 # is a6xx gen1 with an old Vulkan level; turnip is only there for apps.
 TARGET_USES_VULKAN := false
 
-# The IPA and Venus firmware headers (*.mdt, device.mk) are ELF files, and
-# their built-in drivers need them in the ramdisk's /lib/firmware. The build
-# takes any ELF file under <partition>/lib for a library and stops.
+# device.mk copies kernel modules to /vendor/lib/modules. The build takes any
+# ELF file under <partition>/lib for a library and stops.
 BUILD_BROKEN_ELF_PREBUILT_PRODUCT_COPY_FILES := true

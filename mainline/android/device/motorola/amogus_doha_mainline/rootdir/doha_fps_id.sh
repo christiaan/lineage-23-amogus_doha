@@ -3,8 +3,10 @@
 # #130, docs/clean-room/fingerprint-mainline.md "Variant ident"). The
 # boot loader doesn't pass it, so read the factory record: Motorola's `hw`
 # partition holds a chain of "utags" (what stock's /proc/hw/fps_id shows).
-# Run once by init.doha.rc at "on post-fs". Reports in vendor.doha.fps_id:
-# fpc, egis or none; init then sets ro.vendor.hw.fps_id, the name stock uses.
+# Run once by init.doha.rc at "on init", which waits for it: hence few
+# processes (one `od` per 4 KiB; one per tag took 2 s in a boot). Reports in
+# vendor.doha.fps_id: fpc, egis or none; init then sets ro.vendor.hw.fps_id,
+# the name stock uses.
 #
 # READ ONLY: the partition is only ever opened by `od`, for reading. (The
 # downstream utags driver rewrites a chain it can't parse; this must not.)
@@ -13,8 +15,8 @@
 # 32-bit words (payload size, flags, util), then the payload padded to 4
 # bytes. The chain starts with __UTAG_HEAD__ and ends with __UTAG_TAIL__.
 # `fps_id/.range` etc. are other tags: only the exact names fps_id and
-# fps_id2 count. Each header is read with its own `od -j`, so no shell
-# string ever holds a NUL, and the shell only sees hex.
+# fps_id2 count. The bytes are the positional parameters, as hex, so no shell
+# string ever holds a NUL.
 #
 # Anything but exactly fpc or egis (+ one optional NUL) gives "none" and a
 # log line with the raw hex: an unreadable or unparsed partition, a missing
@@ -29,6 +31,7 @@
 DEV=${DOHA_HW_DEV:-/dev/block/by-name/hw}
 LOG=${DOHA_FPS_LOG:-/dev/kmsg}
 LIMIT=65536     # the chain is about 4 KiB; neither it nor a payload goes past this
+WINDOW=4096     # bytes per read
 
 log() { { echo "doha_fps_id: $*" >> "$LOG"; } 2> /dev/null; return 0; }
 report() { setprop vendor.doha.fps_id "$1"; log "fps_id=$1 ($2)"; exit 0; }
@@ -49,12 +52,15 @@ val() {
 }
 
 p=0 raw1= raw2= first=1 n=0
+set --          # the bytes from offset p on that have been read
 while [ $p -lt $LIMIT ] && [ $n -lt 2000 ]; do
-    set -- $(od -An -v -tx1 -j $p -N 44 "$DEV" 2> /dev/null)
-    [ $# -eq 44 ] || report none "short read at offset $p, or unreadable $DEV"
+    # a header and the longest payload that matters
+    [ $# -ge 60 ] || set -- $(od -An -v -tx1 -j $p -N $WINDOW "$DEV" 2> /dev/null)
+    [ $# -ge 44 ] || report none "short read at offset $p, or unreadable $DEV"
     nm=; i=0
     while [ $i -lt 32 ]; do nm=$nm$1; shift; i=$((i+1)); done
     sz=$1$2$3$4
+    shift 12
     if [ $first = 1 ]; then
         [ "$nm" = "$N_HEAD" ] || report none "no __UTAG_HEAD__ at the start"
         first=0
@@ -67,13 +73,18 @@ while [ $p -lt $LIMIT ] && [ $n -lt 2000 ]; do
     case "$sz" in *[!0-9a-f]*) report none "bad size $sz at offset $p" ;; esac
     s=$((0x$sz))
     [ $s -le $LIMIT ] || report none "size $s too large at offset $p"
+    skip=$(((s + 3) / 4 * 4))
     if [ "$nm" = "$N_ID" ] || [ "$nm" = "$N_ID2" ]; then
         [ $s -gt 0 ] && [ $s -le 16 ] || report none "odd payload size $s at offset $p"
-        pl=$(od -An -v -tx1 -j $((p + 44)) -N $s "$DEV" 2> /dev/null | tr -d ' \n')
-        [ ${#pl} -eq $((s * 2)) ] || report none "short payload at offset $p"
+        [ $# -ge $s ] || report none "short payload at offset $p"
+        pl=; i=0
+        while [ $i -lt $s ]; do pl=$pl$1; shift; i=$((i+1)); done
+        skip=$((skip - s))
+        p=$((p + s))
         if [ "$nm" = "$N_ID" ]; then raw1=$pl; else raw2=$pl; fi
     fi
-    p=$((p + 44 + (s + 3) / 4 * 4))
+    if [ $# -ge $skip ]; then shift $skip; else set --; fi
+    p=$((p + 44 + skip))
     n=$((n + 1))
 done
 [ "$nm" = "$N_TAIL" ] || report none "no __UTAG_TAIL__ within $LIMIT bytes"

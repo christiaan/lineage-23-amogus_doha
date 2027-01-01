@@ -112,13 +112,29 @@ run() {
 	  DOHA_RETURN_MARK_BLOCK=${MARKB-} \
 	  DOHA_RETURN_MISC=${MISCP-$t/misc} DOHA_RETURN_MISC2=$t/none DOHA_RETURN_SYSBLOCK=$t/sys \
 	  DOHA_RETURN_BCBF=$t/bcb.new DOHA_RETURN_BCBO=$t/bcb.old DOHA_RETURN_BCBR=$t/bcb.read DOHA_RETURN_BCBW=$t/bcb.full \
-	  DOHA_RETURN_SLOT=${SLOTH-$t/none} DOHA_RETURN_SLOTOUT=$t/slot.out DOHA_RETURN_SLOT_T1=${T1-20} DOHA_RETURN_SLOT_T2=${T2-120} \
+	  DOHA_RETURN_SLOT=${SLOTH-$t/fakeslot} DOHA_RETURN_SLOTOUT=${SLOTO-$t/slot.out} DOHA_RETURN_SLOT_T1=${T1-20} DOHA_RETURN_SLOT_T2=${T2-120} \
 	  DOHA_RETURN_SLOTFAIL=${SLOTF-$t/slotfail} \
 	  sh "$script" "$@" > /dev/null 2>&1 ); rc=$?
 }
 clr() { unset KEEPDIR KEEP_FILE_MAX SLOT UMOUNT_RC IO_RC IOS UDP DD_FAIL DD_NOWIPE DD_NODIRECT \
 	DD_SKIP_REST DD_SKIP_REST_ONCE DD_SHORT_REST DD_SB_BACK_ONCE BD_FAIL BDS MNTS F2FS_LATE MARKB \
 	RMODE MISCP MISC_SZ MISC_DD_FAIL MISC_DD_CORRUPT DROPP SLOTH T1 T2 FS_ACT FS_ARC FS_SRC FS_HANG FS_SWHANG SLOTF SLOTO; }
+# Fake doha_slot.sh: --active prints FS_ACT (default a) with rc FS_ARC,
+# "a --auto" exits FS_SRC; FS_HANG / FS_SWHANG make either hang (a real
+# sleep, exec'd so the timeout's signal reaches it).
+cat > "$t/fakeslot" <<F
+#!/bin/sh
+echo "slot \$*" >> "$t/log"
+case "\$1" in
+--active) [ -s "$t/wake" ] && echo "wake-held-at-query" >> "$t/log"
+  [ "\$FS_HANG" = 1 ] && exec $REALSLEEP 30
+  [ "\$FS_HANG" = ign ] && { trap '' TERM; $REALSLEEP 30; }
+  [ "\$FS_HANG" = gc ] && { ( trap '' TERM; exec $REALSLEEP 5 ) & exit 0; }
+  echo "\${FS_ACT-a}"; exit \${FS_ARC:-0};;
+a) [ "\$FS_SWHANG" = 1 ] && exec $REALSLEEP 30; exit \${FS_SRC:-0};;
+esac
+exit 1
+F
 # misc (#232): 1 MiB of random bytes, sysfs says PARTNAME=misc
 head -c $MB /dev/urandom > "$t/misc.orig"
 # byte 0 fixed: the corrupting stub writes X there and must always change it
@@ -524,23 +540,7 @@ doha_expect bcb_slota_rc "$rc" 1
 doha_expect bcb_slota_misc "$(head_same)$(tail_same)" samesame
 doha_expect bcb_slota_no_setprop "$(sp)" ""
 
-# ---- #252 slot helper (backlog 956): the default path stays as before ------
-# Fake doha_slot.sh: --active prints FS_ACT (default a) with rc FS_ARC,
-# "a --auto" exits FS_SRC; FS_HANG / FS_SWHANG make either hang (a real
-# sleep, exec'd so the timeout's signal reaches it).
-cat > "$t/fakeslot" <<F
-#!/bin/sh
-echo "slot \$*" >> "$t/log"
-case "\$1" in
---active) [ -s "$t/wake" ] && echo "wake-held-at-query" >> "$t/log"
-  [ "\$FS_HANG" = 1 ] && exec $REALSLEEP 30
-  [ "\$FS_HANG" = ign ] && { trap '' TERM; $REALSLEEP 30; }
-  [ "\$FS_HANG" = gc ] && { ( trap '' TERM; exec $REALSLEEP 5 ) & exit 0; }
-  echo "\${FS_ACT-a}"; exit \${FS_ARC:-0};;
-a) [ "\$FS_SWHANG" = 1 ] && exec $REALSLEEP 30; exit \${FS_SRC:-0};;
-esac
-exit 1
-F
+# ---- #252 slot helper (backlog 956): BCB only with A active (#1080) ------
 # slot_bcb NAME: BCB written and reboot,recovery, no wipe (the master path)
 slot_bcb() {
 	doha_expect ${1}_rc "$rc" 0
@@ -556,9 +556,10 @@ slot_nobcb() {
 	doha_expect ${1}_no_wipe "$(udsb)" ffffffff
 }
 slotcalls() { grep '^slot' "$t/log" 2> /dev/null | tr '\n' '|'; }
-# helper missing (every image without it, and all cases above)
+# unknown slot: no BCB, no wipe, bootloader. Helper missing (the cases above
+# have the fake one, which says "a")
 clr; SLOTH=$t/none RMODE= run
-slot_bcb slot_missing
+slot_nobcb slot_missing "setprop sys.powerctl reboot,bootloader|"
 doha_expect slot_missing_calls "$(slotcalls)" ""
 # helper installed, GPT says A (RAM boot, the normal run today): only the
 # read-only query, never "a --auto"
@@ -566,13 +567,13 @@ clr; SLOTH=$t/fakeslot FS_ACT=a RMODE= run
 slot_bcb slot_a
 doha_expect slot_a_calls "$(slotcalls)" "slot --active|"
 clr; SLOTH=$t/fakeslot FS_ACT=unknown RMODE= run
-slot_bcb slot_unknown
+slot_nobcb slot_unknown "setprop sys.powerctl reboot,bootloader|"
 doha_expect slot_unknown_calls "$(slotcalls)" "slot --active|"
 clr; SLOTH=$t/fakeslot FS_ACT=b FS_ARC=1 RMODE= run
-slot_bcb slot_query_err
+slot_nobcb slot_query_err "setprop sys.powerctl reboot,bootloader|"
 doha_expect slot_query_err_calls "$(slotcalls)" "slot --active|"
 s0=$(date +%s); clr; SLOTH=$t/fakeslot FS_HANG=1 T1=1 RMODE= run
-slot_bcb slot_query_hang
+slot_nobcb slot_query_hang "setprop sys.powerctl reboot,bootloader|"
 doha_expect slot_query_hang_calls "$(slotcalls)" "slot --active|"
 doha_expect slot_query_hang_bounded "$([ $(( $(date +%s) - s0 )) -lt 15 ] && echo yes)" yes
 # GPT says B: switch first, then the BCB
@@ -606,6 +607,14 @@ for a in a b; do clr; : > "$t/slotfail"; SLOTH=$t/fakeslot FS_ACT=$a RMODE= run
 clr; : > "$t/slotfail"; SLOTH=$t/none RMODE= run
 slot_nobcb slot_failed_marker_nohelper "setprop sys.powerctl reboot,bootloader|"
 rm -f "$t/slotfail"
+# more ways not to answer: a TERM-proof hang, no output, an answer left behind by
+# a grandchild, an output file that can't be written: all unknown
+mkdir -p "$t/rodir"; chmod 555 "$t/rodir"
+for c in hangign:FS_HANG=ign@T1=1 empty:FS_ACT= grandchild:FS_HANG=gc err2:FS_ACT=a@FS_ARC=2 nofile:FS_ACT=b@SLOTO=$t/rodir/x; do
+	[ "${c%%:*}" = nofile ] && [ "$(id -u)" = 0 ] && continue
+	clr; SLOTH=$t/fakeslot; eval "$(echo "${c#*:}" | tr @ ' ') RMODE= run"
+	slot_nobcb slot_unk_${c%%:*} "setprop sys.powerctl reboot,bootloader|"
+done
 # the real doha_slot.sh on a fake GPT (A active, then B), with and without
 # the owner's marker: the original blocker (#916 review) was "a --auto"
 # exiting 4 on a RAM boot before the "A already active" check
@@ -627,13 +636,13 @@ for c in a:nomarker a:marker b:nomarker; do
 	clr; SLOTH=$realslot DOHA_SLOT_DEV=$t/disk DOHA_SLOT_SECTORS=$t/sectors DOHA_SLOT_DIR=$t/slotmeta \
 		DOHA_SLOT_TMP=$t/slottmp DOHA_SLOT_KMSG=$t/slotkmsg DOHA_SLOT_BOOTCTL=$t/none DOHA_SLOT_LINK=$t/slotlink RMODE= run
 	n=real_${c%%:*}_${c#*:}
-	if [ ${c%%:*} = a ]; then slot_bcb $n; doha_expect ${n}_query "$(grep -c "slot: active slot 'a'" "$t/kmsg")" 1
+	if [ ${c%%:*} = a ]; then slot_bcb $n; doha_expect ${n}_query "$(grep -c "slot: A is active" "$t/kmsg")" 1
 	else slot_nobcb $n "setprop sys.powerctl reboot,doha-return-slotb|"; fi
 done
 
 # Side by side with the default branch's doha_return.sh (second PR 916
-# review): every case where the helper is missing or doesn't answer "b" must
-# do exactly what the old script did: same rc, misc bytes, setprop, ordered
+# review): every case with A active, and every wipe or -tobootloader whatever
+# the slot, must do exactly what the old script did: same rc, misc bytes, setprop, ordered
 # device writes, kmsg (minus the new "slot:" lines and run dates) and wake
 # lock. Reference: DOHA_RETURN_REF (default origin/master); skipped when git
 # or the ref isn't there. A deliberate change of the default path compares
@@ -647,16 +656,14 @@ if git -C "$here" show "$REF:mainline/android/device/motorola/amogus_doha_mainli
 		grep -E '^(dd|setprop|stop|umount|f2fs_io|blockdev)' "$t/log" | md5sum | cut -c1-8
 		sed 's/uptime [0-9.]*//; s/copied, .*/copied/; s/[0-9]\{4\}-[0-9]\{8\}-[0-9]\{6\}/DATE/g' "$t/kmsg" | grep -v 'slot:' | md5sum | cut -c1-8
 		cat "$t/wake" 2> /dev/null; }
-	cases="none: a:SLOTH=$t/fakeslot@FS_ACT=a unknown:SLOTH=$t/fakeslot@FS_ACT=unknown
-		err2:SLOTH=$t/fakeslot@FS_ACT=b@FS_ARC=2 empty:SLOTH=$t/fakeslot@FS_ACT=
-		hang:SLOTH=$t/fakeslot@FS_HANG=1@T1=1 hangign:SLOTH=$t/fakeslot@FS_HANG=ign@T1=1
-		grandchild:SLOTH=$t/fakeslot@FS_HANG=gc tobl:SLOTH=$t/fakeslot@FS_ACT=a
-		wipe:SLOTH=$t/fakeslot@FS_ACT=a"
+	cases="a:SLOTH=$t/fakeslot@FS_ACT=a tobl:SLOTH=$t/fakeslot@FS_ACT=a
+		wipe:SLOTH=$t/fakeslot@FS_ACT=a unktobl:SLOTH=$t/fakeslot@FS_ACT=unknown
+		unkwipe:SLOTH=$t/fakeslot@FS_ACT=unknown nonewipe:SLOTH=$t/none"
 	# a read-only dir only refuses writes to a non-root user
-	[ "$(id -u)" != 0 ] && cases="$cases rodev:SLOTH=$t/fakeslot@FS_ACT=b@SLOTO=$t/rodir/x nometa:SLOTH=$t/fakeslot@FS_ACT=a@KEEPDIR=$t/rodir/meta"
+	[ "$(id -u)" != 0 ] && cases="$cases nometa:SLOTH=$t/fakeslot@FS_ACT=a@KEEPDIR=$t/rodir/meta"
 	for sc in $cases; do
 		name=${sc%%:*}; envs=$(echo "${sc#*:}" | tr @ ' '); args=; rmode=
-		[ $name = tobl ] && args=-tobootloader; [ $name = wipe ] && rmode=wipe
+		case $name in *tobl) args=-tobootloader ;; *wipe) rmode=wipe ;; esac
 		for which in master new; do
 			clr; rm -rf "$t/meta"; [ $which = master ] && script=$master || script=$newscript
 			eval "$envs RMODE=$rmode run $args"

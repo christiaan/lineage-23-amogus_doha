@@ -1,0 +1,37 @@
+From 0f9dc6597ffd243068512e36317c0fdefe480436 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 13:08:31 +0000
+Subject: [PATCH] dt-bindings: media: dongwoon,dw9768: add the DW9767
+
+The DW9767 is the focus motor driver of the Moto G8 Plus's rear camera.
+There is no public register map. What the vendor's open kernel driver is
+told about it (a 10-bit position, one 16-bit write per move, address 0x0c)
+fits the DW9768's registers.
+
+It is driven as a bidirectional motor there: the lens rests inside its
+range without current, not at the end. Software written for the DW9768
+takes position 0 as the resting one and would push this lens to its far
+end, so there is no fallback to dongwoon,dw9768.
+
+Refs doha_android #347
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ Documentation/devicetree/bindings/media/i2c/dongwoon,dw9768.yaml | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/devicetree/bindings/media/i2c/dongwoon,dw9768.yaml b/Documentation/devicetree/bindings/media/i2c/dongwoon,dw9768.yaml
+index a0855d3b7..9fe60d4ff 100644
+--- a/Documentation/devicetree/bindings/media/i2c/dongwoon,dw9768.yaml
++++ b/Documentation/devicetree/bindings/media/i2c/dongwoon,dw9768.yaml
+@@ -21,6 +21,7 @@ description: |-
+ properties:
+   compatible:
+     enum:
++      - dongwoon,dw9767 # for DW9767 VCM, drives the lens in both directions
+       - dongwoon,dw9768 # for DW9768 VCM
+       - giantec,gt9769  # for GT9769 VCM
+ 
+-- 
+2.53.0
+

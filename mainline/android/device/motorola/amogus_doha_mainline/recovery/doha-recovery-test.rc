@@ -1,0 +1,22 @@
+# Test builds only (device-test.mk): recovery's own bring-up timer
+# (doha_android#1080). androidboot.doha.recovery_timeout=<seconds> restarts the phone
+# into the installed system, so that a recovery started from RAM without a
+# picture or adb doesn't need the power key. It only restarts: no wipe, no
+# write to misc. Not Android's androidboot.doha.timeout: that one wipes /data,
+# should such an image start Android after all. "stop doha_recovery_timeout" ends it.
+on init && property:ro.boot.doha.recovery_timeout=*
+    start doha_recovery_timeout
+
+# A test from RAM must not change the installed system. Recovery clears the
+# bootloader message in misc each time its menu starts, and mounts /data to
+# copy the adb keys; so both are read-only (until the restart) before it runs.
+on early-boot && property:ro.boot.doha.recovery_timeout=*
+    exec u:r:recovery:s0 root root -- /system/bin/blockdev --setro /dev/block/by-name/misc
+    exec u:r:recovery:s0 root root -- /system/bin/blockdev --setro /dev/block/by-name/userdata
+    exec u:r:recovery:s0 root root -- /system/bin/blockdev --setro /dev/block/by-name/metadata
+
+service doha_recovery_timeout /system/bin/sh -c "sleep ${ro.boot.doha.recovery_timeout}; setprop sys.powerctl reboot,doha-recovery-timeout"
+    disabled
+    oneshot
+    user root
+    seclabel u:r:recovery:s0

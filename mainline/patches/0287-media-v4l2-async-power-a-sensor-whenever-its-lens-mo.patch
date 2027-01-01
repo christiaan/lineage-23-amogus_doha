@@ -1,0 +1,56 @@
+From 5e02f63e8d55322925374f28f50229adcb438f75 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 13:11:13 +0000
+Subject: [PATCH] media: v4l2-async: power a sensor whenever its lens motor has
+ power
+
+A lens driver powers its chip as soon as its subdev is opened, also when
+the sensor is off. Both are on one I2C bus, and a sensor without power can
+block that (Hans de Goede reports it from several laptops). libcamera
+opens the lens when it looks for cameras, which is exactly then.
+
+Add a runtime PM link from the lens to the sensor it belongs to, as the
+IPU bridge already does on ACPI systems. System sleep then also switches
+the lens off before the sensor.
+
+Upstream is discussing the same thing in two series, so this can go when
+one of them lands.
+
+Link: https://lore.kernel.org/linux-media/20260922-sensors_pm-v1-1-05adf2098b5e@adishatz.org/
+Link: https://lore.kernel.org/linux-media/20261208193448.28807-1-johannes.goede@oss.qualcomm.com/
+Refs doha_android #347
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/media/v4l2-core/v4l2-async.c | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/v4l2-core/v4l2-async.c b/drivers/media/v4l2-core/v4l2-async.c
+index 460bf3dbb..7b0f39488 100644
+--- a/drivers/media/v4l2-core/v4l2-async.c
++++ b/drivers/media/v4l2-core/v4l2-async.c
+@@ -331,8 +331,20 @@ static int v4l2_async_create_ancillary_links(struct v4l2_async_notifier *n,
+ 	}
+ 
+ 	link = media_create_ancillary_link(&n->sd->entity, &sd->entity);
++	if (IS_ERR(link))
++		return PTR_ERR(link);
+ 
+-	return IS_ERR(link) ? PTR_ERR(link) : 0;
++	/*
++	 * A lens motor shares the sensor's I2C bus, and a sensor without power
++	 * can block that. So power the sensor whenever the lens has power.
++	 */
++	if (sd->entity.function == MEDIA_ENT_F_LENS && sd->dev && n->sd->dev &&
++	    !device_link_add(sd->dev, n->sd->dev,
++			     DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS))
++		dev_warn(notifier_dev(n), "no power link from %s to %s\n",
++			 dev_name(sd->dev), dev_name(n->sd->dev));
++
++	return 0;
+ #else
+ 	return 0;
+ #endif
+-- 
+2.53.0
+

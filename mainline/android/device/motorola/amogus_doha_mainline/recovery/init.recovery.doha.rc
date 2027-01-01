@@ -1,0 +1,38 @@
+# doha's part of recovery (doha_android#1080), imported by recovery's init.rc
+# as /init.recovery.${ro.hardware}.rc. Recovery is in the boot image's
+# ramdisk; it has no /vendor, so nothing from init.doha.rc runs here.
+
+on init
+    # The USB gadget: recovery's init.rc builds it through configfs at "on fs"
+    # and binds it to this controller (init.doha.rc has the same one).
+    setprop sys.usb.configfs 1
+    setprop sys.usb.controller 4e00000.usb
+
+    # As in Android (init.doha.rc, docs/mainline/WATCHDOG.md): resets the phone
+    # when the kernel or all of userspace hangs. Not when only recovery hangs:
+    # watchdogd is a process of its own and keeps feeding the watchdog; that
+    # still needs the power key.
+    start watchdogd
+
+# Before recovery: the modem's partitions read-only, and the way out of a
+# recovery that never finishes (the script says how). Bounded, because init
+# waits for it.
+on early-fs
+    exec u:r:recovery:s0 root root -- /system/bin/timeout -k 5 30 /system/bin/sh /system/bin/doha-recovery-start.sh
+
+# The boot HAL reads and writes the slot flags only through this link; without
+# it, it reports 0 slots and "success" for writes it didn't do. Android has the
+# link only for a moment (init.doha.rc, "Slot B marked successful"), because
+# there something writes the flags by itself; in recovery only an install or
+# fastbootd's set_active does. Recovery's init.rc doesn't start the class.
+on early-boot
+    symlink /dev/block/platform/soc@0/4744000.mmc /dev/block/bootdevice
+    class_start early_hal
+
+# No "priority -20" as in Android: recovery's init has no "setrlimit nice", so
+# init may not set it and the service would never start.
+service watchdogd /system/bin/watchdogd 5 25
+    disabled
+    user root
+    oom_score_adjust -1000
+    seclabel u:r:watchdogd:s0

@@ -1,8 +1,10 @@
 # Firmware for the GPU, Bluetooth, Wi-Fi, the remote processors, the video
-# decoder and the vibrator.
-allow kernel vendor_firmware_file:dir search;
-allow kernel vendor_firmware_file:file r_file_perms;
-allow kernel vendor_firmware_file:system firmware_load;
+# decoder and the vibrator: in the image, or through links in /vendor/firmware on
+# the phone's own modem and bluetooth partitions (#1091).
+allow kernel { vendor_firmware_file firmware_file bt_firmware_file }:dir search;
+allow kernel { vendor_firmware_file firmware_file bt_firmware_file }:file r_file_perms;
+allow kernel { vendor_firmware_file firmware_file bt_firmware_file }:system firmware_load;
+allow kernel vendor_firmware_file:lnk_file r_file_perms;
 
 # kdevtmpfs fills its own private devtmpfs. Android doesn't mount it: the
 # nodes in /dev are ueventd's.

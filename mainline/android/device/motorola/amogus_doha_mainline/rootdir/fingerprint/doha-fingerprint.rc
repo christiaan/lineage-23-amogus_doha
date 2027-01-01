@@ -1,0 +1,118 @@
+# Fingerprint (doha_android#130), only on phones with the FPC sensor:
+# ro.vendor.hw.fps_id=fpc, from the factory record (init.doha.rc). On an Egis
+# phone, or without a readable record, none of this runs and Android sees no
+# fingerprint sensor. The Gatekeeper HAL isn't here: it runs on every doha.
+#
+# Order, each step started by the one before:
+#   fps_id=fpc and /data is there -> doha-fingerprint (the two drivers)
+#   -> the two listeners -> both registered -> the fingerprint HAL
+# A step that fails ends the chain: no fingerprint, everything else as usual.
+# androidboot.doha.fingerprint=0 on the kernel command line stops it at the
+# first step.
+
+# The SKU decides whether the HAL and the feature are declared:
+# /odm/etc/vintf/manifest_fpc.xml (libvintf) and
+# /odm/etc/permissions/sku_fpc (SystemConfig). It is the hardware SKU because
+# the vendor SKU says whether there is NFC. The event comes from init.doha.rc,
+# before early-fs, so before anything reads either.
+# On other phones the SKU stays empty, as it was before: they read
+# /odm/etc/vintf/manifest.xml if there is one (there isn't), and no sku_
+# directory.
+# doha's boot loader doesn't set it (it passes androidboot.hardware.sku, which
+# is another property). If one did, this setprop would fail, the HAL wouldn't
+# be declared, and doha-fingerprint ends the chain with a line in the log.
+on doha-fps-id && property:ro.vendor.hw.fps_id=fpc
+    setprop ro.boot.product.hardware.sku fpc
+
+# As a property, because the chain below goes on with properties, which init
+# looks at only after "on boot".
+on post-fs-data
+    setprop vendor.doha.fp.data 1
+
+# The trustlets (fpctzapp, cmnlib) are Motorola's, in each phone's own modem
+# partition, so the image has none. The kernel gets them from the HAL, which
+# reads /vendor/firmware_mnt/image (fstab.doha). If that isn't mounted,
+# doha-fingerprint finds no trustlet and ends the chain before it loads a driver.
+on property:ro.vendor.hw.fps_id=fpc && property:vendor.doha.fp.data=1
+    start vendor.doha_fingerprint
+
+service vendor.doha_fingerprint /vendor/bin/doha-fingerprint
+    class hal
+    disabled
+    oneshot
+    user root
+    group root
+    capabilities SYS_MODULE
+    stdio_to_kmsg
+
+on property:vendor.doha.fp.modules=1
+    start vendor.tz_rpmb
+    start vendor.tz_time
+
+# What TrustZone calls back for: its RPMB store and the time. Two processes, so
+# that a slow eMMC doesn't hold up the time.
+# tz-listenerd sets the property when TrustZone knows the listener; "running"
+# is earlier than that. If one ends, TrustZone's calls to it fail (the kernel
+# answers them with an error), the HALs pass that on, and the PIN isn't
+# concerned. It comes back after a minute at the earliest: a listener that ends
+# at once must not keep the phone busy.
+# wakelock: an RPMB write is a series of commands and must not be cut in two by
+# a suspend.
+# shutdown critical: nor by a reboot. tz-listenerd puts SIGTERM off until it has
+# answered the request that it is at, but one command of a trustlet makes
+# several requests, and init sends SIGTERM to all services at once: an idle
+# listener would end while the HAL's command still needs it. This way both stay
+# until the HALs are gone (SIGKILL after 3 s at most; a command that runs is
+# finished first, the driver doesn't interrupt it). Init also starts such
+# services at a shutdown if they don't run. Without the driver, as on an Egis
+# phone, that ends at once: the rpmb one has then only read the counter.
+service vendor.tz_rpmb /vendor/bin/tz-listenerd rpmb --allow-writes
+    class hal
+    disabled
+    user system
+    group system wakelock
+    capabilities BLOCK_SUSPEND
+    setenv TZ_LISTENERD_READY_PROP vendor.doha.tz.rpmb
+    restart_period 60
+    shutdown critical
+
+service vendor.tz_time /vendor/bin/tz-listenerd time
+    class hal
+    disabled
+    user system
+    group system
+    capabilities
+    setenv TZ_LISTENERD_READY_PROP vendor.doha.tz.time
+    restart_period 60
+    shutdown critical
+
+on property:init.svc.vendor.tz_rpmb=restarting
+    setprop vendor.doha.tz.rpmb 0
+
+on property:init.svc.vendor.tz_rpmb=stopped
+    setprop vendor.doha.tz.rpmb 0
+
+on property:init.svc.vendor.tz_time=restarting
+    setprop vendor.doha.tz.time 0
+
+on property:init.svc.vendor.tz_time=stopped
+    setprop vendor.doha.tz.time 0
+
+on property:vendor.doha.tz.rpmb=1 && property:vendor.doha.tz.time=1
+    start vendor.fps_hal
+
+# wakelock: a finger wakes the phone, which must stay awake until the match is
+# reported.
+# oneshot: it ends with status 0 when there is nothing for it to do (no TA, or
+# the TA's starts of this boot are used up), and that won't change. Init can't
+# restart a service after a crash only, so after a crash there is no
+# fingerprint until the next boot (or until a listener comes back, above).
+# system_server then waits for the HAL on its FingerprintHandler thread, which
+# nothing else uses; the PIN isn't concerned.
+service vendor.fps_hal /vendor/bin/hw/android.hardware.biometrics.fingerprint-service.doha
+    class hal
+    disabled
+    user system
+    group system wakelock
+    capabilities BLOCK_SUSPEND
+    oneshot

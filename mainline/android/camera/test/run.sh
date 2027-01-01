@@ -14,7 +14,7 @@ trap 'rm -rf "$OUT"' EXIT
 SAN=(-g -O1 -ffunction-sections -fsanitize=address,undefined -fno-sanitize-recover=undefined)
 INC=(-I"$SRC"/{include,include/linux/local,include/linux/upstream,meson_generated/include,src/android}
 	-I"$SRC"/include/android/{hardware/libhardware,system/core}/include
-	-I"$SRC"/include/android/metadata -I"$JPEG" -I"$EXIF")
+	-I"$SRC"/include/android/metadata -I"$JPEG" -I"$EXIF" -I"$TREE/external/libyuv/include")
 
 # the only thing libexif uses of Android's log
 mkdir "$OUT/log"

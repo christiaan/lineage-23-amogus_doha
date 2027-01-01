@@ -46,6 +46,7 @@ KMSG=${DOHA_CYCLES_KMSG:-/dev/kmsg}
 LOG=${DOHA_CYCLES_LOG:-/data/local/tmp/cyc.log}
 MARGIN=${DOHA_CYCLES_MARGIN:-5}
 NOSUSPEND=${DOHA_CYCLES_NOSUSPEND:-30}
+GRACE=${DOHA_CYCLES_GRACE:-6}
 SINCE=${DOHA_CYCLES_SINCE:-/sys/class/rtc/rtc0/since_epoch}
 # selftest only: a command that models the sysfs node (EBUSY, history)
 RTCW=$DOHA_CYCLES_RTCW
@@ -152,6 +153,9 @@ if [ "$USBMODE" = udc ]; then
     dpid=$!
     timeout 10 settings put global adb_enabled 0 > /dev/null 2>&1 || log "settings put adb_enabled 0 failed or timed out"
     usb_dis
+    # the kernel stays awake for 5 s after the disconnect (patch 0290, #1043);
+    # an alarm armed now could fire before the first suspend
+    sleep $GRACE
 fi
 log "start up=$(now) deadline=$DEADLINE N=$N wake=$WAKE success=$(cat $STATS/success 2> /dev/null) fail=$(cat $STATS/fail 2> /dev/null)"
 i=1

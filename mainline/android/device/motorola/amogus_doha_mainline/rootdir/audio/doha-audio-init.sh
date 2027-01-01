@@ -40,8 +40,10 @@
 #    showed calfail after an ADSP restart with the route on anyway. A phone
 #    with protection not verified plays no speaker audio; the gain cap alone
 #    is not the protection. If apply never runs (persist not read-only) the
-#    state stays pending, GATE_TICKS loop ticks (2 s each) later the gate
-#    logs an error and gives up, and the route stays off.
+#    state stays pending: GATE_TICKS loop ticks (2 s each) later the gate
+#    logs an error once. The route stays off, but the gate goes on
+#    waiting: at the first start after an install init formats /data
+#    for about 100 s before it can start apply (p1262, #1091).
 #    Apply sets the state to "running" when it starts; while running the
 #    gate keeps waiting, with its own cap (GATE_RUN_TICKS, 90 ticks =
 #    180 s, then it gives up with an error, route off), so a slow apply is
@@ -326,8 +328,9 @@ route_gate() {
 			log "ERROR: speaker protection apply still running after $GATE_RUN_TICKS ticks; speaker route stays off"
 		else
 			gate_wait=$((gate_wait + 1))
-			[ "$gate_wait" -ge "$GATE_TICKS" ] || return 0
-			log "ERROR: no speaker protection state for generation $gen after $GATE_TICKS ticks; speaker route stays off"
+			[ "$gate_wait" = "$GATE_TICKS" ] &&
+				log "ERROR: no speaker protection state for generation $gen after $GATE_TICKS ticks; speaker route stays off until there is one"
+			return 0
 		fi
 		want_route=0
 		return 0 ;;

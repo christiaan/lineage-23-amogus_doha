@@ -69,6 +69,11 @@ pass / result goes.
 
 ### 2. Haptics feel (#234), p1222d image, ~4 min
 
+**Don't run this on the test unit** (2026-12-28): its motor is broken or
+disconnected, so nothing can be felt. The kernel driver was felt on the
+Himax phone instead. Still open: the clicks through Android, on a phone
+with a working motor (`HAPTICS.md`).
+
 - Owner: holds the phone and says what is felt: nothing / weak / clear, and
   whether each pulse stops by itself.
 - Claude: `mainline/android/h234-diag.sh <serial> ff 700` (adb root;

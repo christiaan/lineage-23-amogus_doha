@@ -1,0 +1,87 @@
+From 431245196cd441d57cd060ed3f6b1c9ac1f510e2 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 23:04:36 +0000
+Subject: [PATCH 301/301] wifi: ath10k: fail a scan start that was cut off by a
+ dead firmware
+
+ath10k_start_scan() waits for scan.started and then takes every state but
+IDLE as a started scan. When the firmware goes down during that wait,
+ath10k_core_wake_waiters() ends it with the state still at STARTING, and
+the function returns success for a scan that no event will ever finish.
+ath10k_scan_abort() refuses to abort in that state, so neither the
+timeout nor mac80211 can end it either.
+
+Seen on a Moto G8 Plus (WCN3990), in round 28 of 40 modem stops with
+Wi-Fi in use. The stop came while a scan was being started. Six seconds
+later the interface was set down:
+
+  ath10k_snoc c800000.wifi: refusing scan abortion due to invalid scan
+  state: starting (1)
+
+After that every scan failed with -EBUSY until a reboot, also with the
+modem back and the interface down and up again. ath10k itself wasn't
+stuck any more by then: ath10k_halt() had set its state to IDLE. From the
+code, it is cfg80211 that stays stuck. mac80211 expects a scan to be
+finished when it has cancelled it. Here the completion came only from
+ath10k_halt(), at the end of the interface's stop, so its work can run
+after cfg80211's NETDEV_DOWN handler. That handler drops the request as
+stale and leaves the "scan aborted" message in rdev->scan_msg for
+scan_done_wk to send. cfg80211_scan_done() doesn't queue that work for a
+stale request, and nl80211 refuses scans as long as scan_msg is set.
+
+Return -ESHUTDOWN if the state is still STARTING after the wait. Both
+callers (hw scan and remain on channel) then set it to IDLE, and mac80211
+drops the request because of the error, so ieee80211_scan_completed()
+must not be called, and isn't. Test the state and not CRASH_FLUSH: if the
+firmware did start the scan just before it went down, the state is
+RUNNING, mac80211 may have been told so, and abort and timeout work.
+
+The other waits that ath10k_core_wake_waiters() ends:
+- vdev setup and delete, key install, peer deletion, the survey and the
+  temperature also return success, or an old value. They leave no state
+  that outlives the next stop or restart of the device, so leave them;
+- peer creation looks the peer up afterwards and fails;
+- the wait for the channel of a remain on channel returns success with
+  the scan RUNNING, which the timeout ends;
+- scan stop cleans up whatever the result;
+- the WMI credits and TX flush waits check CRASH_FLUSH.
+
+ath10k_core_restart() has the same wake-up upstream. There it is nearly
+always harmless, as the restart goes on to ath10k_halt() and that finishes
+a STARTING scan since "wifi: ath10k: indicate to mac80211 scan complete
+with aborted flag for ATH10K_SCAN_STARTING state". Only an interface that
+goes down between the wake-up and the halt would hit this. With
+ath10k_snoc_fw_down() the restart comes seconds later, or not at all if
+the interface went down first.
+
+Compile-tested only.
+
+Forgejo: christiaan/doha_android#998
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/net/wireless/ath/ath10k/mac.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/net/wireless/ath/ath10k/mac.c b/drivers/net/wireless/ath/ath10k/mac.c
+index 89f253d..fd3eb07 100644
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -4691,6 +4691,15 @@ static int ath10k_start_scan(struct ath10k *ar,
+ 		spin_unlock_bh(&ar->data_lock);
+ 		return -EINVAL;
+ 	}
++
++	/* No event came: ath10k_core_wake_waiters() ended the wait because
++	 * the firmware is down. No event will follow either, and a scan in
++	 * this state can't be aborted.
++	 */
++	if (ar->scan.state == ATH10K_SCAN_STARTING) {
++		spin_unlock_bh(&ar->data_lock);
++		return -ESHUTDOWN;
++	}
+ 	spin_unlock_bh(&ar->data_lock);
+ 
+ 	return 0;
+-- 
+2.53.0
+

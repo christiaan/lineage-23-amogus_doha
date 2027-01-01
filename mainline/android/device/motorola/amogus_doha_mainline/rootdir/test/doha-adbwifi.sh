@@ -6,7 +6,7 @@
 #   doha-adbwifi.sh        run: arm WoWLAN once wlan0 has an IPv4 address,
 #                          re-arm when it changes, hold a wakelock while an
 #                          adb TCP session is open
-#   doha-adbwifi.sh off    disarm WoWLAN and drop the wakelock (run by init
+#   doha-adbwifi.sh off    put back the supplicant's WoWLAN triggers, drop the wakelock (run by init
 #                          after "stop", see the .rc below)
 #
 # Started by init when persist.vendor.doha.adbwifi=1. Needs the kernel patch
@@ -159,7 +159,9 @@ fw_off() {
 
 if [ "$1" = off ]; then
 	p=$(phy)
-	[ -n "$p" ] && iw phy "$p" wowlan disable
+	# Not "disable": without any trigger cfg80211 disconnects at each
+	# suspend. These are the supplicant's (wpa_supplicant_overlay.conf).
+	[ -n "$p" ] && { iw phy "$p" wowlan disable; iw phy "$p" wowlan enable disconnect magic-packet; }
 	echo $LOCK > $WUL 2> /dev/null
 	fw_off
 	log "off"

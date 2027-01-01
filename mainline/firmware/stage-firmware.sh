@@ -229,7 +229,7 @@ ATH=ath10k/WCN3990/hw1.0
 keep() {
 	local b=${1##*/} p
 	case $1 in
-	$DOHA_REL/focaltech-ft8719-a0-0000-doha.bin|$DOHA_REL/ds_Himax_firmware.bin|qcom/a630_sqe.fw) return 0 ;;
+	focaltech-ft8719-a0-0000-doha.bin|ds_Himax_firmware.bin|qcom/a630_sqe.fw) return 0 ;;
 	$DOHA_REL/*)
 		for p in ${want//|/ }; do
 			[[ $b =~ ^$p\.(mdt|b[0-9][0-9])$ ]] && return 0
@@ -257,7 +257,7 @@ done < <(tail -n +2 "$STAGE/MANIFEST.tsv")
 
 # what the image set needs, whatever extract.sh found
 need_file() { [ -s "$DEST/lib/firmware/$1" ] || miss "$1 (extract.sh staging dir)"; }
-for f in focaltech-ft8719-a0-0000-doha.bin ds_Himax_firmware.bin; do need_file "$DOHA_REL/$f"; done
+for f in focaltech-ft8719-a0-0000-doha.bin ds_Himax_firmware.bin; do need_file "$f"; done
 need_file qcom/a630_sqe.fw
 for p in ${want//|/ }; do
 	need_file "$DOHA_REL/$p.mdt"

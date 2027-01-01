@@ -1,0 +1,124 @@
+From 7668d6b08d5691319ca486514f6c332cd2875eb6 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 14:31:39 +0000
+Subject: [PATCH 296/297] wifi: ath10k: hold the system awake through a scan
+ and a reconnect
+
+With opportunistic suspend (Android) nothing keeps the system up while Wi-Fi
+is looking for a network or connecting to one. Userspace starts a scan and
+waits for its result without a wake lock of its own, as Android's framework
+does; it relies on the driver here, and qcacld-3.0 holds one during a scan
+and on connection changes. With ath10k the system may suspend in between:
+
+- mac80211 cancels a running scan at suspend, so a scan started from an
+  alarm with the screen off (about 6 s for all channels on a Moto G8 Plus)
+  never finishes;
+- after a WoW wake for a beacon miss the system is held up for 2 s, but the
+  connection is only given up after ATH10K_CONNECTION_LOSS_HZ (3 s);
+- mac80211 drops an authentication or association in progress at suspend,
+  and once the 4-way handshake is done, DHCP still has to run.
+
+So a connection that is lost while the phone sleeps may not come back until
+the screen goes on.
+
+Report a wakeup event of 10 s when a scan starts, when a station adds its AP
+as a peer and when that becomes authorized, and use the same 10 s for the WoW
+wake reasons that mean the connection is lost or moves. As for the existing
+2 s event, this does nothing unless WoWLAN is configured, which is what
+enables the device as a wakeup source.
+
+Compile-tested only.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/net/wireless/ath/ath10k/mac.c | 13 +++++++++++++
+ drivers/net/wireless/ath/ath10k/wmi.c | 15 +++++++++++++--
+ drivers/net/wireless/ath/ath10k/wow.h |  7 +++++++
+ 3 files changed, 33 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/wireless/ath/ath10k/mac.c b/drivers/net/wireless/ath/ath10k/mac.c
+index 1160e6eaa..0cfcfa6e5 100644
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -6508,6 +6508,9 @@ static int ath10k_hw_scan(struct ieee80211_hw *hw,
+ 		spin_lock_bh(&ar->data_lock);
+ 		ar->scan.state = ATH10K_SCAN_IDLE;
+ 		spin_unlock_bh(&ar->data_lock);
++	} else {
++		/* mac80211 cancels a running scan at suspend */
++		pm_wakeup_dev_event(ar->dev, ATH10K_WOW_LINK_HOLD_MS, false);
+ 	}
+ 
+ 	ieee80211_queue_delayed_work(ar->hw, &ar->scan.timeout,
+@@ -7586,6 +7589,16 @@ static int ath10k_sta_state(struct ieee80211_hw *hw,
+ 		cancel_work_sync(&arsta->tid_config_wk);
+ 	}
+ 
++	/* Connecting to an AP: don't let the system suspend before the
++	 * authentication, or before userspace has got an address.
++	 */
++	if (vif->type == NL80211_IFTYPE_STATION && !sta->tdls &&
++	    ((old_state == IEEE80211_STA_NOTEXIST &&
++	      new_state == IEEE80211_STA_NONE) ||
++	     (old_state == IEEE80211_STA_ASSOC &&
++	      new_state == IEEE80211_STA_AUTHORIZED)))
++		pm_wakeup_dev_event(ar->dev, ATH10K_WOW_LINK_HOLD_MS, false);
++
+ 	mutex_lock(&ar->conf_mutex);
+ 
+ 	if (old_state == IEEE80211_STA_NOTEXIST &&
+diff --git a/drivers/net/wireless/ath/ath10k/wmi.c b/drivers/net/wireless/ath/ath10k/wmi.c
+index f4629f608..2167ccbb5 100644
+--- a/drivers/net/wireless/ath/ath10k/wmi.c
++++ b/drivers/net/wireless/ath/ath10k/wmi.c
+@@ -4664,6 +4664,7 @@ void ath10k_wmi_event_rtt_error_report(struct ath10k *ar, struct sk_buff *skb)
+ void ath10k_wmi_event_wow_wakeup_host(struct ath10k *ar, struct sk_buff *skb)
+ {
+ 	struct wmi_wow_ev_arg ev = {};
++	unsigned int hold_ms;
+ 	int ret;
+ 
+ 	complete(&ar->wow.wakeup_completed);
+@@ -4723,8 +4724,18 @@ void ath10k_wmi_event_wow_wakeup_host(struct ath10k *ar, struct sk_buff *skb)
+ 	 * UNSPECIFIED means the host woke up for another reason, which
+ 	 * has its own wakeup source.
+ 	 */
+-	if (ev.wake_reason != WOW_REASON_UNSPECIFIED)
+-		pm_wakeup_dev_event(ar->dev, ATH10K_WOW_WAKEUP_HOLD_MS, true);
++	switch (ev.wake_reason) {
++	case WOW_REASON_AP_ASSOC_LOST:
++	case WOW_REASON_DEAUTH_RECVD:
++	case WOW_REASON_DISASSOC_RECVD:
++	case WOW_REASON_CSA_EVENT:
++		hold_ms = ATH10K_WOW_LINK_HOLD_MS;
++		break;
++	default:
++		hold_ms = ATH10K_WOW_WAKEUP_HOLD_MS;
++		break;
++	}
++	pm_wakeup_dev_event(ar->dev, hold_ms, true);
+ }
+ 
+ void ath10k_wmi_event_dcs_interference(struct ath10k *ar, struct sk_buff *skb)
+diff --git a/drivers/net/wireless/ath/ath10k/wow.h b/drivers/net/wireless/ath/ath10k/wow.h
+index 05634ea4e..e78f8a1f2 100644
+--- a/drivers/net/wireless/ath/ath10k/wow.h
++++ b/drivers/net/wireless/ath/ath10k/wow.h
+@@ -9,6 +9,13 @@
+  * or an event, so that userspace can handle it before the next suspend.
+  */
+ #define ATH10K_WOW_WAKEUP_HOLD_MS 2000
++
++/* The same for a scan and for each step of losing or making a connection.
++ * A full scan takes about 6 s. After a beacon miss it takes
++ * ATH10K_CONNECTION_LOSS_HZ until the connection is given up, and after the
++ * 4-way handshake userspace still has to get an address.
++ */
++#define ATH10K_WOW_LINK_HOLD_MS 10000
+ #define ATH10K_WOW_DUMP_MAX 128
+ 
+ struct ath10k_wow {
+-- 
+2.53.0
+

@@ -32,7 +32,7 @@ mkstage() {
 	printf 'sha256\tbytes\tpath\tsource\tclass\tuse\tlicence\n' > "$s/MANIFEST.tsv"
 	reg() { printf 'x\t1\t%s\tfake:%s\tc\tu\tl\n' "$1" "$1" >> "$s/MANIFEST.tsv"; }
 	put() { printf '%s' "${2-B}" > "$s/$1"; reg "$1"; }
-	for f in focaltech-ft8719-a0-0000-doha.bin ds_Himax_firmware.bin; do put "$D/$f" 'ab'; done
+	for f in focaltech-ft8719-a0-0000-doha.bin ds_Himax_firmware.bin; do put "$f" 'ab'; done
 	put qcom/a630_sqe.fw 'sqe'
 	for f in a610_zap adsp cdsp modem ipa_fws venus; do
 		printf '\177ELF' > "$s/$D/$f.mdt"; reg "$D/$f.mdt"
@@ -95,7 +95,7 @@ doha_expect manifest_serial "$(grep -c '/efs/serial' "$DEST/MANIFEST")" 1
 st FW_MODEM=0 FW_DSP=0 FW_BT=0; rc=$?
 doha_expect minimal_rc "$rc" 0
 doha_expect minimal_tree "$(cd "$DEST" && find . -type f ! -name cpio.list ! -name MANIFEST | sort | tr '\n' ' ')" \
- "./lib/firmware/qcom/a630_sqe.fw ./lib/firmware/$D/a610_zap.b00 ./lib/firmware/$D/a610_zap.mdt ./lib/firmware/$D/ds_Himax_firmware.bin ./lib/firmware/$D/focaltech-ft8719-a0-0000-doha.bin "
+ "./lib/firmware/ds_Himax_firmware.bin ./lib/firmware/focaltech-ft8719-a0-0000-doha.bin ./lib/firmware/qcom/a630_sqe.fw ./lib/firmware/$D/a610_zap.b00 ./lib/firmware/$D/a610_zap.mdt "
 doha_expect minimal_no_efs_dir "$([ -e "$DEST/efs" ] && echo present || echo absent)" absent
 st FW_MODEM=0 FW_BT=0 FW_SENSORS=1 FW_DSP=0; doha_expect sensors_needs_dsp "$(grep -c 'needs FW_DSP=1' "$t/out") $([ -d "$DEST/usr" ] && echo usr || echo nousr)" "1 nousr"
 st FW_TATEST=1; doha_expect tatest_needs_blobs "$? $(grep -c 'cmnlib.mdt\|fpctzapp.mdt' "$t/out")" "1 2"

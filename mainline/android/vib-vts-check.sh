@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs the AOSP vibrator VTS (VtsHalVibratorTargetTest) on the test unit
 # (doha_android#234, docs/mainline/HAPTICS.md "VTS walk-through"). The
-# vibrator really vibrates, so a run needs the OWNER's go-ahead (token, below).
+# vibrator really vibrates, so a run needs the OWNER's go-ahead (in the chat).
 #
 #   vib-vts-check.sh build            print the build command (nothing is run)
 #   vib-vts-check.sh run <runname>    push the binary, run it, judge the log
@@ -47,10 +47,7 @@
 # The HAL's own timeout (on() stops by itself) is the real guard; the EXIT/INT/
 # TERM trap only sends a best-effort `cmd vibrator_manager cancel`.
 #
-# `run` refuses unless the owner put today's date (YYYY-MM-DD, first line) in
-#   ${VIB_GO_TOKEN:-$HOME/doha/mainline/vib-go-token}
-# Never create that file yourself. One-shot: moved to <token>.used when accepted,
-# which happens BEFORE the push, so an adb failure uses up the GO.
+# `run` only after the owner's go in the chat: vibration is felt.
 #
 # Verdict of a log: PASS = at least one test OK, none FAILED. "Running 0
 # tests" is INCONCLUSIVE (exit 3): the suite is allowed to be uninstantiated,
@@ -58,7 +55,6 @@
 # Exit: 0 PASS, 1 FAIL, 2 usage/refused, 3 INCONCLUSIVE.
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/lib/doha-test.sh"
-TOKEN=${VIB_GO_TOKEN:-$HOME/doha/mainline/vib-go-token}
 BIN=${VIB_VTS_BIN:-$HOME/android/doha-24.0-mainline/out/target/product/amogus_doha_mainline/testcases/VtsHalVibratorTargetTest/arm64/VtsHalVibratorTargetTest}
 FILTER=${VIB_FILTER:--*ChangeVibrationAmplitude*:*OnThenOffBeforeTimeout*:*ChangeVibrationExternalControl*:*ExternalAmplitudeControl*:*ComposeValidPrimitives*:*ComposeCallback*:*ComposeValidPwleWithCallback*:*ComposeValidPwleV2EffectWithCallback*:*ComposeValidPwle:*ComposeValidPwleV2Effect:*PerformVendorEffectSupported*:*PerformVendorEffectStability*:*AlwaysOn*}
 ADB=${ADB:-adb}
@@ -79,11 +75,8 @@ run() {
 	local name=$1 d out
 	[[ $name =~ ^[A-Za-z0-9._-]+$ ]] || { echo "usage: $0 run <runname>" >&2; return 2; }
 	[ -x "$BIN" ] || { echo "REFUSED  no test binary $BIN (build: m VtsHalVibratorTargetTest)" >&2; return 2; }
-	[ -f "$TOKEN" ] || { echo "REFUSED  no token file $TOKEN (the owner creates it, containing today's date, to allow vibration)" >&2; return 2; }
-	[ "$(head -1 "$TOKEN" | tr -d ' \r')" = "$(date +%F)" ] || { echo "REFUSED  token does not contain today's date $(date +%F)" >&2; return 2; }
 	[[ $FILTER =~ ^[A-Za-z0-9_.*:-]+$ ]] || { echo "REFUSED  VIB_FILTER may only hold letters, digits and _ . * : -" >&2; return 2; }
 	doha_guard || return 2
-	mv -f "$TOKEN" "$TOKEN.used" || { echo "REFUSED  cannot consume the token" >&2; return 2; }
 	trap 'timeout -k 2 10 "$ADB" shell cmd vibrator_manager cancel < /dev/null > /dev/null 2>&1' EXIT INT TERM
 	d=$DOHA_LOGS/$name; mkdir -p "$d" || return 2; out=$d/vib-vts.txt
 	timeout -k 2 30 "$ADB" push "$BIN" /data/local/tmp/VtsHalVibratorTargetTest > /dev/null 2>&1 < /dev/null || { echo "adb push failed" >&2; return 2; }
@@ -102,17 +95,13 @@ selftest() {
 	# run: refusals and a full pass with a fake adb that prints the pass fixture
 	mkdir "$t/bin"; printf '#!/bin/bash\ncase "$1" in devices) printf "List of devices attached\\nTESTUNIT01\\tdevice\\n";; shell) case "$*" in *vibrator_manager*cancel*) echo cancel >> "$FAKE_LOG";; *VtsHal*--gtest_filter*) echo "$*" >> "$FAKE_LOG"; cat "$FX";; esac;; push) echo push >> "$FAKE_LOG";; esac\nexit 0\n' > "$t/bin/adb"; chmod +x "$t/bin/adb"
 	touch "$t/bin/vts"; chmod +x "$t/bin/vts"
-	e() { env ADB="$t/bin/adb" PATH="$t/bin:$PATH" FAKE_LOG="$t/calls" FX="$here/tests/fixtures/vib-vts/pass.txt" DOHA_LOGS="$t/logs" VIB_VTS_BIN="$t/bin/vts" VIB_GO_TOKEN="$t/tok" bash "$here/vib-vts-check.sh" run "$@" > "$t/out" 2>&1; }
-	e r1; chk "no token refused" $? 2; [ ! -e "$t/calls" ]; chk "no phone call without token" $? 0
-	date -d yesterday +%F > "$t/tok"; e r1; chk "stale token refused" $? 2
-	date +%F > "$t/tok"; e r1; chk "token run passes" $? 0
-	[ ! -e "$t/tok" ] && [ -e "$t/tok.used" ]; chk "token consumed" $? 0
+	e() { env ADB="$t/bin/adb" PATH="$t/bin:$PATH" FAKE_LOG="$t/calls" FX="$here/tests/fixtures/vib-vts/pass.txt" DOHA_LOGS="$t/logs" VIB_VTS_BIN="$t/bin/vts" bash "$here/vib-vts-check.sh" run "$@" > "$t/out" 2>&1; }
+	e r1; chk "run passes" $? 0
 	grep -q -- "-\*ChangeVibrationAmplitude\*" "$t/calls"; chk "default filter excludes the 2 s test" $? 0
 	grep -q -- ":\*ChangeVibrationExternalControl\*" "$t/calls" && grep -q -- "ComposeValidPwleWithCallback" "$t/calls" && grep -q -- "ComposeValidPwleV2EffectWithCallback" "$t/calls"; chk "default filter excludes external control and PWLE" $? 0
 	grep -q '^cancel$' "$t/calls"; chk "exit trap sends vibrator cancel" $? 0
-	e r2; chk "second run refused" $? 2
-	: > "$t/calls"; date +%F > "$t/tok"; VIB_FILTER="x'; reboot; '" e r3; chk "quote in VIB_FILTER refused" $? 2
-	[ ! -s "$t/calls" ] && [ -e "$t/tok" ]; chk "bad filter: no phone call, token kept" $? 0
+	: > "$t/calls"; VIB_FILTER="x'; reboot; '" e r3; chk "quote in VIB_FILTER refused" $? 2
+	[ ! -s "$t/calls" ]; chk "bad filter: no phone call" $? 0
 	VIB_FILTER='*OnWithCallback*' e r4; chk "plain custom filter accepted" $? 0
 	echo "selftest: $p/$n passed"; [ "$p" = "$n" ]
 }

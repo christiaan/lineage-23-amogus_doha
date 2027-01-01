@@ -7,7 +7,6 @@ SCRIPT=$HERE/../../device/motorola/amogus_doha_mainline/rootdir/camera/doha-came
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 export R=$W/phone
 MARKER=$R/data/vendor/doha_camera/loading
-FAILS=$R/data/vendor/doha_camera/hal_failures
 HAL=init.svc.vendor.camera.provider-libcamera
 mkdir "$W/bin"
 # -c: a user can't make device nodes. Times are cut short. SYS and DEV are
@@ -77,7 +76,8 @@ expect() {
 phone; run; expect "works" ready no yes
 phone; echo 0 > "$R/props/ro.boot.doha.camera"; run; expect "off on the command line" none no no
 phone; echo 0 > "$R/props/persist.vendor.doha.camera"; run; expect "off by the property" none no no
-phone; touch "$MARKER"; run; expect "last attempt hung" blocked yes no
+phone; echo "1 " > "$MARKER"; run; expect "last attempt hung, tried again" ready no yes
+phone; echo "3 " > "$MARKER"; run; expect "three attempts hung" blocked yes no
 phone; touch "$R/full"; run; expect "/data is full" failed no no
 # echo to the marker fails (no directory), not only fsync
 phone; rmdir "$R/data/vendor/doha_camera"; run; expect "marker can't be written" failed no no
@@ -87,31 +87,28 @@ grep -qx s5kgm1 "$R/loaded" || { echo "FAILED: s5kgm1 not loaded"; failed=1; }
 phone; run; ! grep -qx s5kgm1 "$R/loaded" || { echo "FAILED: s5kgm1 loaded without the property"; failed=1; }
 phone; echo 1 > "$R/props/persist.vendor.doha.camera.rear"; touch "$R/no-rear"; run; expect "rear sensor missing" failed yes yes
 phone; touch "$R/no-sensor"; run; expect "no sensor" failed yes yes
-run; expect "no sensor, next boot (loaded check)" failed yes yes
+run; expect "no sensor, same boot (loaded check)" failed yes yes
 # A HAL that stops in its first minute: tried again at the next boots, off
 # from the third in a row on
-phone; touch "$R/no-hal"; run; expect "the HAL doesn't start" failed no yes
+phone; touch "$R/no-hal"; run; expect "the HAL doesn't start" failed yes yes
 crash() { (sleep 1.5; echo 1 > "$R/props/vendor.doha.camera.hal_restarted") & run; wait; }
-phone; crash; expect "the HAL crashes" failed no yes
-reboot; crash; expect "the HAL crashes, 2nd boot" failed no yes
+phone; crash; expect "the HAL crashes" failed yes yes
+reboot; crash; expect "the HAL crashes, 2nd boot" failed yes yes
 reboot; run; expect "works at the 3rd boot" ready no yes
-[ ! -e "$FAILS" ] || { echo "FAILED: count not reset"; failed=1; }
 reboot; crash; reboot; crash; reboot; crash; expect "the HAL crashes at 3 boots in a row" failed yes yes
 reboot; run; expect "after 3 crashes in a row" blocked yes no
-[ ! -e "$FAILS" ] || { echo "FAILED: count left behind"; failed=1; }
-phone; PATH=$W/bin:$PATH setsid sh "$W/script" > "$W/log" 2>&1 & p=$!
-sleep 1.7; kill -TERM -- -$p; wait $p || true; expect "switched off while the HAL runs" ready no yes
-# A garbled counter counts as 0: the HAL failure is counted as the 1st, and the
-# file is rewritten with a good number. A good 2 still blocks at the 3rd.
+# A garbled marker counts as one attempt, and is rewritten with a good number
 for g in 08 09 007 abc 99x 99999999999999999999 "" "1
 2"; do
-	phone; touch "$R/no-hal"; printf '%s\n' "$g" > "$FAILS"; run
-	expect "garbled counter '$g'" failed no yes
-	[ "$(cat "$FAILS" 2>/dev/null)" = 1 ] || { echo "FAILED: counter '$g' not counted as 1"; failed=1; }
+	phone; touch "$R/no-hal"; printf '%s\n' "$g" > "$MARKER"; run
+	expect "garbled marker '$g'" failed yes yes
+	read -r n rest < "$MARKER"
+	[ "$n" = 2 ] || [ "${g%%[!0-9]*}" = 1 ] || { echo "FAILED: marker '$g' not counted as 1"; failed=1; }
 done
-phone; touch "$R/no-hal"; echo 2 > "$FAILS"; run; expect "counter 2, HAL fails" failed yes yes
+phone; PATH=$W/bin:$PATH setsid sh "$W/script" > "$W/log" 2>&1 & p=$!
+sleep 1.7; kill -TERM -- -$p; wait $p || true; expect "switched off while the HAL runs" ready no yes
 # TERM while waiting for the HAL, right after ready: the stack is complete, so
-# the marker goes. TERM before ready (half-loaded): the marker stays.
+# the attempt isn't counted. TERM before ready (half-loaded): it is.
 term_at() { # SECONDS
 	PATH=$W/bin:$PATH setsid sh "$W/script" > "$W/log" 2>&1 & p=$!
 	sleep "$1"; kill -TERM -- -$p; wait $p || true

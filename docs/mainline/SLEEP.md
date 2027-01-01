@@ -13,7 +13,7 @@ new was run on the phone for it.
 |---|---|---|
 | Android suspends by itself, screen off, cable out | **works** | p1221d owner run (`~/doha/mainline/logs/p1221d/owner-logcat3.txt`): suspend at 13:34:44, one wake at 13:35:31 (Doze's own alarm, see below), asleep again 13:35:33 to 13:46:31, when the power key woke it. 11 minutes in one piece, so no HAL or daemon kept it awake in that window |
 | Sleep state | s2idle only | `mem_sleep=[s2idle]`: the firmware offers no PSCI SYSTEM_SUSPEND. CPUs and both clusters reach their deepest states (#232, `SM6125-STATUS.md`), but crystal-off / minimum voltage for the whole SoC is not reached: plan in #232 (`deepsleep-232.md`), measure first |
-| Cable in a USB host | stays awake, on purpose | `dwc3-link` wakeup source (#195, patch 0065). A charger without data lines should not hold it (not tested) |
+| Cable in a USB host | stays awake, on purpose | `dwc3-link` wakeup source (#195, patches 0065 and 0290, USB.md "Awake while a computer uses USB"). A charger without data lines should not hold it (not tested) |
 | Clock alarm wakes it | **works** | p1221d, 13:33:00, after the fastrpc fix and `suspend.post_resume_min_stay_awake_time_millis=2000` (`device.mk`). The alarmtimer path (Android alarm, PM6125 RTC) is also proven by the Doze alarm at 13:35:31 |
 | Power key wakes it | works, 3 times so far | u195f-run2 (#195), p1221a and p1221d (#256). The 10 rounds in a row are not done |
 | Doze | starts by itself | Overlay `config_autoPowerModeUseMotionSensor=false` (no significant-motion sensor, p1216b). p1221d with real suspend: INACTIVE 13:27:44, light idle 13:32:45, IDLE_PENDING 13:34:15, deep IDLE 13:35:31. Those are not the normal timeouts (30 + 30 min); the constants of that boot were not recorded, so Doze with the normal timeouts is still open |
@@ -302,7 +302,8 @@ bound (`!dwc->gadget_driver` returns early), so after a
    `soft_connect_store()` (udc/core.c:1812) calls
    `usb_gadget_disconnect_locked()`: the link is configured, so
    `gadget->connected` is set and `dwc3_gadget_pullup(0)` runs, which
-   relaxes `dwc3-link`. Then `usb_gadget_udc_stop_locked()` stops the
+   relaxes `dwc3-link` (from patch 0290 on 5 s later, #1043). Then
+   `usb_gadget_udc_stop_locked()` stops the
    controller (no gadget driver at dwc3 level, so no reconnect on resume).
    The configfs binding stays: `echo connect > .../soft_connect` restarts
    the UDC, pulls up, gives the 5 s grace and the host enumerates again.
@@ -342,7 +343,7 @@ sleep-check.sh's cable-in mode already runs; adb is gone after step 3):
 settings put global adb_enabled 0       # adbd stops, config -> ffsmtp (data locked)
 sleep 10                                # let init/doha_usb_bind finish the mode switch
 echo disconnect > /sys/class/udc/4e00000.usb/soft_connect
-sleep 2
+sleep 6                                 # 5 s grace since patch 0290 (#1043)
 cat /sys/class/udc/4e00000.usb/state    # log it
 grep dwc3-link /sys/kernel/debug/wakeup_sources   # active_since must be 0
 # ... sleep test, end by the DeskClock alarm or the bring-up timer ...

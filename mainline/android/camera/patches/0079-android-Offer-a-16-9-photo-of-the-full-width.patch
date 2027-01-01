@@ -1,0 +1,75 @@
+From f640c6313bcaa5a86c772e75d8370814b9c77ac3 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 31 Dec 2026 14:53:46 +0000
+Subject: [PATCH] android: Offer a 16:9 photo of the full width
+
+The only 16:9 photo above 720p was 1920x1080. Offer the largest exact 16:9 size
+within the full picture too: 3968x2232 on the rear camera, 2848x1602 on the
+front one. 3992x2246 would be the full width, but isn't 16:9 for CameraX, as with
+the 4:3 photo.
+
+Cut a photo that is less than 32 pixels narrower than the picture from its
+middle, without scaling, which would only blur it.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/android/camera_capabilities.cpp | 14 +++++++++++---
+ src/android/nv12_view.h             | 11 +++++++++--
+ 2 files changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/src/android/camera_capabilities.cpp b/src/android/camera_capabilities.cpp
+index 2e7b64f..2c1a6a0 100644
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -930,14 +930,22 @@ int CameraCapabilities::initializeStreamConfigurations()
+ 				 * with even sides. The HAL cuts it from the
+ 				 * full size picture, the camera needs no
+ 				 * configuration for it.
++				 *
++				 * The same for 16:9, which was 1920x1080 at
++				 * most.
+ 				 */
+-				const Size photo = res.alignedDownTo(8, 6)
+-						      .boundedToAspectRatio({ 4, 3 });
+-				if (res == maxRes && photo != res)
++				const Size photos[] = {
++					res.alignedDownTo(8, 6).boundedToAspectRatio({ 4, 3 }),
++					res.alignedDownTo(32, 18).boundedToAspectRatio({ 16, 9 }),
++				};
++				for (const Size &photo : photos) {
++					if (res != maxRes || photo == res)
++						continue;
+ 					streamConfigurations_.push_back({
+ 						photo, HAL_PIXEL_FORMAT_BLOB,
+ 						minFrameDuration, maxFrameDuration,
+ 					});
++				}
+ 			}
+ 
+ 			maxFrameDuration_ = std::max(maxFrameDuration_,
+diff --git a/src/android/nv12_view.h b/src/android/nv12_view.h
+index af848ab..ca20534 100644
+--- a/src/android/nv12_view.h
++++ b/src/android/nv12_view.h
+@@ -39,11 +39,18 @@ struct Nv12View {
+ 			 same ? streamSize : content };
+ 	}
+ 
+-	/* The middle of the picture, with the aspect ratio of \a target */
++	/*
++	 * The middle of the picture, with the aspect ratio of \a target. If that
++	 * is just a little larger, as for the largest 16:9 photo, exactly
++	 * \a target: scaling by less than 1% would only blur the picture.
++	 */
+ 	Nv12View croppedTo(const libcamera::Size &target) const
+ 	{
+-		const libcamera::Size crop =
++		libcamera::Size crop =
+ 			size.boundedToAspectRatio(target).alignedDownTo(2, 2);
++		if (crop.width >= target.width && crop.height >= target.height &&
++		    crop.width - target.width < 32)
++			crop = target;
+ 		const unsigned int left = ((size.width - crop.width) / 2) & ~1;
+ 		const unsigned int top = ((size.height - crop.height) / 2) & ~1;
+ 

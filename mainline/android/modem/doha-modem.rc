@@ -6,7 +6,8 @@
 # (sepolicy/vendor/doha_modem.te, #231).
 
 # Serves /vendor/firmware/<modem firmware dir>/ (modem.mdt's directory:
-# mcfg, wlanmdsp.mbn) read-only and keeps the modem's /readwrite files in
+# mcfg, wlanmdsp.mbn; a link to the phone's own modem partition, #1091)
+# read-only and keeps the modem's /readwrite files in
 # /data/vendor/tmp/tqftpserv, filled from the phone's persist by
 # doha-modem-rfs before it starts. uid 2903 owns these files on stock too:
 # root would need CAP_DAC_OVERRIDE, which SELinux denies vendor services.
@@ -70,5 +71,8 @@ on post-fs-data
     start vendor.tqftpserv
     start vendor.doha_rmtfs_prep
 
-on property:vendor.doha.efs_ro=1 && property:init.svc.vendor.tqftpserv=running
+# doha_firmware: IPA, a module since #1091, has to be there before the modem
+# starts. "stopped" also comes after a failure: then there is a modem without
+# mobile data.
+on property:vendor.doha.efs_ro=1 && property:init.svc.vendor.tqftpserv=running && property:init.svc.vendor.doha_firmware=stopped
     start vendor.rmtfs

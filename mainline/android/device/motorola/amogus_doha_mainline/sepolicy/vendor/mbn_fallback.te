@@ -1,0 +1,14 @@
+# mbn_fallback (#240): selects a carrier MBN with IMS on over QMI PDC (QRTR)
+# when the modem fell back to the generic one. QRTR only: no network, no
+# files. gsm.sim.operator.numeric (telephony_status_prop) is readable by
+# every domain.
+type mbn_fallback, domain;
+type mbn_fallback_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(mbn_fallback)
+
+allow mbn_fallback self:qipcrtr_socket create_socket_perms_no_ioctl;
+
+# The off switch: read only, so that it can't turn itself on.
+get_prop(mbn_fallback, vendor_mbn_fallback_switch_prop)
+# The one switch tried this boot.
+set_prop(mbn_fallback, vendor_mbn_fallback_prop)

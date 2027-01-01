@@ -78,8 +78,20 @@ else s pmi632-pause-test "no gcc"; fi
 # The wall charger limits of patch 0275 (#302): never above 500 mA on a PC port
 if need gcc; then t pmi632-wall-test bash "$d/pmi632-wall-test.sh"
 else s pmi632-wall-test "no gcc"; fi
+# Battery level and capacity learning, patches 0291-0293 (#302)
+if need gcc; then t pmi632-learn-test bash "$d/pmi632-learn-test.sh"
+else s pmi632-learn-test "no gcc"; fi
+# The front camera's firmware file: the driver of 0158/0159 with s5k2x5-fw.py (#87)
+if need gcc && need python3; then t s5k2x5-fw-test bash "$d/s5k2x5-fw-test.sh"
+else s s5k2x5-fw-test "no gcc or python3"; fi
 if need gcc; then t swr-link-test bash "$d/swr-link-test.sh"
 else s swr-link-test "no gcc"; fi
+# mbn_fallback (#240): one modem profile switch per boot, never in a call
+if need gcc; then t mbn-fallback-test bash "$d/mbn-fallback-test.sh"
+else s mbn-fallback-test "no gcc"; fi
+# The Gatekeeper HAL's child process (#130): a hang there never holds up a PIN check
+if need g++; then t gatekeeper-tz-child-test bash "$d/gatekeeper-tz-child-test.sh"
+else s gatekeeper-tz-child-test "no g++"; fi
 if need g++; then
 	t ssc-core-test bash -c "g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I'$A/sensors' -I'$d/../sensors' '$A/sensors/ssc_core.cpp' '$A/sensors/ssc_core_test.cpp' -o '$w/ssc' && '$w/ssc'"
 else s ssc-core-test "no g++"; fi
@@ -93,6 +105,7 @@ t doha_battery-test          sh "$d/doha_battery-test.sh"
 t c620-selftest              bash "$d/c620-selftest.sh"
 t thermal-throttle-check-selftest bash "$d/thermal-throttle-check-selftest.sh"
 t package-selftest             bash "$A/package/selftest.sh"
+t sideload-selftest            bash "$A/package/selftest-sideload.sh"
 t plug-log-selftest         bash "$d/plug-log-selftest.sh"
 t lib/doha-test              bash "$A/lib/doha-test.sh" selftest
 t check                      bash "$A/check.sh" selftest
@@ -132,6 +145,7 @@ t camera-video-check         bash "$A/camera-video-check.sh" selftest
 t video-long-238             bash "$A/video-long-238.sh" selftest
 t slot-fallback              bash "$A/slot-fallback.sh" selftest
 t install-slotb              bash "$A/install-slotb.sh" selftest
+t himax-move-selftest        bash "$A/tests/himax-move-selftest.sh"
 t eas-ab-365                 bash "$A/eas-ab-365.sh" selftest
 t prox-screenoff-test        bash "$A/prox-screenoff-test.sh" selftest
 t tools-syntax               bash -c 'for f in "$0"/tools/*.sh; do head -1 "$f" | grep -q "bin/bash" && bash -n "$f" || sh -n "$f" || exit 1; done' "$A"
@@ -153,6 +167,7 @@ t smoke-test-serial-selftest bash "$d/smoke-test-serial-selftest.sh"
 t install-set-selftest      bash "$d/../flash/install-set-selftest.sh"
 t doha-timeout-selftest      bash "$A/tests/doha-timeout-selftest.sh"
 t doha-cycles-selftest       bash "$A/tests/doha-cycles-selftest.sh"
+t doha-stayon-selftest       bash "$A/tests/doha-stayon-selftest.sh"
 t modem-helpers-selftest     bash "$A/tests/modem-helpers-selftest.sh"
 t doha-init-helpers-selftest  bash "$A/tests/doha-init-helpers-selftest.sh"
 t doha-usb-bind-selftest     bash "$A/tests/doha-usb-bind-selftest.sh"
@@ -166,13 +181,20 @@ t spk-prot-selftest          bash "$A/spk-prot-selftest.sh"
 t doha-wifi-hal-selftest   bash "$A/tests/doha-wifi-hal-selftest.sh"
 t doha-audio-init-selftest   bash "$A/tests/doha-audio-init-selftest.sh"
 t doha-camera-selftest       bash "$A/tests/doha-camera-selftest.sh"
+t doha-fingerprint-selftest  bash "$A/tests/doha-fingerprint-selftest.sh"
+t doha-firmware-selftest     bash "$A/tests/doha-firmware-selftest.sh"
 t camera-ui-selftest        bash "$A/tests/camera-ui-selftest.sh"
 t doha-return-selftest       bash "$A/tests/doha-return-selftest.sh"
+t doha-recovery-start-selftest bash "$A/tests/doha-recovery-start-selftest.sh"
 t doha-slot-selftest         bash "$A/tests/doha-slot-selftest.sh"
 t camera/loader-test         bash "$A/camera/test/loader-test.sh"
 t build.sh                   bash "$d/../build.sh" selftest
 t mesa-build-selftest        bash "$d/mesa-build-selftest.sh"
 t build-userspace-selftest   bash "$d/build-userspace-selftest.sh"
+# Not in the public copy: docs/public-sync-guard.sh stays here
+if [ -f "$d/../../docs/public-sync-guard-selftest.sh" ]; then
+	t public-sync-guard-selftest bash "$d/../../docs/public-sync-guard-selftest.sh"
+else s public-sync-guard-selftest "no docs/public-sync-guard.sh here"; fi
 t kernel/patch-number-check  bash "$K/patch-number-check.sh" --selftest
 t kernel/patch-header-check  bash "$K/patch-header-check.sh" --selftest
 t kernel/upstream-prep       bash "$K/upstream-prep.sh" --selftest
@@ -196,6 +218,7 @@ if need python3; then
 	t avc-triage             python3 -I "$A/avc-triage.py" --selftest
 	t km-vts-expect          python3 -I "$A/km-vts-expect.py" --selftest
 	t ril-error-grep         python3 -I "$A/ril-error-grep.py" --selftest
+	t camera/s5k2x5-fw       python3 -I "$A/camera/s5k2x5-fw.py" selftest
 	t camera/chroma-check    python3 -I "$A/camera/chroma-check.py" --selftest
 	t btsnoop-sco-check      python3 -I "$A/btsnoop-sco-check.py" selftest
 	t hfp-hf-peer            python3 -I "$A/bt/hfp-hf-peer.py" selftest
@@ -211,7 +234,7 @@ if need python3; then
 	t android/tests-unittest python3 -I -m unittest discover -s "$A/tests" -p 'test_*.py'
 	t tests-unittest         python3 -I -m unittest discover -s "$d" -p 'test_*.py'
 	t wifi-ap/tests-unittest python3 -I -m unittest discover -s "$A/wifi-ap/tests" -p 'test_*.py'
-else for n in kernel/pinctrl-check android/tests-unittest tests-unittest wifi-ap/tests-unittest wow-packet-decode avc-triage km-vts-expect ril-error-grep camera/chroma-check btsnoop-sco-check sleep-wakes-compare video-long-238-check; do s $n "no python3"; done; fi
+else for n in kernel/pinctrl-check android/tests-unittest tests-unittest wifi-ap/tests-unittest wow-packet-decode avc-triage km-vts-expect ril-error-grep camera/s5k2x5-fw camera/chroma-check btsnoop-sco-check sleep-wakes-compare video-long-238-check; do s $n "no python3"; done; fi
 
 # --- not run here ---
 if [ -d "${SELFTEST_SRC:-$HOME/doha/mainline/android/p1223e-deepsleep}" ]; then
@@ -235,6 +258,7 @@ if [ -d "$qod/daemons/thermal-hal" ] && [ -n "$cargo_bin" ]; then
 else s thermal-hal-open-test "needs a qcom-open-daemons checkout with daemons/thermal-hal (QOD=) and cargo"; fi
 s camera/test/run.sh "builds hal-test.cpp against the camera tree that build.sh sync made (TREE=)"
 s camera/test/colour-start.sh "builds libcamera in docker from the same camera tree (TREE=)"
+s camera/test/focus-scan.sh "builds libcamera in docker from the same camera tree (TREE=)"
 # sepolicy-hostcheck (#231): checkpolicy from CHECKPOLICY=, PATH or the cache dir
 # (CHECKPOLICY_CACHE=, default ~/android/doha-selinux-host; build it with
 # build-checkpolicy.sh), and system/sepolicy (SEPOLICY=, default in the 24.0 tree).

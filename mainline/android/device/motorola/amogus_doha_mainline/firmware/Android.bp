@@ -1,0 +1,32 @@
+// Where the mainline drivers look for firmware, and where it is on the phone's
+// own partitions (doha_android#1091, docs/mainline/FIRMWARE.md). The drivers
+// ask for upstream's names below /vendor/firmware (firmware_class.path); the
+// closed drivers of the regular build ask for other names, so it needs no links.
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+// modem, ADSP, CDSP, GPU zap shader, IPA, Venus; and what tqftpserv serves to
+// the modem (it looks next to modem.mdt)
+install_symlink {
+    name: "doha_firmware_modem_symlink",
+    vendor: true,
+    installed_location: "firmware/qcom/sm6125/motorola/doha",
+    symlink_target: "/vendor/firmware_mnt/image",
+}
+
+// The WCN3950's Bluetooth patch and NVM files
+install_symlink {
+    name: "doha_firmware_bt_symlink",
+    vendor: true,
+    installed_location: "firmware/qca",
+    symlink_target: "/vendor/bt_firmware/image",
+}
+
+// Its Wi-Fi board data. ath10k takes board.bin if there is no board-2.bin.
+install_symlink {
+    name: "doha_firmware_wlan_bdf_symlink",
+    vendor: true,
+    installed_location: "firmware/ath10k/WCN3990/hw1.0/board.bin",
+    symlink_target: "/vendor/firmware_mnt/image/bdwlan_doha_ipa.bin",
+}

@@ -1,0 +1,60 @@
+From 49eeb51459080ea200cc3cbba9b5a60dabd9d403 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 13:08:31 +0000
+Subject: [PATCH] media: i2c: dw9768: don't write the position of a suspended
+ lens
+
+The control handler writes the position whether the chip has power or not.
+Its subdev is open then, but in system suspend, or when another driver sets
+the control in the kernel, the write goes to an unpowered chip and fails.
+
+Only write while the device is active. The control keeps the value and
+dw9768_init() moves the lens there at the next power-up.
+
+The same bug has a fix on the list, with pm_runtime_get_if_in_use()
+(Jialin Yang, 2026-12-29, link below). That skips the write too during the
+second between the last user and the autosuspend. The chip still has power
+then, so a user that opens the lens in that second gets no dw9768_init()
+and the position is lost. Hence pm_runtime_get_if_active().
+
+Link: https://lore.kernel.org/linux-media/20261229-dw9768-pm-set-ctrl-v1-0-f53e7ef63983@gmail.com/
+Fixes: 859891228e56 ("media: i2c: dw9768: Add DW9768 VCM driver")
+Refs doha_android #347
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/media/i2c/dw9768.c | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/media/i2c/dw9768.c b/drivers/media/i2c/dw9768.c
+index f31e0e832..8f1bb44b9 100644
+--- a/drivers/media/i2c/dw9768.c
++++ b/drivers/media/i2c/dw9768.c
+@@ -356,11 +356,21 @@ static int dw9768_set_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct dw9768 *dw9768 = container_of(ctrl->handler,
+ 					     struct dw9768, ctrls);
++	struct device *dev = dw9768->sd.dev;
++	int ret;
+ 
+-	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
+-		return dw9768_set_dac(dw9768, ctrl->val);
++	if (ctrl->id != V4L2_CID_FOCUS_ABSOLUTE)
++		return 0;
+ 
+-	return 0;
++	/* Without power the value waits for dw9768_init() */
++	if (!pm_runtime_get_if_active(dev))
++		return 0;
++
++	ret = dw9768_set_dac(dw9768, ctrl->val);
++
++	pm_runtime_put_autosuspend(dev);
++
++	return ret;
+ }
+ 
+ static const struct v4l2_ctrl_ops dw9768_ctrl_ops = {
+-- 
+2.53.0
+

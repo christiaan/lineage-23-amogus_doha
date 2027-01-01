@@ -1,0 +1,122 @@
+From a5a4b65e4a6459a45f761e3d18d3927e0254cda0 Mon Sep 17 00:00:00 2001
+From: Milan Zamazal <mzamazal@redhat.com>
+Date: Mon, 14 Dec 2026 17:09:28 +0100
+Subject: [PATCH] ipa: libipa: Fix fine autofocus range
+
+When the autofocus scan finds the maximum variance, it stores the
+corresponding focus position to context.activeState.af.focus.  After a
+coarse autofocus scan, this value is then used to set the range for the
+fine autofocus scan.
+
+There is a bug there: focus_ is moved a bit backwards, which is in
+principle correct (but see below), by `1 - kFineRange'.  But the upper
+limit for the fine scan is set by multiplying the updated, rather than
+the original, focus_ value, by `1 + kFineRange'.  This means the
+resulting upper limit is
+
+  bestFocus * (1 - kFineRange ^ 2)
+
+and thus the bestFocus position can never be reached.  Depending on the
+actual best focus position, it can often result in an out-of-focus image
+because the actual best focus position cannot be reached.
+
+Let's fix that by using the best focus for determining both the lower
+and upper limits.
+
+Additionally, let's use a different fine focus range.  We know that, if
+the variance changes are smooth, the maximum is between the backward and
+the forward focus positions.  Rather than using kFineRange, which has
+nothing to do with the focusing steps, to multiply the focus positions,
+let's use half the focusing coarse step to subtract from and add to the
+best focus position.  This is not entirely correct, we should use the
+whole coarse step to cover the whole range, but it's likely to be enough
+most of the time and it helps not making the autofocus even slower.
+Future improvements (like comparing against the maximum variance value)
+are possible.
+
+The original afCoarseScan method definition is preserved in
+AfAlgorithmIpu3::afCoarseScan.
+
+Link: https://lists.libcamera.org/pipermail/libcamera-devel/2026-December/064466.html
+Signed-off-by: Milan Zamazal <mzamazal@redhat.com>
+---
+ src/ipa/libipa/af.cpp | 32 +++++++++++++++++++++++++++++---
+ src/ipa/libipa/af.h   |  3 ++-
+ 2 files changed, 31 insertions(+), 4 deletions(-)
+
+diff --git a/src/ipa/libipa/af.cpp b/src/ipa/libipa/af.cpp
+index 69bfd2af..3a0d48b1 100644
+--- a/src/ipa/libipa/af.cpp
++++ b/src/ipa/libipa/af.cpp
+@@ -90,11 +90,14 @@ void AfAlgorithmBase::afCoarseScan(af::ActiveState &state)
+ 	if (afScan(state, kCoarseSearchStep)) {
+ 		coarseCompleted_ = true;
+ 		state.maxVariance = 0;
+-		focus_ = state.focus -
+-			 (state.focus * kFineRange);
++		uint32_t bestFocus = state.focus;
++		if (bestFocus > kCoarseSearchStep / 2)
++			focus_ = bestFocus - kCoarseSearchStep / 2;
++		else
++			focus_ = 0;
+ 		state.focus = focus_;
+ 		previousVariance_ = 0;
+-		maxStep_ = std::clamp(focus_ + static_cast<uint32_t>((focus_ * kFineRange)),
++		maxStep_ = std::clamp(bestFocus + kCoarseSearchStep,
+ 				      0U, kMaxFocusSteps);
+ 		LOG(Af, Debug) << "Setting fine focus range to: " << focus_ << ".." << maxStep_;
+ 	}
+@@ -427,6 +430,29 @@ bool AfAlgorithmIpu3::afScan(af::ActiveState &state, int min_step)
+ 	return false;
+ }
+ 
++void AfAlgorithmIpu3::afCoarseScan(af::ActiveState &state)
++{
++	if (coarseCompleted_)
++		return;
++
++	if (afNeedIgnoreFrame())
++		return;
++
++	LOG(Af, Debug) << "Coarse scan";
++
++	if (afScan(state, kCoarseSearchStep)) {
++		coarseCompleted_ = true;
++		state.maxVariance = 0;
++		focus_ = state.focus -
++			 (state.focus * kFineRange);
++		state.focus = focus_;
++		previousVariance_ = 0;
++		maxStep_ = std::clamp(focus_ + static_cast<uint32_t>((focus_ * kFineRange)),
++				      0U, kMaxFocusSteps);
++		LOG(Af, Debug) << "Setting fine focus range to: " << focus_ << ".." << maxStep_;
++	}
++}
++
+ } /* namespace ipa */
+ 
+ } /* namespace libcamera */
+diff --git a/src/ipa/libipa/af.h b/src/ipa/libipa/af.h
+index 7c1bfdbd..d4c440b6 100644
+--- a/src/ipa/libipa/af.h
++++ b/src/ipa/libipa/af.h
+@@ -46,7 +46,7 @@ protected:
+ 	AfAlgorithmBase();
+ 	virtual ~AfAlgorithmBase() = default;
+ 
+-	void afCoarseScan(af::ActiveState &af);
++	virtual void afCoarseScan(af::ActiveState &af);
+ 	void afFineScan(af::ActiveState &af);
+ 	virtual bool afScan(af::ActiveState &af, int min_step);
+ 	void afReset(af::ActiveState &af);
+@@ -68,6 +68,7 @@ protected:
+ 
+ class AfAlgorithmIpu3 : public AfAlgorithmBase
+ {
++	void afCoarseScan(af::ActiveState &af) override;
+ 	bool afScan(af::ActiveState &af, int min_step) override;
+ };
+ 
+-- 
+2.53.0
+

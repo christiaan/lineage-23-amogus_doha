@@ -22,7 +22,7 @@
 # slot A active (design phase 2 step 9). Refuses without --write-gpt/--auto.
 # Never: "b" (set_active b stays manual, slot-fallback.sh --go), markBootSuccessful
 # (the link below exists only around the one set-active call), any write to misc
-# (Motorola keeps data at 32 KiB), a direct byte write: only bootctl writes.
+# (AOSP's virtual A/B area at 32 KiB), a direct byte write: only bootctl writes.
 # Guards: ro.boot.slot_suffix=_b; test build (ro.vendor.doha.adbkey_build=1);
 # both GPT headers sane (signature, 128-byte entries, entry count from header
 # bytes 80-87, entries where the dumps expect them) and both entry arrays

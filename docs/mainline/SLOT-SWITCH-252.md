@@ -182,7 +182,7 @@ Consequences:
 | Panic, watchdog reset, power-key reset | mainline again, one try used, `/data` kept |
 | Crash loop | LineageOS after 7 starts, hands-free. LineageOS then hangs on mainline's `/data` (#215): factory reset from recovery |
 | Bring-up timer / `doha_return.sh` today | wipes `/data` and reboots **into B again** (they assume A is active): not a safety net with B active until phase 2 |
-| Android asks for recovery (factory reset, RescueParty) | mainline has no recovery; it just boots again [G] |
+| Android asks for recovery (factory reset, RescueParty) | images with recovery in boot.img (#1080, [RECOVERY.md](RECOVERY.md)): mainline recovery starts and does what is asked, a factory reset included. Older images (up to p1258) have none and just boot again [G] |
 | Phone off, cable plugged in | abl starts `boot_b` in charger mode; tries untouched, so **no fallback**. Mainline doesn't charge yet (#302) |
 
 The last row is the most likely way to get stuck, not a brick: with B active
@@ -258,13 +258,24 @@ active slot. Equal firmware in both slots means abl_b is the same abl, so
 vol-down + power reaches fastboot whatever `boot_b` holds. Only a broken GPT
 or broken firmware in the active slot loses fastboot.
 
-**EDL (9008) is not a reliable net.** Motorola blank-flash files for doha
-existed (`blankflash_doha_QPI30.28-Q3-28-26.zip`, `blankflash_from_PPI29.22.zip`)
-but every mirror found answers 404; no public firehose loader for doha found;
-EDL test points are documented [W]. Our backup
-(`~/doha/backup-20261110-<test-unit>/`, all partitions plus GPT) can only be
-written in 9008 mode with such a loader. Never try abl's "blank flash mode"
-command. **Finding the QPI30 file first is worth it** (read-only task).
+**EDL (9008) is not a reliable net.** What we have since 2026-12-31, never
+tried on a phone:
+- Three Motorola blank-flash archives for doha (QPI30.28-Q3-28-26, PPI29.22,
+  PPI29.65-37), from a third party's website, so untrusted. Only the QPI30 one was
+  unpacked, nothing was run. It is for SM_NICOBAR with eMMC and has a
+  bootloader of 2020-08 (`MBM-3.0-doha_retail-*-200807`); the test unit runs
+  2021-09 (`*-210929`). Whether the phone accepts the older one is unknown.
+- It contains a `programmer.elf` with firehose commands (built 2020-01).
+  If the phone accepts it, our own backup
+  (all partitions except userdata,
+  plus the GPT) could be written back in 9008 mode, at the phone's own version.
+  The backup holds this unit's modem data: never use it on another phone.
+- Forum reports are mixed (one doha saved, one dead afterwards; only seen
+  in search summaries, XDA blocks automated reading). A dead phone may need
+  its test points to reach 9008.
+
+Use it only on a phone that is already dead. Never try abl's "blank flash
+mode" command.
 
 Not touched by any step: partition layout, vbmeta, dtbo, anti-rollback,
 fuses, utags/`off_mode_charge`, persistent partitions (EFS, persist), any
@@ -636,7 +647,7 @@ orchestrator's own; `boot_b` writes are routine). Code, all in test builds only
   so the "pre" dumps are never overwritten. The `bootdevice` link is removed
   on every exit (trap, also when a caller's timeout kills the helper).
   `--active` dumps to `/dev/doha_slot` (tmpfs), not `/metadata`.
-  It never writes `misc` (Motorola data sits at 32 KiB), never marks B
+  It never writes `misc` (AOSP's virtual A/B area sits at 32 KiB), never marks B
   successful, never switches to B.
 - `rootdir/test/doha_slot_count.sh` (init service `doha_slot_count`, `late-fs`
   with `_b`; **moved from early-init after the second PR 916 review**: init
@@ -665,8 +676,10 @@ orchestrator's own; `boot_b` writes are routine). Code, all in test builds only
   `a --auto` on every run, which exits 4 without the marker, so on today's RAM
   boots it stopped before the BCB). It asks the read-only `doha_slot.sh
   --active` first (bounded by `timeout -k 5 20`, output through a file in
-  `/dev`). `a`, `unknown`, no helper, an error or a timeout: exactly the old
-  path (BCB, `reboot,recovery`). Only `b` runs `a --auto` (bounded, 120 s):
+  `/dev`). `a`: exactly the old path (BCB, `reboot,recovery`). `unknown`, no
+  helper, an error or a timeout: since #1080 no BCB and no wipe, it stops in the
+  bootloader, because with B active mainline's own recovery would now wipe
+  mainline's `/data`. Only `b` runs `a --auto` (bounded, 120 s):
   0 carries on to the BCB; refused (no marker, guards: rc 1/4) means B stays
   active, so no BCB and no wipe but a plain `reboot,<reason>-slotb` (recovery
   would be B's kernel, see below; abl's tries lead back to A); rc 5 or a
@@ -901,16 +914,25 @@ uses the same super commands as `test-boot.sh run ... super`.
    `ro.boot.slot_suffix` = `_b`, the file still there. That is 6 of B's 7
    starts: end with step 6 (or mark B first, 10.2).
 
+`install-slotb.sh` also has a path for a borrowed daily-use phone with the Himax
+panel, which starts from slot b and never calls `set_active` (see the comment at
+the top of the script). It hasn't been used on a phone.
+
 ### 10.3a Updating an install, `/data` kept (first run 2026-12-26: PASS)
 
 `install-slotb.sh update <dir>` (dry run) / `update --go [--yes]
---battery-pct N --fw-hashes FILE <dir>`, phone in fastboot from mainline with
-slot B active: flashes `system_b`, `vendor_b`, `boot_b` and reboots. No erase,
+--battery-pct N --fw-hashes FILE <dir>`, with mainline **running** from slot B
+and root over adb (since #1080; before that, in fastboot). It first reads the
+bootloader message in misc: with recovery in the image (`RECOVERY.md`), an old
+"Erase all data" request left there would wipe `/data` at the first start. A
+request or an unreadable message refuses; `--clear-bcb` clears those 2 KiB. Then
+it goes to fastboot by itself and flashes `system_b`, `vendor_b`, `boot_b` and reboots. No erase,
 no `set_active`, battery 50 % or more, so apps and settings stay (added 2026-12-26: every image
 during the 3-day trial would otherwise wipe the owner's phone). Refuses when
 slot A is active, because `/data` is then LineageOS's. If the new image
-doesn't boot, flash the previous image dir the same way or use `return`; slot
-B is marked successful, so abl doesn't fall back by itself.
+doesn't boot, flash the previous image dir from fastboot with
+`--no-bcb-check` (asks for a typed word: nobody knows then what is in misc) or
+use `return`; slot B is marked successful, so abl doesn't fall back by itself.
 
 First run, p1239-install to p1240-install at 73 %: booted in 61 s, a file in
 `/data/local/tmp`, the installed app, the Wi-Fi network and `android_id` all

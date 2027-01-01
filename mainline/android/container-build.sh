@@ -10,23 +10,36 @@ set -euo pipefail
 # ALLOW_MISSING_DEPENDENCIES lets a PRODUCT_PACKAGES entry drop out
 # silently (the first M0 build lost Gatekeeper that way), so check the
 # HALs device.mk asks for, and Mesa with its gralloc module and the GPU
-# firmware (M5; the zap shader is a wildcard copy in device.mk), and the
-# Bluetooth HAL, address helper and firmware (M7a, wildcard copies too),
-# and the modem services and the modem and ath10k firmware (M7b), and the
-# Wi-Fi HAL, supplicant, hostapd, their config and regulatory.db (M7c),
-# and the audio policy, mixer setup, tinyalsa tools, the framework test
-# tool and the ADSP firmware (M8a).
+# microcode (M5), and the Bluetooth HAL and address helper (M7a), and the
+# modem services and ath10k's firmware-5.bin (M7b), and the Wi-Fi HAL,
+# supplicant, hostapd, their config and regulatory.db (M7c), and the audio
+# policy, mixer setup, tinyalsa tools and the framework test tool (M8a), and
+# the drivers that wait for the phone's firmware partitions (#1091, wildcard
+# copies). check_firmware has the partitions themselves.
 # Every file device.mk asks for is in the product output
 check_files() {
 	for f in \
 		vendor/bin/hw/android.hardware.boot-service.qti \
 		vendor/bin/hw/android.hardware.graphics.allocator-service.minigbm \
 		vendor/bin/hw/android.hardware.health-service.example \
-		vendor/bin/hw/android.hardware.power-service.example \
+		vendor/bin/hw/android.hardware.power-service.moto-common \
+		vendor/etc/powerhint.json \
+		vendor/etc/task_profiles.json \
 		vendor/bin/hw/android.hardware.security.keymint-service.nonsecure \
 		vendor/bin/hw/android.hardware.usb-service.example \
 		vendor/bin/hw/android.hardware.usb.gadget-service.example \
-		vendor/apex/com.android.hardware.gatekeeper.nonsecure.apex \
+		vendor/bin/hw/android.hardware.gatekeeper-service.doha \
+		vendor/etc/init/android.hardware.gatekeeper-service.doha.rc \
+		vendor/etc/vintf/manifest/android.hardware.gatekeeper-service.doha.xml \
+		vendor/bin/hw/android.hardware.biometrics.fingerprint-service.doha \
+		vendor/bin/tz-listenerd \
+		vendor/bin/doha-fingerprint \
+		vendor/etc/init/doha-fingerprint.rc \
+		vendor/lib/modules/doha-fingerprint/fpc1020-tee.ko \
+		vendor/lib/modules/doha-fingerprint/qcom_qseecom_app.ko \
+		vendor/lib/modules/doha-fingerprint/kernel-build-id \
+		vendor/odm/etc/vintf/manifest_fpc.xml \
+		vendor/odm/etc/permissions/sku_fpc/android.hardware.fingerprint.xml \
 		vendor/apex/com.android.hardware.graphics.composer.drm_hwcomposer.apex \
 		vendor/apex/com.android.hardware.audio.apex \
 		vendor/etc/audio_policy_configuration.xml \
@@ -40,30 +53,18 @@ check_files() {
 		vendor/lib64/hw/vulkan.freedreno.so \
 		vendor/lib64/hw/gralloc.minigbm.so \
 		vendor/lib64/libhardware.so \
-		vendor/firmware/qcom/a630_sqe.fw \
-		vendor/firmware/qcom/sm6125/motorola/doha/a610_zap.mdt \
-		vendor/firmware/qcom/sm6125/motorola/doha/a610_zap.b00 \
-		vendor/firmware/qcom/sm6125/motorola/doha/a610_zap.b01 \
-		vendor/firmware/qcom/sm6125/motorola/doha/a610_zap.b02 \
+		vendor/firmware/a630_sqe.fw \
 		vendor/bin/hw/android.hardware.bluetooth-service.default \
 		vendor/bin/doha_btaddr \
 		vendor/etc/permissions/android.hardware.bluetooth_le.xml \
-		vendor/firmware/qca/cmbtfw12.tlv \
-		vendor/firmware/qca/cmnv12.bin \
-		ramdisk/lib/firmware/qca/cmbtfw12.tlv \
-		ramdisk/lib/firmware/qca/cmnv12.bin \
 		vendor/bin/rmtfs \
+		vendor/bin/doha_mbn_fallback \
 		vendor/bin/tqftpserv \
 		vendor/bin/qrtr-lookup \
 		vendor/bin/doha-partition-ro \
 		vendor/bin/doha-rmtfs-prep \
 		vendor/etc/init/doha-modem.rc \
-		vendor/firmware/qcom/sm6125/motorola/doha/modem.mdt \
-		vendor/firmware/qcom/sm6125/motorola/doha/modem.b00 \
-		vendor/firmware/qcom/sm6125/motorola/doha/mcfg_sw.mbn \
-		vendor/firmware/qcom/sm6125/motorola/doha/wlanmdsp.mbn \
 		vendor/firmware/ath10k/WCN3990/hw1.0/firmware-5.bin \
-		vendor/firmware/ath10k/WCN3990/hw1.0/board-2.bin \
 		vendor/bin/hw/android.hardware.wifi-service \
 		vendor/lib64/libwifi-hal.so \
 		vendor/bin/hw/wpa_supplicant \
@@ -77,17 +78,16 @@ check_files() {
 		vendor/etc/wifi/wpa_supplicant_overlay.conf \
 		vendor/firmware/regulatory.db \
 		vendor/firmware/regulatory.db.p7s \
-		ramdisk/lib/firmware/regulatory.db \
-		ramdisk/lib/firmware/regulatory.db.p7s \
+		recovery/root/lib/firmware/regulatory.db \
+		recovery/root/lib/firmware/regulatory.db.p7s \
 		vendor/etc/primary_audio_policy_configuration.xml \
 		vendor/bin/doha-audio-init \
 		vendor/etc/init/doha-audio.rc \
-		vendor/firmware/qcom/sm6125/motorola/doha/adsp.mdt \
-		vendor/firmware/qcom/sm6125/motorola/doha/adsp.b00 \
 		system/bin/tinymix \
 		vendor/bin/tinymix \
 		system/bin/tinyplay \
 		system/bin/tinycap \
+		system_ext/app/MotoActions/MotoActions.apk \
 		system_ext/bin/doha_audiotest \
 		system_ext/bin/doha_proxinject \
 		vendor/bin/hw/android.hardware.camera.provider-V1-libcamera-service \
@@ -101,6 +101,8 @@ check_files() {
 		vendor/etc/libcamera/ipa/softisp/s5k2x5.yaml \
 		vendor/etc/libcamera/ipa/softisp/s5kgm1.yaml \
 		vendor/etc/libcamera/ipa-nocolour/softisp/s5kgm1.yaml \
+		vendor/lib/modules/doha-camera/s5kgm1.ko \
+		vendor/lib/modules/doha-camera/dw9768.ko \
 		vendor/etc/media_profiles_V1_0.xml \
 		vendor/etc/permissions/doha-camera-features.xml \
 		vendor/etc/doha-camera/features-0.xml \
@@ -109,11 +111,48 @@ check_files() {
 		vendor/etc/init/doha-camera.rc \
 		vendor/lib/modules/doha-camera/kernel-build-id \
 		vendor/lib/modules/doha-camera/qcom-camss.ko \
+		vendor/lib/modules/doha-camera/s5k2x5.ko \
 		vendor/lib/modules/doha-camera/i2c-qcom-cci.ko \
 		vendor/lib/modules/doha-camera/v4l2-cci.ko \
 		vendor/lib/modules/doha-camera/videobuf2-dma-sg.ko \
 		vendor/lib/modules/doha-camera/motorola-doha-camera.ko \
 		vendor/etc/fstab.doha \
+		recovery/root/first_stage_ramdisk/fstab.doha \
+		recovery/root/init.recovery.doha.rc \
+		recovery/root/system/bin/doha-recovery-start.sh \
+		recovery/root/system/bin/timeout \
+		recovery/root/system/bin/blockdev \
+		recovery/root/system/bin/recovery \
+		recovery/root/system/bin/adbd \
+		recovery/root/system/bin/minadbd \
+		recovery/root/system/bin/fastbootd \
+		recovery/root/system/bin/watchdogd \
+		recovery/root/system/bin/mke2fs \
+		recovery/root/system/bin/make_f2fs \
+		recovery/root/system/bin/hw/android.hardware.boot-service.qti.recovery \
+		recovery/root/system/bin/hw/android.hardware.health-service.example_recovery \
+		recovery/root/system/etc/recovery.fstab \
+		vendor/firmware/focaltech-ft8719-a0-0000-doha.bin \
+		vendor/firmware/ds_Himax_firmware.bin \
+		recovery/root/lib/firmware/focaltech-ft8719-a0-0000-doha.bin \
+		recovery/root/lib/firmware/ds_Himax_firmware.bin \
+		recovery/root/first_stage_ramdisk/lib/firmware/focaltech-ft8719-a0-0000-doha.bin \
+		recovery/root/first_stage_ramdisk/lib/firmware/ds_Himax_firmware.bin \
+		vendor/firmware/aw8695_haptic_doha.bin \
+		vendor/firmware/s5k2x5.bin \
+		vendor/firmware/cirrus/cs35l41-dsp1-spk-prot-doha-spk.wmfw \
+		vendor/firmware/cirrus/cs35l41-dsp1-spk-prot-doha-spk.bin \
+		vendor/firmware/cirrus/cs35l41-dsp1-spk-prot-doha-rcv.wmfw \
+		vendor/firmware/cirrus/cs35l41-dsp1-spk-prot-doha-rcv.bin \
+		vendor/bin/doha-firmware \
+		vendor/etc/init/doha-firmware.rc \
+		vendor/lib/modules/doha-firmware/ipa.ko \
+		vendor/lib/modules/doha-firmware/venus-core.ko \
+		vendor/lib/modules/doha-firmware/venus-dec.ko \
+		vendor/lib/modules/doha-firmware/venus-enc.ko \
+		vendor/lib/modules/doha-firmware/btqca.ko \
+		vendor/lib/modules/doha-firmware/hci_uart.ko \
+		vendor/lib/modules/doha-firmware/kernel-build-id \
 		system/bin/watchdogd \
 		vendor/bin/doha_rtc.sh \
 		vendor/bin/doha_spk_prot.sh \
@@ -122,28 +161,90 @@ check_files() {
 		[ -e "$product/$f" ] || { echo "missing from the build: /$f"; missing=1; }
 	done
 }
+# The phone's own firmware partitions (#1091): mount points, fstab lines and the
+# links that lead the drivers there; and no copy of their files in any image
+check_firmware() {
+	local l t f
+	while read -r l t; do
+		f=$(readlink "$product/vendor/$l") || f="not a link"
+		[ "$f" = "$t" ] || { echo "/vendor/$l must be a link to $t, is: $f"; missing=1; }
+	done <<-'EOF'
+	firmware/qcom/sm6125/motorola/doha /vendor/firmware_mnt/image
+	firmware/qca /vendor/bt_firmware/image
+	firmware/ath10k/WCN3990/hw1.0/board.bin /vendor/firmware_mnt/image/bdwlan_doha_ipa.bin
+	EOF
+	for l in firmware_mnt bt_firmware dsp; do
+		if [ -L "$product/vendor/$l" ] || [ ! -d "$product/vendor/$l" ]; then
+			echo "no mount point /vendor/$l"; missing=1
+		elif [ -n "$(ls -A "$product/vendor/$l")" ]; then
+			echo "/vendor/$l isn't empty"; missing=1
+		fi
+	done
+	while read -r l t; do
+		grep -qE "^/dev/block/by-name/$l[[:space:]]+/vendor/$t[[:space:]]+ext4[[:space:]]+ro,.*slotselect" "$product/vendor/etc/fstab.doha" ||
+			{ echo "fstab.doha doesn't mount $l on /vendor/$t"; missing=1; }
+	done <<-'EOF'
+	modem firmware_mnt
+	bluetooth bt_firmware
+	dsp dsp
+	EOF
+	# By the names on the partitions, and the two that used to be made from them
+	f=$(find "$product" -path "$product/obj" -prune -o \( -name '*.mdt' -o -name '*.mbn' -o -name '*.b[0-9][0-9]' \
+		-o -name 'cmbtfw*' -o -name 'cmnv*' -o -name 'bdwlan*' -o -name 'board-2.bin' \
+		-o -name 'mbn_[hs]w.*' -o -name 'modem*.jsn' \) -print 2>/dev/null || true)
+	[ -z "$f" ] || { echo "files of the phone's firmware partitions in the build:"; echo "$f" | head -5; missing=1; }
+	# The front camera's file is what camera/s5k2x5-fw.py makes, in size and format
+	f=$product/vendor/firmware/s5k2x5.bin
+	[ "$(head -c8 "$f" 2>/dev/null | tr -d '\0') $(stat -c %s "$f" 2>/dev/null)" = "S5K2X5FW 10768" ] ||
+		{ echo "/vendor/firmware/s5k2x5.bin isn't the front camera's firmware file"; missing=1; }
+	if grep -rqs 'ipa\.ko\|venus\|hci_uart\|btqca' "$product"/vendor/lib/modules/modules.load "$product"/recovery/root/lib/modules; then
+		echo "a driver that needs the firmware partitions is loaded before they are mounted"; missing=1
+	fi
+}
 # Camera (#239) properties and boot-time module loading
 check_camera() {
 	# The camera (#239) can be turned off, and nothing loads its modules at boot:
 	# wrong register accesses hang the phone.
-	# Public copy: s5k2x5.ko and s5kgm1.ko need patches 0158, 0196 and 0204, which are not in this
-	# repository, so the camera is off (=0) and check_files doesn't look for the two modules.
-	grep -qx 'persist.vendor.doha.camera=0' "$product/vendor/build.prop" ||
+	grep -qx 'persist.vendor.doha.camera=1' "$product/vendor/build.prop" ||
 		{ echo "vendor/build.prop lacks persist.vendor.doha.camera"; missing=1; }
 	# What the provider needs to register, or init restarts it forever
 	grep -q '^android.hardware.camera.provider.ICameraProvider/libcamera/0[[:space:]]*u:object_r:hal_camera_service:s0' \
 		"$product/vendor/etc/selinux/vendor_service_contexts" ||
 		{ echo "the camera provider has no service label"; missing=1; }
-	if grep -rqs 'camss\|s5k2x5\|cci' "$product"/vendor/lib/modules/modules.load "$product"/ramdisk/lib/modules; then
+	if grep -rqs 'camss\|s5k2x5\|cci' "$product"/vendor/lib/modules/modules.load "$product"/recovery/root/lib/modules; then
 		echo "a camera module is loaded at boot"; missing=1
 	fi
+}
+# Gatekeeper and fingerprint (#130)
+check_fingerprint() {
+	# One Gatekeeper: another one, such as AOSP's APEX left over from an older
+	# build, would claim the same HAL, and then it is chance which one checks
+	# the PIN. By any name, on any partition; ours is in check_files.
+	gk=$(find "$product"/{vendor,vendor/odm,odm,system,system_ext,product}/apex -iname '*gatekeeper*' 2>/dev/null
+		grep -rls 'hardware.gatekeeper' "$product"/{vendor,odm}/etc/{vintf,init} "$product"/vendor/odm/etc/{vintf,init} |
+			grep -v '/vendor/etc/\(init\|vintf/manifest\)/android\.hardware\.gatekeeper-service\.doha\.\(rc\|xml\)$' || true)
+	[ -z "$gk" ] || { echo "a second Gatekeeper HAL in the build:"; echo "$gk"; missing=1; }
+	# Only phones with the FPC sensor may be told that they have one
+	if grep -rqs 'android.hardware.biometrics.fingerprint<' "$product"/vendor/etc/vintf ||
+		[ -e "$product/vendor/etc/permissions/android.hardware.fingerprint.xml" ]; then
+		echo "fingerprint is declared for every phone"; missing=1
+	fi
+	if grep -rqs 'fpc1020\|qseecom' "$product"/vendor/lib/modules/modules.load "$product"/recovery/root/lib/modules; then
+		echo "a fingerprint module is loaded at boot"; missing=1
+	fi
+	# Motorola's trustlets stay on the phone's own modem partition
+	ta=$(find "$product" -path "$product/obj" -prune -o \( -name 'fpctzapp*' -o -name 'cmnlib*' \) -print 2>/dev/null || true)
+	[ -z "$ta" ] || { echo "trustlets in the build:"; echo "$ta" | head -5; missing=1; }
 }
 # ADB key and test helpers: present exactly when the build is keyed
 check_keying() {
 	# adb key: present exactly when the build is keyed (build.sh sets
 	# BUILD_NUMBER=adbkey.* then)
 	# (and the rc that turns on adb root, M2 #172)
-	for key in $product/product/etc/security/adb_keys $product/product/etc/init/doha-adbroot.rc; do
+	# (and the same key and the timer in recovery, #1080)
+	for key in $product/product/etc/security/adb_keys $product/product/etc/init/doha-adbroot.rc \
+		$product/recovery/root/product/etc/security/adb_keys \
+		$product/recovery/root/system/etc/init/doha-recovery-test.rc; do
 		case ${BUILD_NUMBER:-} in
 		adbkey.*) [ -e "$key" ] || { echo "keyed build without $key"; missing=1; } ;;
 		*) [ ! -e "$key" ] || { echo "$key in a build without ADB_KEY"; missing=1; } ;;
@@ -155,7 +256,7 @@ check_keying() {
 	for f in vendor/bin/doha_timeout.sh vendor/bin/doha_return.sh vendor/bin/doha-adbwifi.sh \
 		vendor/bin/doha_slot.sh vendor/bin/doha_slot_count.sh \
 		vendor/bin/doha-usb-dmesg.sh vendor/bin/doha_usb_unbind_test.sh \
-		vendor/bin/doha_bootlog.sh vendor/etc/init/doha-test.rc; do
+		vendor/bin/doha_bootlog.sh vendor/bin/doha_stayon.sh vendor/etc/init/doha-test.rc; do
 		case ${BUILD_NUMBER:-} in
 		adbkey.*) [ -e "$product/$f" ] || { echo "keyed build without /$f"; missing=1; } ;;
 		*) [ ! -e "$product/$f" ] || { echo "/$f in a build without ADB_KEY"; missing=1; } ;;
@@ -182,6 +283,15 @@ check_selinux() {
 		esac
 	else
 		echo "could not read the permissive domains of the SELinux policy"; missing=1
+	fi
+	# Recovery has a policy of its own in the boot image (#1080), where Lineage
+	# also makes `recovery` permissive (device/lineage/sepolicy).
+	if perm=$("${SEPOLICY_ANALYZE:-out/host/linux-x86/bin/sepolicy-analyze}" "$product/recovery/root/sepolicy" permissive); then
+		for d in $perm; do
+			case $d in su|backuptool|recovery) ;; *) echo "permissive SELinux domain in recovery: $d"; missing=1 ;; esac
+		done
+	else
+		echo "could not read the permissive domains of recovery's SELinux policy"; missing=1
 	fi
 }
 # The test-build marker in vendor build.prop
@@ -224,6 +334,9 @@ check_props() {
 	# fallback, whose IWifi.start() always fails (M7c, #186).
 	grep -q 'Unable to get interface index for' "$product/vendor/lib64/libwifi-hal.so" 2>/dev/null ||
 		{ echo "libwifi-hal.so lacks the emulator legacy HAL (libwifi-hal-emu)"; missing=1; }
+	# Without it the charging picture crashes in minui (#1051)
+	grep -qx 'ro.minui.pixel_format=RGBX_8888' "$product/vendor/build.prop" ||
+		{ echo "vendor/build.prop lacks ro.minui.pixel_format=RGBX_8888"; missing=1; }
 	# Bluetooth profiles (#199): the stack starts only the profile services
 	# whose property is true, and A2DP must stay on the software path (an
 	# offload flag would make the stack ask the HAL for a session it can't
@@ -249,6 +362,11 @@ check_props() {
 		{ echo "vendor/etc/bluetooth_audio_policy_configuration_7_0.xml has no BT SCO ports"; missing=1; }
 	grep -qa '<fqname>IBluetoothAudioProviderFactory/default</fqname>' "$product/vendor/apex/com.android.hardware.audio.apex" 2>/dev/null ||
 		{ echo "the audio HAL APEX lacks the Bluetooth audio provider"; missing=1; }
+	# Stock's fingerprint, but our own device name: scripts go by it (#1093)
+	for p in ro.vendor.build.fingerprint=motorola/doha_retail/doha:10/QPIS30.28-Q3-28-26-4-1-3/f0a9a:user/release-keys \
+		ro.product.vendor.device=amogus_doha_mainline; do
+		grep -qxF "$p" "$product/vendor/build.prop" || { echo "vendor/build.prop lacks $p"; missing=1; }
+	done
 	# Mobile data stays off until someone turns it on (#229)
 	for p in ro.com.android.mobiledata ro.com.android.prov_mobiledata; do
 		grep -qx "$p=false" "$product/product/etc/build.prop" ||
@@ -304,7 +422,9 @@ check_bootimg() {
 	# pass on (the end, e.g. androidboot.super_partition, would be lost), so
 	# all of it must fit in the first field. USB audio stays off card 0 (#194).
 	# SELinux in the mode build.sh was asked for, named once (#231).
-	python3 - "$product/boot.img" "${DOHA_SELINUX:?}" "${DOHA_NO_RETURN:-}" <<'PY' || missing=1
+	# No kernel text on the display without ADB_KEY, and the full log in
+	# ramoops in every build (#1051).
+	python3 - "$product/boot.img" "${DOHA_SELINUX:?}" "${DOHA_NO_RETURN:-}" "${BUILD_NUMBER:-}" <<'PY' || missing=1
 import struct, sys
 h = open(sys.argv[1], "rb").read(1632)
 cmdline = h[64:576].rstrip(b"\0").decode()
@@ -317,6 +437,19 @@ if "snd_usb_audio.index=-2" not in cmdline:
 mode = [a for a in cmdline.split() if a.startswith("androidboot.selinux=")]
 if mode != ["androidboot.selinux=" + sys.argv[2]]:
     sys.exit(f"boot.img: {mode} on the command line, not {sys.argv[2]}")
+args = cmdline.split()
+consoles = [a for a in args if a.startswith("console=")]
+if sys.argv[4].startswith("adbkey."):
+    if "console=null" in consoles:
+        sys.exit("boot.img: console=null in a keyed build")
+elif consoles != ["console=null"] or "vt.global_cursor_default=0" not in args:
+    sys.exit("boot.img: kernel text on the display in a build without ADB_KEY")
+# Only the bootloader may ask for recovery (#1080): in the image itself, every
+# start would end there.
+if any(a.startswith("androidboot.mode=") for a in args):
+    sys.exit("boot.img: androidboot.mode on the image's own command line")
+if "ignore_loglevel" not in args:
+    sys.exit("boot.img: no ignore_loglevel, ramoops would miss debug messages")
 # The command line comes from sync, so check what really got in (#231).
 if sys.argv[2] == "enforcing" and sys.argv[3] != "1":
     args = dict(a.split("=", 1) for a in cmdline.split() if "=" in a)
@@ -328,9 +461,81 @@ print(f"boot.img command line: {len(cmdline)} of 511 bytes")
 PY
 }
 
+# Google apps (GAPPS=1, #1041): all of them in a gapps build, no trace in any
+# other. ALLOW_MISSING_DEPENDENCIES would let one drop out silently.
+check_gapps() {
+	local f files=(
+		product/apex/com.google.android.gmssystem.prodvic.apex \
+		product/priv-app/AndroidAutoStub/AndroidAutoStub.apk \
+		product/priv-app/FamilyLinkParentalControls/FamilyLinkParentalControls.apk \
+		product/priv-app/GooglePartnerSetup/GooglePartnerSetup.apk \
+		product/priv-app/GoogleRestore/GoogleRestore.apk \
+		product/priv-app/Phonesky/Phonesky.apk \
+		product/priv-app/Velvet/Velvet.apk \
+		product/priv-app/Wellbeing/Wellbeing.apk \
+		system_ext/priv-app/GoogleFeedback/GoogleFeedback.apk \
+		system_ext/priv-app/GoogleServicesFramework/GoogleServicesFramework.apk \
+		system_ext/priv-app/SetupWizard/SetupWizard.apk \
+		product/etc/permissions/privapp-permissions-mtg.xml \
+		product/etc/permissions/privapp-permissions-google-product.xml \
+		system_ext/etc/permissions/privapp-permissions-google-system_ext.xml \
+		product/etc/sysconfig/google.xml \
+		product/etc/sysconfig/allowed_apex_com.google.android.gmssystem.xml \
+		product/etc/default-permissions/default-permissions-google.xml \
+		product/overlay/GmsOverlay.apk
+	)
+	for f in "${files[@]}"; do
+		if [ "${DOHA_GAPPS:-0}" = 1 ]; then
+			[ -e "$product/$f" ] || { echo "gapps build without /$f"; missing=1; }
+		else
+			[ ! -e "$product/$f" ] || { echo "/$f in a build without GAPPS=1"; missing=1; }
+		fi
+	done
+	if [ "${DOHA_GAPPS:-0}" = 1 ]; then
+		grep -qx 'ro.vendor.doha.gapps=1' "$product/vendor/build.prop" ||
+			{ echo "gapps build without ro.vendor.doha.gapps=1"; missing=1; }
+	else
+		! grep -q 'ro.vendor.doha.gapps' "$product/vendor/build.prop" ||
+			{ echo "ro.vendor.doha.gapps in a build without GAPPS=1"; missing=1; }
+	fi
+}
+
+# ext4 images an add-on package can be written to (#1093): not deduplicated
+# (such an image can't be mounted read-write) and with room for MindTheGapps
+# 17.0.0: 725 MB in product, 31 MB in system_ext, 11 MB in system. vendor is erofs.
+check_space() {
+	python3 -I - "$product"/obj/PACKAGING/target_files_intermediates/lineage_"$DEVICE"-target_files/IMAGES "${DOHA_GAPPS:-0}" <<'PY' || missing=1
+import struct, sys
+def start(path):  # the first 4 KiB, also of an Android sparse image
+    f = open(path, "rb"); b = f.read(4096)
+    if b[:4] != b"\x3a\xff\x26\xed": return b
+    fh, ch = struct.unpack_from("<2H", b, 8)
+    kind, _, _, _ = struct.unpack_from("<2H2I", b, fh)
+    if kind != 0xCAC1: raise ValueError("doesn't start with data")
+    f.seek(fh + ch); return f.read(4096)
+bad = 0
+for name, need in ("system", 11), ("system_ext", 31), ("product", 725):
+    try:
+        b = start(f"{sys.argv[1]}/{name}.img")[1024:]
+        if b[56:58] != b"\x53\xef": raise ValueError("not ext4")
+        free, inodes, _, shift = struct.unpack_from("<4I", b, 12)
+        mb = free * (1024 << shift) // 1000000
+        print(f"{name}.img: {mb} MB and {inodes} inodes free")
+        if struct.unpack_from("<I", b, 100)[0] & 0x4000: raise ValueError("deduplicated (shared_blocks)")
+        if sys.argv[2] != "1" and (mb < need or inodes < 500): raise ValueError(f"no room for Google apps ({need} MB)")
+    except (OSError, ValueError, struct.error) as e:
+        print(f"{name}.img: {e}"); bad = 1
+sys.exit(bad)
+PY
+}
+
 doha_check_product() {
+	check_space
+	check_gapps
 	check_files
+	check_firmware
 	check_camera
+	check_fingerprint
 	check_keying
 	check_selinux
 	check_marker
@@ -356,6 +561,21 @@ fi
 set +eu
 source build/envsetup.sh
 breakfast "$DEVICE" userdebug || exit 1
+# Make leaves installed files behind when a package is dropped, and the images
+# are made from the installed tree: clean it for a gapps build and for the first
+# build after one. The mark is outside what installclean removes.
+gapps_mark=out/.doha-gapps-$DEVICE
+if [ "${DOHA_GAPPS:-0}" = 1 ] || [ -e "$gapps_mark" ]; then
+	m installclean || exit 1
+	rm -f "$gapps_mark"
+fi
+[ "${DOHA_GAPPS:-0}" != 1 ] || touch "$gapps_mark" || exit 1
+# The same for firmware, which moved out of the images (#1091): files of an older
+# build would stay, and a link isn't made where a directory is.
+rm -rf "out/target/product/$DEVICE"/{vendor,recovery/root/lib,recovery/root/first_stage_ramdisk/lib}/firmware
+# And AOSP's example power HAL (#1093): next to the real one it would be a second
+# IPower/default, started and declared from its own rc and VINTF files.
+rm -f "out/target/product/$DEVICE/vendor"/{bin/hw/android.hardware.power-service.example,etc/init/power-default.rc,etc/vintf/manifest/power-default.xml}
 m -j"$(nproc)" bootimage target-files-package || exit 1
 set -eu
 

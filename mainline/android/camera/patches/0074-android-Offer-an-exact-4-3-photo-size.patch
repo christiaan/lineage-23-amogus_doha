@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 17:30:00 +0000
+Subject: [PATCH] android: Offer an exact 4:3 photo size
+
+The software ISP needs a border for its interpolation, so the largest picture
+of a 4000x3000 sensor is 3992x3000. That isn't 4:3, and CameraX, which most
+camera apps use, counts a size as 4:3 only if it is so exactly, or if a side is
+a multiple of 16 and the other one fits. It then prefers any real 4:3 size, so
+photos were 2000x1500.
+
+Offer the largest exact 4:3 size within the full one for JPEG too: 3992x2994.
+The HAL cuts it from the full size picture, as it does for any other photo
+above half the size. The sizes for preview and video stay the same.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/android/camera_capabilities.cpp | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/src/android/camera_capabilities.cpp b/src/android/camera_capabilities.cpp
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -916,6 +916,25 @@ int CameraCapabilities::initializeStreamConfigurations()
+ 					minFrameDuration, maxFrameDuration,
+ 				});
+ 				maxJpegSize = std::max(maxJpegSize, res);
++
++				/*
++				 * The largest picture lacks the border of the
++				 * software ISP's interpolation, so it can be
++				 * just off 4:3, such as 3992x3000. Apps that
++				 * look for a 4:3 photo skip it then (CameraX
++				 * does) and take one of half the size. So offer
++				 * the largest exact 4:3 photo within it too,
++				 * with even sides. The HAL cuts it from the
++				 * full size picture, the camera needs no
++				 * configuration for it.
++				 */
++				const Size photo = res.alignedDownTo(8, 6)
++						      .boundedToAspectRatio({ 4, 3 });
++				if (res == maxRes && photo != res)
++					streamConfigurations_.push_back({
++						photo, HAL_PIXEL_FORMAT_BLOB,
++						minFrameDuration, maxFrameDuration,
++					});
+ 			}
+ 
+ 			maxFrameDuration_ = std::max(maxFrameDuration_,
+-- 
+2.51.0

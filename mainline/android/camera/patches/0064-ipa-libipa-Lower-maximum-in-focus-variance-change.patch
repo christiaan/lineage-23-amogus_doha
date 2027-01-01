@@ -1,0 +1,97 @@
+From a0fb1a28f3eca07db77390180b2269055cad4564 Mon Sep 17 00:00:00 2001
+From: Milan Zamazal <mzamazal@redhat.com>
+Date: Mon, 14 Dec 2026 17:09:29 +0100
+Subject: [PATCH] ipa: libipa: Lower maximum in-focus variance change
+
+The current kMaxChange value of 0.5 is too high for the software ISP
+autofocus variance, not starting refocus on quite big changes in the
+image.  Let's reduce it, while keeping the original value in
+AfAlgorithmIpu3.
+
+Link: https://lists.libcamera.org/pipermail/libcamera-devel/2026-December/064467.html
+Signed-off-by: Milan Zamazal <mzamazal@redhat.com>
+---
+ src/ipa/libipa/af.cpp | 24 +++++++++++++++++++-----
+ src/ipa/libipa/af.h   |  2 ++
+ 2 files changed, 21 insertions(+), 5 deletions(-)
+
+diff --git a/src/ipa/libipa/af.cpp b/src/ipa/libipa/af.cpp
+index 3a0d48b1..d0d55841 100644
+--- a/src/ipa/libipa/af.cpp
++++ b/src/ipa/libipa/af.cpp
+@@ -50,9 +50,6 @@ static constexpr uint32_t kMaxFocusSteps = 1023;
+ static constexpr uint32_t kCoarseSearchStep = 30;
+ static constexpr uint32_t kFineSearchStep = 1;
+ 
+-/* Max ratio of variance change, 0.0 < kMaxChange < 1.0 */
+-static constexpr double kMaxChange = 0.5;
+-
+ /* The numbers of frame to be ignored, before performing focus scan. */
+ static constexpr uint32_t kIgnoreFrame = 10;
+ 
+@@ -234,6 +231,18 @@ void AfAlgorithmBase::afIgnoreFrameReset()
+ 	ignoreCounter_ = kIgnoreFrame;
+ }
+ 
++/**
++ * \brief Return maximum in-focus variance relative change
++ *
++ * \return The maximum ratio of current variance difference to the maximum
++ * variance that is considered small enough to not start refocusing; must be
++ * between 0.0 and 1.0
++ */
++double AfAlgorithmBase::afOutOfFocusTolerance() const
++{
++	return 0.1;
++}
++
+ /**
+  * \brief Determine out-of-focus situation
+  * \param[in] state The autofocus state
+@@ -255,9 +264,9 @@ bool AfAlgorithmBase::afIsOutOfFocus(af::ActiveState &state)
+ 		       << " Current VCM step: "
+ 		       << state.focus
+ 		       << " Out of focus: "
+-		       << (var_ratio > kMaxChange);
++		       << (var_ratio > afOutOfFocusTolerance());
+ 
+-	if (var_ratio > kMaxChange)
++	if (var_ratio > afOutOfFocusTolerance())
+ 		return true;
+ 	else
+ 		return false;
+@@ -453,6 +462,11 @@ void AfAlgorithmIpu3::afCoarseScan(af::ActiveState &state)
+ 	}
+ }
+ 
++double AfAlgorithmIpu3::afOutOfFocusTolerance() const
++{
++	return 0.5;
++}
++
+ } /* namespace ipa */
+ 
+ } /* namespace libcamera */
+diff --git a/src/ipa/libipa/af.h b/src/ipa/libipa/af.h
+index d4c440b6..e3f41684 100644
+--- a/src/ipa/libipa/af.h
++++ b/src/ipa/libipa/af.h
+@@ -53,6 +53,7 @@ protected:
+ 	bool afNeedIgnoreFrame();
+ 	void afIgnoreFrameReset();
+ 
++	virtual double afOutOfFocusTolerance() const;
+ 	bool afIsOutOfFocus(af::ActiveState &af);
+ 
+ 	uint32_t focus_;
+@@ -70,6 +71,7 @@ class AfAlgorithmIpu3 : public AfAlgorithmBase
+ {
+ 	void afCoarseScan(af::ActiveState &af) override;
+ 	bool afScan(af::ActiveState &af, int min_step) override;
++	double afOutOfFocusTolerance() const override;
+ };
+ 
+ class AfAlgorithm : public AfAlgorithmBase
+-- 
+2.53.0
+

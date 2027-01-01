@@ -15,6 +15,18 @@
  * as the class needs a device). -q looks it up as libcamera did before patch
  * 0045, by the number of the request instead of the sensor's frame.
  *
+ * -f is the longest frame that the app allows, as the HAL asks for it; -o writes
+ * the last picture. -D covers the lens for that many frames in the middle, and
+ * "uncovered" is the time from then on until the brightness stays near the last.
+ * -F makes the scene 8 times brighter for that many frames instead; "flash" is
+ * the lowest exposure after it, in percent of the one before.
+ *
+ * -y makes NV12, as the HAL uses, where the colour matrix comes after the gamma
+ * and works on blocks; without it RGB, with the matrix before the gamma. -H is
+ * the half size that the preview gets. -g is a scene of grey steps down to
+ * black. With -y it prints what is left of the grey: "step" is the mean colour of
+ * each step, "shadows" the largest distance from grey in U and V of those with a luma below 30.
+ *
  * "cast" is the distance in Lab a, b between the mean of a frame and that of
  * the last frame. 5 is a small difference, 20 is an obvious tint.
  */
@@ -62,6 +74,10 @@ namespace {
 constexpr unsigned int kWidth = 1000, kHeight = 748;
 constexpr unsigned int kStride = kWidth * 5 / 4;
 constexpr double kBlack = 64;
+
+/* The first frame with a covered lens, and the time of a line in seconds */
+constexpr unsigned int kCovered = 60;
+constexpr double kLine = 5024 / 482e6;
 
 /* The control values are lines and 1/32 of a gain */
 struct SensorState {
@@ -162,6 +178,71 @@ std::vector<float> chart()
 	return scene;
 }
 
+/* Steps of grey from black to light, in the same light as the chart */
+constexpr double kSteps[12] = { 0, 0.005, 0.01, 0.02, 0.03, 0.05, 0.08, 0.12, 0.2, 0.3, 0.5, 0.8 };
+
+std::vector<float> greySteps()
+{
+	std::vector<float> scene(kWidth * kHeight);
+	for (unsigned int y = 0; y < kHeight; y++) {
+		for (unsigned int x = 0; x < kWidth; x++) {
+			const double gain = (y & 1) ? ((x & 1) ? 1.0 : 2.51)
+						    : ((x & 1) ? 1.26 : 1.0);
+			scene[y * kWidth + x] =
+				1000 / gain * kSteps[y * 3 / kHeight * 4 + x * 4 / kWidth];
+		}
+	}
+
+	return scene;
+}
+
+/* NV12 or NV21 in full range to the R, G, B, X that the rest here takes */
+void toRgb(const uint8_t *data, unsigned int stride, const Size &size, std::vector<uint8_t> *rgb)
+{
+	const uint8_t *uv = data + static_cast<size_t>(stride) * size.height;
+
+	rgb->resize(static_cast<size_t>(size.width) * size.height * 4);
+	for (unsigned int y = 0; y < size.height; y++) {
+		for (unsigned int x = 0; x < size.width; x++) {
+			const uint8_t *c = uv + y / 2 * stride + x / 2 * 2;
+			const double l = data[y * stride + x], u = c[0] - 128.0, v = c[1] - 128.0;
+			uint8_t *p = &(*rgb)[(static_cast<size_t>(y) * size.width + x) * 4];
+			p[0] = std::clamp(std::lround(l + 1.402 * v), 0L, 255L);
+			p[1] = std::clamp(std::lround(l - 0.344 * u - 0.714 * v), 0L, 255L);
+			p[2] = std::clamp(std::lround(l + 1.772 * u), 0L, 255L);
+		}
+	}
+}
+
+/* The mean of each grey step, away from its edges, and the largest cast */
+void printSteps(const uint8_t *data, unsigned int stride, const Size &size)
+{
+	const uint8_t *uv = data + static_cast<size_t>(stride) * size.height;
+	double worst = 0;
+
+	for (unsigned int step = 0; step < 12; step++) {
+		const unsigned int w = size.width / 4, h = size.height / 3;
+		const unsigned int x0 = step % 4 * w, y0 = step / 4 * h;
+		double l = 0, u = 0, v = 0;
+		unsigned int n = 0;
+		for (unsigned int y = (y0 + h / 10) & ~1; y < y0 + h * 9 / 10; y += 2) {
+			for (unsigned int x = (x0 + w / 10) & ~1; x < x0 + w * 9 / 10; x += 2, n++) {
+				l += (data[y * stride + x] + data[y * stride + x + 1] +
+				      data[(y + 1) * stride + x] + data[(y + 1) * stride + x + 1]) / 4.0;
+				u += uv[y / 2 * stride + x] - 128.0;
+				v += uv[y / 2 * stride + x + 1] - 128.0;
+			}
+		}
+		l /= n, u /= n, v /= n;
+		printf("step %.3f: %.1f %.1f %.1f, U %.1f V %.1f\n", kSteps[step],
+		       l + 1.402 * v, l - 0.344 * u - 0.714 * v, l + 1.772 * u, u, v);
+		/* Brighter is no shadow; there U is up to 4 below grey */
+		if (l < 30)
+			worst = std::max(worst, std::hypot(u, v));
+	}
+	printf("shadows: %.1f\n", worst);
+}
+
 /* Every 4th 2x2 block of the last frame in the file */
 std::vector<float> recording(const std::string &name)
 {
@@ -225,15 +306,17 @@ void measure(const uint8_t *data, unsigned int stride, const Size &size, Row *ro
 
 int main(int argc, char **argv)
 {
-	std::string input, module, tuning;
+	std::string input, module, tuning, picture;
 	unsigned int frames = 120, latency = 2;
 	double light = 1, redLight = 1, blueLight = 1;
 	double period = 0;
+	int64_t longest = 0;
+	unsigned int covered = 0, flash = 0;
 	unsigned int depth = 4;
-	bool verbose = false, byRequest = false;
+	bool verbose = false, byRequest = false, nv12 = false, half = false, grey = false;
 	int c;
 
-	while ((c = getopt(argc, argv, "i:I:T:n:l:L:R:B:p:d:qv")) != -1) {
+	while ((c = getopt(argc, argv, "i:I:T:n:l:L:R:B:p:d:f:o:D:F:qvyHg")) != -1) {
 		switch (c) {
 		case 'i': input = optarg; break;
 		case 'I': module = optarg; break;
@@ -245,21 +328,35 @@ int main(int argc, char **argv)
 		case 'B': blueLight = atof(optarg); break;
 		case 'p': period = std::max(1.0, atof(optarg)); break;
 		case 'd': depth = std::max(1, atoi(optarg)); break;
+		case 'f': longest = std::max(33333, atoi(optarg)); break;
+		case 'o': picture = optarg; break;
+		case 'D': covered = std::max(0, atoi(optarg)); break;
+		case 'F': flash = std::max(0, atoi(optarg)); break;
 		case 'q': byRequest = true; break;
 		case 'v': verbose = true; break;
+		case 'y': nv12 = true; break;
+		case 'H': nv12 = half = true; break;
+		case 'g': grey = true; break;
 		default:
 			std::cerr << "Usage: colour-start -I ipa_softisp.so -T tuning.yaml\n"
 				     "  -i frames.raw  a recording instead of the chart\n"
 				     "  -n frames -l   latency of the parameters in frames\n"
 				     "  -L -R -B       factors for the light, its red and its blue\n"
 				     "  -p -d          sensor frames per picture, requests in flight\n"
+				     "  -f             longest frame in us\n"
+				     "  -o file.ppm    the last picture\n"
+				     "  -D             frames with the lens covered, after 60\n"
+				     "  -F             frames of a bright flash, after 60\n"
 				     "  -q             exposure by request number, as before 0045\n"
+				     "  -y -H          NV12 as in the HAL, and at half the size\n"
+				     "  -g             steps of grey instead of the chart\n"
 				     "  -v             print the frames where something changes\n";
 			return 2;
 		}
 	}
 
-	std::vector<float> scene = input.empty() ? chart() : recording(input);
+	std::vector<float> scene = !input.empty() ? recording(input) :
+				   grey ? greySteps() : chart();
 	if (scene.empty()) {
 		std::cerr << "no complete frame in " << input << "\n";
 		return 2;
@@ -327,8 +424,8 @@ int main(int argc, char **argv)
 	bool ccm, lsc;
 	if (!params ||
 	    ipa->init(IPASettings{ tuning, info.model }, debayer->getStatsFD(),
-		      params.fd(), info, sensorControls, &ipaControls, &ccm, &lsc) ||
-	    ipa->configure(ipa::softisp::IPAConfigInfo{ info, sensorControls },
+		      params.fd(), info, sensorControls, {}, &ipaControls, &ccm, &lsc) ||
+	    ipa->configure(ipa::softisp::IPAConfigInfo{ info, sensorControls, ControlInfoMap{} },
 			   &ipaControls)) {
 		std::cerr << "the IPA doesn't start\n";
 		return 2;
@@ -340,7 +437,7 @@ int main(int argc, char **argv)
 	in.stride = kStride;
 	in.frameSize = kStride * kHeight;
 	in.bufferCount = 1;
-	out.pixelFormat = formats::ABGR8888;
+	out.pixelFormat = nv12 ? formats::NV12 : formats::ABGR8888;
 	out.size = debayer->sizes(in.pixelFormat, in.size).max;
 	std::tie(out.stride, out.frameSize) =
 		debayer->strideAndFrameSize(out.pixelFormat, out.size);
@@ -350,6 +447,7 @@ int main(int argc, char **argv)
 		return 2;
 	}
 	auto input_ = makeBuffer(in.frameSize), output = makeBuffer(out.frameSize);
+	output->_d()->setHalfSize(half);
 
 	/* What the sensor uses, from the frame in the key on */
 	std::map<unsigned int, SensorState> sensor{ { 0, { 1000, 32 } } };
@@ -365,9 +463,9 @@ int main(int argc, char **argv)
 		ControlList used(sensorControls);
 		used.set(V4L2_CID_EXPOSURE, s.exposure);
 		used.set(V4L2_CID_ANALOGUE_GAIN, s.gain);
-		ipa->processStats(f, id, used);
+		ipa->processStats(f, id, used, {});
 	});
-	ipa->setSensorControls.connect(ipa.get(), [&](const ControlList &ctrls) {
+	ipa->setSensorControls.connect(ipa.get(), [&](const ControlList &ctrls, const ControlList &) {
 		const SensorState s = {
 			ctrls.get(V4L2_CID_EXPOSURE).get<int32_t>(),
 			ctrls.get(V4L2_CID_ANALOGUE_GAIN).get<int32_t>(),
@@ -382,10 +480,13 @@ int main(int argc, char **argv)
 	debayer->start();
 
 	/* Parameters are computed some frames before they are used */
-	const ControlList none(controls::controls);
+	ControlList request(controls::controls);
+	if (longest)
+		request.set(controls::FrameDurationLimits,
+			    std::array<int64_t, 2>{ 33333, longest });
 	std::deque<DebayerParams> queue;
 	auto compute = [&](unsigned int f) {
-		ipa->queueRequest(f, none);
+		ipa->queueRequest(f, request);
 		ipa->computeParams(f);
 		queue.push_back(*params);
 	};
@@ -422,6 +523,7 @@ int main(int argc, char **argv)
 	};
 
 	std::vector<Row> rows;
+	std::vector<uint8_t> rgb;
 	std::mt19937 random(1);
 	std::normal_distribution<float> normal;
 	for (frame = 0; frame < frames; frame++) {
@@ -429,14 +531,20 @@ int main(int argc, char **argv)
 			nextPicture();
 		const SensorState s = stateOf(period ? sensorFrame : frame);
 		const double gain = s.gain / 32.0;
-		const double scale = s.exposure * gain / (3100 * 8);
+		const bool dark = frame >= kCovered && frame < kCovered + covered;
+		const bool flashed = frame >= kCovered && frame < kCovered + flash;
+		const double scale = dark ? 0 : s.exposure * gain / (3100 * 8) * (flashed ? 8 : 1);
 		{
 			MappedFrameBuffer map(input_.get(), MappedFrameBuffer::MapFlag::Write);
 			uint8_t *data = map.planes()[0].data();
 			for (unsigned int i = 0; i < scene.size(); i++) {
-				/* Read noise, and shot noise of 6 electrons a level */
+				/*
+				 * Read noise, and shot noise of 6 electrons a
+				 * level: as in recordings with gain 1 and 8
+				 */
 				double v = scene[i] * scale;
-				v += normal(random) * std::sqrt(0.6 + std::max(v, 0.0) * gain / 6);
+				v += normal(random) * std::sqrt(0.35 + 0.04 * gain * gain +
+								std::max(v, 0.0) * gain / 6);
 				const int q = std::clamp<int>(std::lround(v + kBlack), 0, 1023);
 				uint8_t *group = data + i / 4 * 5;
 				if (i % 4 == 0)
@@ -457,7 +565,29 @@ int main(int argc, char **argv)
 		row.red = p.gains.r();
 		row.blue = p.gains.b();
 		MappedFrameBuffer map(output.get(), MappedFrameBuffer::MapFlag::Read);
-		measure(map.planes()[0].data(), out.stride, out.size, &row);
+		const uint8_t *data = map.planes()[0].data();
+		unsigned int stride = out.stride;
+		Size size = out.size;
+		if (nv12) {
+			if (half) {
+				size = output->_d()->contentSize();
+				stride = std::get<0>(debayer->strideAndFrameSize(out.pixelFormat, size));
+			}
+			if (grey && frame + 1 == frames)
+				printSteps(data, stride, size);
+			toRgb(data, stride, size, &rgb);
+			data = rgb.data();
+			stride = size.width * 4;
+		}
+		measure(data, stride, size, &row);
+		if (frame + 1 == frames && !picture.empty()) {
+			std::ofstream file(picture, std::ios::binary);
+			file << "P6 " << size.width << " " << size.height << " 255\n";
+			for (unsigned int y = 0; y < size.height; y++)
+				for (unsigned int x = 0; x < size.width; x++)
+					file.write(reinterpret_cast<const char *>(
+							   data + y * stride + x * 4), 3);
+		}
 		rows.push_back(row);
 	}
 
@@ -467,7 +597,7 @@ int main(int argc, char **argv)
 	if (verbose)
 		printf("frame lines  gain | red  blue | mean picture | cast\n");
 	const Row &last = rows.back();
-	double worst = 0;
+	double worst = 0, time = 0, recovered = 0;
 	unsigned int settled = 0, steady = 0;
 	for (unsigned int f = 0; f < rows.size(); f++) {
 		const Row &r = rows[f];
@@ -476,6 +606,11 @@ int main(int argc, char **argv)
 		worst = std::max(worst, cast);
 		if (cast > 5)
 			settled = f + 1;
+		if (f >= kCovered + covered) {
+			time += std::max(1 / 30.0, (r.sensor.exposure + 8) * kLine);
+			if (std::abs(r.g - last.g) > 25)
+				recovered = time;
+		}
 		if (std::abs(r.g - last.g) > 10)
 			steady = f + 1;
 		if (verbose && (!f || r.red != before.red || r.blue != before.blue ||
@@ -484,6 +619,19 @@ int main(int argc, char **argv)
 			printf("%5u %5d %5.2f | %.2f %.2f |  %3.0f %3.0f %3.0f | %4.1f\n",
 			       f, r.sensor.exposure, r.sensor.gain / 32.0, r.red,
 			       r.blue, r.r, r.g, r.b, cast);
+	}
+	printf("last: %d lines, gain %.2f, mean %.0f %.0f %.0f\n", last.sensor.exposure,
+	       last.sensor.gain / 32.0, last.r, last.g, last.b);
+	if (covered)
+		printf("uncovered: normal after %.1f s\n", recovered);
+	if (flash) {
+		auto exposed = [&](unsigned int f) {
+			return rows[f].sensor.exposure * (rows[f].sensor.gain / 32.0);
+		};
+		double lowest = exposed(kCovered);
+		for (unsigned int f = kCovered; f < rows.size(); f++)
+			lowest = std::min(lowest, exposed(f));
+		printf("flash: down to %.0f %%\n", 100 * lowest / exposed(kCovered));
 	}
 	printf("worst %.1f settled %u gains %.2f %.2f brightness steady %u\n",
 	       worst, settled, last.red, last.blue, steady);

@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 14:27:02 +0000
+Subject: [PATCH] power: supply: qcom_pmi632_charger: correct the level by one
+ point a minute
+
+At rest on battery and at Full the coulomb count is pulled to the level of
+the open-circuit voltage, by an eighth of the difference every 10 s, and a
+new S3 good OCV replaced it at once. On a worn cell the count can be more
+than 20 points off at the end of a charge, and then this shows as a jump:
+the log of 2026-12-29 (doha_android#302) has 74 -> 81 -> 84 -> 85 % in
+three minutes while the status was Full.
+
+Limit both corrections to one point per minute, counting the time in
+suspend, so a phone that slept for 10 minutes may still move 10 points. The
+end point is the same. The S3 good OCV uses the field that already moves the
+count to a level saved before a reboot, so that one now also takes a minute
+per point instead of 10 s; it is at most 10 points.
+
+Not so slowly down to 15 % or less: there it goes ten times as fast, or a
+phone that shows 20 % with 3 % left would switch off while it still shows
+10 %. The 0 % rule doesn't change: it looks at the voltage, not at the
+count.
+
+At Full QG goes to sleep (S3) and gives no current. After 30 minutes the
+count then stopped, and the level jumped to the one for the voltage; before
+that it moved at most 5 points. S3 is normal at Full, so there the count
+goes on, without that limit. Neither was seen in the logs.
+
+Tested on the host only (mainline/tests/pmi632-learn-test.sh in
+doha_android), not on the phone.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/power/supply/qcom_pmi632_charger.c | 79 ++++++++++++++++------
+ 1 file changed, 57 insertions(+), 22 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_pmi632_charger.c b/drivers/power/supply/qcom_pmi632_charger.c
+index fe9091626..6630eb8a9 100644
+--- a/drivers/power/supply/qcom_pmi632_charger.c
++++ b/drivers/power/supply/qcom_pmi632_charger.c
+@@ -517,7 +517,13 @@ static_assert(ARRAY_SIZE(pmi632_ocv_scud) == ARRAY_SIZE(pmi632_ocv_pct));
+  * (S3 good OCVs on the cable read 4.226-4.232 V then, the same as VBAT).
+  * Not while charging (CV taper) or paused after a charge (Not charging,
+  * the charger may still hold VBAT above the OCV). A new S3 good OCV
+- * (taken by QG after deep sleep) resets the count to it.
++ * (taken by QG after deep sleep) moves the count to it.
++ * Both move it by at most one point per CC_STEP_MS, so that a large
++ * correction (up to 25 points after the first charge of a worn cell, #302)
++ * doesn't show as a jump: until 2026-12-30 the level went from 74 to 85 %
++ * within 3 min at Full. Except down to CC_LOW_PCT or less, that goes
++ * CC_LOW_FASTER times as fast: a level that is too high there ends in a
++ * phone that switches off without a warning.
+  * Full does not mean 100 %: charging stops at a 4.2 V float, but the
+  * table and BAT_DESIGN_UAH are for the cell's 4.4 V profile, so a
+  * finished charge reads about 87 %, the same scale as LineageOS (#302).
+@@ -532,6 +538,9 @@ static_assert(ARRAY_SIZE(pmi632_ocv_scud) == ARRAY_SIZE(pmi632_ocv_pct));
+ #define CC_REST_UA		20000
+ #define CC_REST_POLLS		30
+ #define CC_REST_DIV		8
++#define CC_STEP_MS		60000
++#define CC_LOW_PCT		15
++#define CC_LOW_FASTER		10
+ /*
+  * Resume re-anchor (#302). On battery QG takes no S3 good OCV: the sleep
+  * current with Wi-Fi, Bluetooth and the 60 s wakes (about 40 mA) stays
+@@ -598,6 +607,10 @@ MODULE_PARM_DESC(ocv_r_mohm,
+  * hold and doesn't break the run of valid polls.
+  * While charging there is no hold at all: S3 needs a quiet battery, so
+  * frozen samples while charging are a fault and the count stops at once.
++ * At Full S3 is the normal state, for as long as the cable stays in, and
++ * VBAT is the OCV: a hold there has no end and no drift limit. Both start
++ * when Full ends. (A stop would show the VBAT level at once: 64 -> 86 % on a
++ * worn cell.)
+  */
+ #define CC_HOLD_MAX_MS		(30 * 60 * 1000)
+ #define CC_HOLD_MAX_DRIFT	5
+@@ -629,8 +642,8 @@ MODULE_PARM_DESC(ocv_r_mohm,
+  * qcom,ignore-shutdown-soc-secs, with no level check), and only if the
+  * saved level's OCV is within CC_SAVED_TOL_UV and CC_SAVED_TOL_PCT of what
+  * the start took (p302z: 69 mV, 6 points). The count then moves to it by
+- * at most one point (CC_SAVED_STEP_NAH) per poll, from the start value, so
+- * charge counted since the start stays counted. Charged while off: the
++ * at most one point per CC_STEP_MS, from the start value, so charge
++ * counted since the start stays counted. Charged while off: the
+  * saved level is low, which errs on the safe side and the window bounds.
+  *
+  * Until the first start (about a minute after boot) the waiting level is
+@@ -645,7 +658,6 @@ MODULE_PARM_DESC(ocv_r_mohm,
+ #define CC_SAVED_MAX_AGE_S	1800
+ #define CC_SAVED_TOL_UV		120000
+ #define CC_SAVED_TOL_PCT	10
+-#define CC_SAVED_STEP_NAH	(BAT_DESIGN_NAH / 100)
+ 
+ /*
+  * The PMI632's own PON block, read once at probe for the log only: whether
+@@ -797,7 +809,7 @@ struct pmi632_chg {
+ 	time64_t cc_saved_at;	/* ktime_get_boottime_seconds() when written */
+ 	bool cc_saved_shown;	/* the last capacity read reported it */
+ 	bool cc_saved_taken;	/* cc_saved was written this boot (once only) */
+-	s64 cc_adj_nah;		/* taken saved level still to move, see CC_SAVED_STEP_NAH */
++	s64 cc_adj_nah;		/* saved level or S3 OCV still to move to, see CC_STEP_MS */
+ 	char reason[96];	/* why paused or switched off */
+ };
+ 
+@@ -2178,7 +2190,7 @@ static void pmi632_cc_saved_check(struct pmi632_chg *chg)
+ 	dev_info(chg->dev, "coulomb counter: saved level %d %% (%d s old) taken: start %d %% at %d uV, saved level's OCV %d uV from it, %s\n",
+ 		 pct, chg->cc_saved_age, chg->cc_start_pct, chg->cc_start_uv,
+ 		 duv, shown ? "already shown, applied at once" :
+-		 "moving at most 1 point per poll");
++		 "moving at most 1 point per minute");
+ }
+ 
+ /*
+@@ -2286,13 +2298,26 @@ static void pmi632_cc_resume_anchor(struct pmi632_chg *chg, int avg_uv, int ua)
+ 	if (!pmi632_uv_plausible(ocv))
+ 		return;
+ 	pct = pmi632_capacity(chg, ocv);
+-	chg->cc_nah += div_s64(pmi632_cc_nah(pct) - chg->cc_nah, CC_REST_DIV);
++	/* what cc_adj_nah still moves is on its way already */
++	chg->cc_nah += div_s64(pmi632_cc_nah(pct) - chg->cc_nah - chg->cc_adj_nah,
++			       CC_REST_DIV);
+ 	chg->cc_nah = clamp_t(s64, chg->cc_nah, 0, BAT_DESIGN_NAH);
+ 	dev_info(chg->dev, "coulomb counter: resume OCV %d uV = %d %% (S2 avg %d uV at %d uA, %lld s asleep), %d %% -> %d %%\n",
+ 		 ocv, pct, avg_uv, ua, div_s64(asleep, MSEC_PER_SEC), old,
+ 		 pmi632_cc_pct(chg));
+ }
+ 
++/*
++ * Under lock: how much of a correction to do in a poll in which "step" is
++ * one point per CC_STEP_MS. whole: what the correction comes to in the end.
++ */
++static s64 pmi632_cc_limit(struct pmi632_chg *chg, s64 move, s64 whole, s64 step)
++{
++	if (whole < 0 && chg->cc_nah + whole <= pmi632_cc_nah(CC_LOW_PCT))
++		step *= CC_LOW_FASTER;
++	return clamp_t(s64, move, -step, step);
++}
++
+ /*
+  * One poll of the coulomb counter (see CC_PERIOD). Reads QG and ADC5 only.
+  *
+@@ -2313,7 +2338,7 @@ static void pmi632_cc_resume_anchor(struct pmi632_chg *chg, int avg_uv, int ua)
+ static void pmi632_cc_update(struct pmi632_chg *chg)
+ {
+ 	s64 now = ktime_get_ns(), bt = ktime_get_boottime_ns(), dt_ms, slept_ms;
+-	s64 target, slept = 0;
++	s64 target, step, slept = 0;
+ 	int ua, last_ua, avg_uv = 0, raw, uv, ret, status;
+ 
+ 	if (!chg->qg_na_per_lsb)
+@@ -2393,6 +2418,11 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 		goto stamp;
+ 	}
+ 
++	/* the most the level is corrected in this poll, see CC_STEP_MS */
++	step = div_s64(BAT_DESIGN_NAH / 100 *
++		       clamp_t(s64, dt_ms + slept_ms, 0, 100 * CC_STEP_MS),
++		       CC_STEP_MS);
++
+ 	/* see CC_HOLD_MAX_MS */
+ 	if (ret && status == POWER_SUPPLY_STATUS_CHARGING) {
+ 		pmi632_cc_stop(chg, "no QG current while charging");
+@@ -2405,7 +2435,11 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 					 ret);
+ 			chg->cc_hold = true;
+ 			chg->cc_hold_ns = now;
+-			chg->cc_hold_nah = chg->cc_nah;
++			chg->cc_hold_nah = chg->cc_nah + chg->cc_adj_nah;
++		} else if (status == POWER_SUPPLY_STATUS_FULL) {
++			/* the limits count from the end of Full */
++			chg->cc_hold_ns = now;
++			chg->cc_hold_nah = chg->cc_nah + chg->cc_adj_nah;
+ 		} else if (now - chg->cc_hold_ns >=
+ 			   (s64)CC_HOLD_MAX_MS * NSEC_PER_MSEC) {
+ 			pmi632_cc_stop(chg, "no QG current for 30 min awake");
+@@ -2428,13 +2462,13 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 		slept = chg->cc_sleep_ms;
+ 		chg->cc_sleep_ms = 0;
+ 	}
+-	/* a taken saved level, at most one point per poll */
++	/* towards a taken saved level or an S3 OCV */
+ 	if (chg->cc_adj_nah) {
+-		s64 step = clamp_t(s64, chg->cc_adj_nah, -CC_SAVED_STEP_NAH,
+-				   CC_SAVED_STEP_NAH);
++		s64 move = pmi632_cc_limit(chg, chg->cc_adj_nah,
++					   chg->cc_adj_nah, step);
+ 
+-		chg->cc_nah += step;
+-		chg->cc_adj_nah -= step;
++		chg->cc_nah += move;
++		chg->cc_adj_nah -= move;
+ 	}
+ 	chg->cc_nah = clamp_t(s64, chg->cc_nah, 0, BAT_DESIGN_NAH);
+ 
+@@ -2450,15 +2484,14 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 			   pmi632_uv_plausible(pmi632_qg_uv(raw))) {
+ 			int pct = pmi632_capacity(chg, pmi632_qg_uv(raw));
+ 
+-			dev_info(chg->dev, "coulomb counter: S3 good OCV %d uV, %d %% -> %d %%\n",
++			dev_info(chg->dev, "coulomb counter: S3 good OCV %d uV, %d %% -> %d %%, at most 1 point per minute\n",
+ 				 pmi632_qg_uv(raw), pmi632_cc_pct(chg), pct);
+-			chg->cc_nah = pmi632_cc_nah(pct);
++			/* a rested OCV beats a saved level: replaces its move */
++			chg->cc_adj_nah = pmi632_cc_nah(pct) - chg->cc_nah;
+ 			chg->cc_s3_raw = raw;
+-			chg->cc_hold_nah = chg->cc_nah;
++			chg->cc_hold_nah = pmi632_cc_nah(pct);
+ 			chg->cc_anchor_ns = ktime_get_boottime_ns();
+-			/* a rested OCV beats a saved level */
+ 			chg->cc_first = false;
+-			chg->cc_adj_nah = 0;
+ 		}
+ 	}
+ 
+@@ -2474,14 +2507,16 @@ static void pmi632_cc_update(struct pmi632_chg *chg)
+ 	} else {
+ 		chg->cc_rest = 0;
+ 	}
+-	if (chg->cc_rest >= CC_REST_POLLS &&
++	if (chg->cc_rest >= CC_REST_POLLS && !chg->cc_adj_nah &&
+ 	    !pmi632_iio(chg->vbat, &uv) && pmi632_uv_plausible(uv)) {
+ 		target = pmi632_cc_nah(pmi632_capacity(chg, uv));
+-		if (chg->cc_hold)
++		if (chg->cc_hold && status != POWER_SUPPLY_STATUS_FULL)
+ 			target = clamp_t(s64, target,
+ 					 chg->cc_hold_nah - pmi632_cc_nah(CC_HOLD_MAX_DRIFT),
+ 					 chg->cc_hold_nah + pmi632_cc_nah(CC_HOLD_MAX_DRIFT));
+-		chg->cc_nah += div_s64(target - chg->cc_nah, CC_REST_DIV);
++		chg->cc_nah += pmi632_cc_limit(chg,
++			div_s64(target - chg->cc_nah, CC_REST_DIV),
++			target - chg->cc_nah, step);
+ 	}
+ 
+ 	/* see CC_RESUME_REST_UA */
+-- 
+2.53.0
+

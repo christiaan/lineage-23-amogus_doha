@@ -1,0 +1,22 @@
+// doha on a mainline kernel (doha_android#240): selects a carrier MBN with
+// IMS on when the modem falls back to EMEA_APAC_SUPER.
+// device/motorola/amogus_doha is in the same tree and has a module mbn_fallback,
+// so this one needs a name of its own.
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_binary {
+    name: "doha_mbn_fallback",
+    vendor: true,
+    srcs: ["mbn_fallback.c"],
+    shared_libs: [
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    init_rc: ["doha_mbn_fallback.rc"],
+}

@@ -19,15 +19,29 @@ a 1920-pixel RAW10 line every 2512 clocks needs 921 Mbit/s per lane,
 under the 1200 Mbit/s of the link. The vblank minimum is the stock frame
 length's, as for the first mode, so 60 fps is the most.
 
-Public copy: this patch's change to s5kgm1-regs.h is left out, because
-that header is not published. It renames the header's S5KGM1_HTS and
-S5KGM1_VTS to S5KGM1_4000X3000_HTS and S5KGM1_4000X3000_VTS.
-
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
+ drivers/media/i2c/s5kgm1-regs.h |   6 +-
  drivers/media/i2c/s5kgm1.c      | 196 ++++++++++++++++++++++++++------
- 1 file changed, 162 insertions(+), 34 deletions(-)
+ 2 files changed, 165 insertions(+), 37 deletions(-)
 
+diff --git a/drivers/media/i2c/s5kgm1-regs.h b/drivers/media/i2c/s5kgm1-regs.h
+index 4a5e7cbb7..45c372244 100644
+--- a/drivers/media/i2c/s5kgm1-regs.h
++++ b/drivers/media/i2c/s5kgm1-regs.h
+@@ -19,9 +19,9 @@
+ /* Not a register: wait for val microseconds */
+ #define S5KGM1_DELAY_US		0xffff
+ 
+-/* Timing of the 4000x3000 mode, as in its table below */
+-#define S5KGM1_HTS		5024
+-#define S5KGM1_VTS		3196
++/* Line and frame length of each mode, as in its table below */
++#define S5KGM1_4000X3000_HTS	5024
++#define S5KGM1_4000X3000_VTS	3196
+ #define S5KGM1_1920X1080_HTS	2512
+ #define S5KGM1_1920X1080_VTS	3194
+ 
 diff --git a/drivers/media/i2c/s5kgm1.c b/drivers/media/i2c/s5kgm1.c
 index e474f4c2d..8ac42d6ab 100644
 --- a/drivers/media/i2c/s5kgm1.c

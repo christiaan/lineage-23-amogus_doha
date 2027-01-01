@@ -32,7 +32,15 @@ persist.vendor.doha.camera    u:object_r:vendor_doha_camera_switch_prop:s0 exact
 persist.vendor.doha.camera.gpu_isp    u:object_r:vendor_doha_camera_switch_prop:s0 exact string
 persist.vendor.doha.camera.gpu_isp_fast    u:object_r:vendor_doha_camera_switch_prop:s0 exact string
 persist.vendor.doha.camera.rear    u:object_r:vendor_doha_camera_switch_prop:s0 exact string
+persist.vendor.doha.camera.lens    u:object_r:vendor_doha_camera_switch_prop:s0 exact string
 persist.vendor.doha.camera.ccm    u:object_r:vendor_doha_camera_switch_prop:s0 exact string
 persist.vendor.doha.deepsleep    u:object_r:vendor_doha_deepsleep_prop:s0 exact string
 vendor.doha.camera.hal_restarted    u:object_r:vendor_doha_camera_prop:s0 exact string
 vendor.doha.camera.state    u:object_r:vendor_doha_camera_prop:s0 exact string
+persist.vendor.doha.mbn_fallback    u:object_r:vendor_mbn_fallback_switch_prop:s0 exact string
+vendor.doha.mbn_fallback    u:object_r:vendor_mbn_fallback_prop:s0 exact string
+# Fingerprint (#130): doha-fingerprint's and tz-listenerd's reports
+vendor.doha.fp.             u:object_r:vendor_doha_fp_prop:s0
+vendor.doha.tz.             u:object_r:vendor_doha_tz_prop:s0
+# Power HAL (#1093)
+vendor.powerhal.            u:object_r:vendor_power_prop:s0

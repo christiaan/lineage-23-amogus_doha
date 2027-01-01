@@ -10,6 +10,13 @@ genfscon sysfs /devices/platform/soc@0/5e00000.display-subsystem/5e94000.dsi/5e9
 genfscon sysfs /devices/platform/soc@0/5900000.gpu/uevent u:object_r:sysfs_gpu:s0
 genfscon sysfs /devices/platform/soc@0/5e00000.display-subsystem/5e01000.display-controller/uevent u:object_r:sysfs_gpu:s0
 
+# The GPU's clock limits and how long it stays on after the last job (#1093),
+# written by the power HAL. Files only: every process that draws goes through
+# the directories above them.
+genfscon sysfs /devices/platform/soc@0/5900000.gpu/devfreq/5900000.gpu/max_freq u:object_r:sysfs_doha_gpu_perf:s0
+genfscon sysfs /devices/platform/soc@0/5900000.gpu/devfreq/5900000.gpu/min_freq u:object_r:sysfs_doha_gpu_perf:s0
+genfscon sysfs /devices/platform/soc@0/5900000.gpu/power/autosuspend_delay_ms u:object_r:sysfs_doha_gpu_perf:s0
+
 # Remote processors: modem, ADSP, CDSP. The ADSP has its own type: the scripts
 # that start it must not reach the modem's state file.
 genfscon sysfs /class/remoteproc u:object_r:sysfs_remoteproc:s0
@@ -46,14 +53,17 @@ genfscon sysfs /devices/platform/soc@0/4ef8800.usb/4e00000.usb/udc u:object_r:sy
 
 # Charger and battery (#302), read by the health HAL
 genfscon sysfs /devices/platform/soc@0/1c40000.spmi/spmi-0/0-02/1c40000.spmi:pmic@2:charger@1000/power_supply u:object_r:sysfs_batteryinfo:s0
-# The level saved across a reboot (#302), only for doha_battery
+# The level and the learned capacity kept across a reboot (#302), only for doha_battery
 genfscon sysfs /devices/platform/soc@0/1c40000.spmi/spmi-0/0-02/1c40000.spmi:pmic@2:charger@1000/power_supply/pmi632-charger/cc_saved u:object_r:sysfs_doha_cc:s0
+genfscon sysfs /devices/platform/soc@0/1c40000.spmi/spmi-0/0-02/1c40000.spmi:pmic@2:charger@1000/power_supply/pmi632-charger/cc_full u:object_r:sysfs_doha_cc:s0
 
 # RTC (the bring-up timer's alarm)
 genfscon sysfs /devices/platform/soc@0/1c40000.spmi/spmi-0/0-00/1c40000.spmi:pmic@0:rtc@6000/rtc u:object_r:sysfs_rtc:s0
 
 # Wakeup sources: system_suspend reads the name and counters of each. A
 # device that gains a wakeup source needs a line here.
+genfscon sysfs /devices/platform/fingerprint/fingerprint u:object_r:sysfs_fpc1020:s0
+genfscon sysfs /devices/platform/fingerprint/wakeup u:object_r:sysfs_wakeup:s0
 genfscon sysfs /devices/platform/gpio-keys/wakeup u:object_r:sysfs_wakeup:s0
 genfscon sysfs /devices/platform/soc@0/1c40000.spmi/spmi-0/0-00/1c40000.spmi:pmic@0:pon@800/1c40000.spmi:pmic@0:pon@800:pwrkey/wakeup u:object_r:sysfs_wakeup:s0
 genfscon sysfs /devices/platform/soc@0/1c40000.spmi/spmi-0/0-00/1c40000.spmi:pmic@0:rtc@6000/rtc/rtc0/alarmtimer.0.auto/wakeup u:object_r:sysfs_wakeup:s0
@@ -118,3 +128,7 @@ genfscon sysfs /devices/platform/gpio-keys u:object_r:sysfs_wakeup:s0
 genfscon sysfs /module/cpuidle_psci_domain/parameters/system_sleep u:object_r:sysfs_doha_deepsleep:s0
 genfscon sysfs /module/irq_qcom_mpm/parameters/wake_limit_s u:object_r:sysfs_doha_deepsleep:s0
 genfscon sysfs /module/pm8916_wdt/parameters/keep_in_suspend u:object_r:sysfs_doha_deepsleep:s0
+
+# panic_on_rcu_stall, written by init.doha.rc (#998). AOSP labels only
+# panic_on_oops; without this line it is the generic proc type.
+genfscon proc /sys/kernel/panic_on_rcu_stall u:object_r:proc_panic:s0

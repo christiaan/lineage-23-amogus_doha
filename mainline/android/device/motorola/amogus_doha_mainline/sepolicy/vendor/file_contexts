@@ -14,8 +14,16 @@
 /dev/rfkill                 u:object_r:rfkill_device:s0
 # NFC (#235): the PN553 node of kernel patch 0214, for the NXP HAL
 /dev/nq-nci                 u:object_r:nfc_device:s0
+# TrustZone (#130): the trustlets' commands, its RPMB store, and the socket
+# where the fingerprint HAL gets its token from the Gatekeeper HAL
+/dev/qseecom_app            u:object_r:qseecom_app_device:s0
+/dev/mmcblk0rpmb            u:object_r:mmc_rpmb_device:s0
+/dev/socket/tz_gk_token     u:object_r:tz_gk_token_socket:s0
 # MTP/PTP over FunctionFS (#254) need no label: the files in a functionfs
 # mount are `functionfs`, which AOSP lets mediaprovider use.
+
+# CPU idle latency limit (#1093): the power HAL holds it open during a hint
+/dev/cpu_dma_latency        u:object_r:latency_device:s0
 
 # The camera's nodes (#239), for the camera HAL only. Venus has video0 and
 # video1 (video_device); doha-camera checks that before it loads CAMSS.
@@ -38,10 +46,15 @@
 /dev/block/by-name/hw                           u:object_r:hw_block_device:s0
 
 ### Services
+# Power HAL (#1093), device/motorola/common
+/vendor/bin/hw/android\.hardware\.power-service\.moto-common   u:object_r:hal_power_default_exec:s0
 # NXP NFC HAL (#235), hardware/nxp/nfc/snxxx
 /vendor/bin/hw/android\.hardware\.nfc-service\.nxp   u:object_r:hal_nfc_default_exec:s0
 /vendor/bin/doha-audio-init     u:object_r:doha_audio_init_exec:s0
 /vendor/bin/doha-camera          u:object_r:doha_camera_exec:s0
+/vendor/bin/doha-fingerprint    u:object_r:doha_fingerprint_exec:s0
+/vendor/bin/doha-firmware       u:object_r:doha_firmware_exec:s0
+/vendor/bin/tz-listenerd        u:object_r:tz_listenerd_exec:s0
 /vendor/bin/doha_btaddr         u:object_r:doha_btaddr_exec:s0
 /vendor/bin/doha-modem-rfs      u:object_r:doha_modem_rfs_exec:s0
 /vendor/bin/doha-partition-ro   u:object_r:doha_partition_ro_exec:s0
@@ -50,6 +63,7 @@
 /vendor/bin/doha-sensors-run    u:object_r:doha_hexagonrpcd_exec:s0
 /vendor/bin/doha-wifi-hal       u:object_r:doha_wifi_hal_exec:s0
 /vendor/bin/hexagonrpcd         u:object_r:doha_hexagonrpcd_exec:s0
+/vendor/bin/doha_mbn_fallback        u:object_r:mbn_fallback_exec:s0
 /vendor/bin/rmtfs               u:object_r:rmtfs_exec:s0
 /vendor/bin/tqftpserv           u:object_r:tqftpserv_exec:s0
 /vendor/bin/iw                  u:object_r:vendor_iw_exec:s0
@@ -58,6 +72,8 @@
 ### HALs
 /vendor/bin/hw/android\.hardware\.boot-service\.qti                       u:object_r:hal_bootctl_default_exec:s0
 /vendor/bin/hw/android\.hardware\.camera\.provider-V1-libcamera-service     u:object_r:hal_camera_default_exec:s0
+/vendor/bin/hw/android\.hardware\.biometrics\.fingerprint-service\.doha   u:object_r:hal_fingerprint_doha_exec:s0
+/vendor/bin/hw/android\.hardware\.gatekeeper-service\.doha                u:object_r:hal_gatekeeper_doha_exec:s0
 /vendor/bin/hw/android\.hardware\.graphics\.allocator-service\.minigbm    u:object_r:hal_graphics_allocator_default_exec:s0
 # AOSP's mediacodec domain: may use /dev/video* and serves hal_codec2 (#238)
 /vendor/bin/hw/android\.hardware\.media\.c2-service-v4l2                  u:object_r:mediacodec_exec:s0
@@ -78,7 +94,12 @@
 
 ### Data
 /vendor/lib/modules/doha-camera(/.*)?               u:object_r:vendor_camera_module_file:s0
+/vendor/lib/modules/doha-fingerprint(/.*)?          u:object_r:vendor_fingerprint_module_file:s0
+/vendor/lib/modules/doha-firmware(/.*)?             u:object_r:vendor_firmware_module_file:s0
 /vendor/firmware(/.*)?                              u:object_r:vendor_firmware_file:s0
+/vendor/firmware_mnt(/.*)?                          u:object_r:firmware_file:s0
+/vendor/bt_firmware(/.*)?                           u:object_r:bt_firmware_file:s0
+/vendor/dsp(/.*)?                                   u:object_r:adsprpcd_file:s0
 /data/vendor/sensors(/.*)?                          u:object_r:doha_sensors_data_file:s0
 /data/vendor/tmp/tqftpserv(\.new)?(/.*)?            u:object_r:tqftpserv_data_file:s0
 /data/vendor/nfc(/.*)?                              u:object_r:nfc_vendor_data_file:s0

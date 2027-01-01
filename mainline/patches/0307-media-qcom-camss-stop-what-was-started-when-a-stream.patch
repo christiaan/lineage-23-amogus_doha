@@ -1,0 +1,60 @@
+From 19b52b241f6d716214bafbe859834cc25d2a66ec Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 1 Jan 2027 12:44:59 +0000
+Subject: [PATCH] media: qcom: camss: stop what was started when a stream fails
+ to start
+
+video_start_streaming() starts the VFE, ISPIF, CSID, CSIPHY and the
+sensor one after the other. When one of them fails, it returns the
+buffers and leaves the ones before it running. The VFE then keeps its
+write master and its stream count, and the V4L2 core still has those
+subdevices as streaming: the next start through the same VFE line only
+gives a warning in call_s_stream() and doesn't start them, also when it
+is for another sensor.
+
+Found by reading the code, for the front camera of the Moto G8 Plus:
+without its firmware file the S5K2X5 refuses to stream, which must not
+cost the rear camera that shares the VFE.
+
+Stop the started ones in the order of video_stop_streaming(). The VFE
+then waits for a frame that doesn't come and says so ("VFE sof timeout"),
+as it does for a sensor that started and sends nothing.
+
+Not tested on the phone yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/media/platform/qcom/camss/camss-video.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/platform/qcom/camss/camss-video.c b/drivers/media/platform/qcom/camss/camss-video.c
+index 0852eb6f1..07edc507d 100644
+--- a/drivers/media/platform/qcom/camss/camss-video.c
++++ b/drivers/media/platform/qcom/camss/camss-video.c
+@@ -283,11 +283,22 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
+ 
+ 		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
+ 		if (ret < 0 && ret != -ENOIOCTLCMD)
+-			goto error;
++			goto error_stop;
+ 	}
+ 
+ 	return 0;
+ 
++error_stop:
++	/* Stop what was started before the one that failed */
++	for (entity = &vdev->entity; ; ) {
++		pad = media_pad_remote_pad_first(&entity->pads[0]);
++		if (pad->entity == &subdev->entity)
++			break;
++
++		entity = pad->entity;
++		v4l2_subdev_call(media_entity_to_v4l2_subdev(entity), video,
++				 s_stream, 0);
++	}
+ error:
+ 	video_device_pipeline_stop(vdev);
+ 
+-- 
+2.53.0
+

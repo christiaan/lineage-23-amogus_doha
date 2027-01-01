@@ -69,3 +69,22 @@ set_prop(vendor_init, vendor_doha_deepsleep_prop)
 # successful. Only vendor_init sets it; the trigger needs the read too.
 vendor_internal_prop(vendor_doha_slotb_prop)
 set_prop(vendor_init, vendor_doha_slotb_prop)
+
+# mbn_fallback (#240): the off switch persist.vendor.doha.mbn_fallback, 1
+# from the build (device.mk), which only root and the build set (vendor_init:
+# as for the deep sleep switch), and vendor.doha.mbn_fallback, the MBN switch
+# tried this boot, which only the service sets.
+vendor_internal_prop(vendor_mbn_fallback_switch_prop)
+set_prop(vendor_init, vendor_mbn_fallback_switch_prop)
+vendor_internal_prop(vendor_mbn_fallback_prop)
+
+# How far the fingerprint chain is (#130): doha-fingerprint's report on the
+# modules, tz-listenerd's on the listeners
+vendor_internal_prop(vendor_doha_fp_prop)
+vendor_internal_prop(vendor_doha_tz_prop)
+
+# vendor.powerhal.* (#1093): the power HAL's state across its restarts and its
+# options; its rc file sets vendor.powerhal.init when the boot is done
+vendor_internal_prop(vendor_power_prop)
+set_prop(vendor_init, vendor_power_prop)
+set_prop(hal_power_default, vendor_power_prop)

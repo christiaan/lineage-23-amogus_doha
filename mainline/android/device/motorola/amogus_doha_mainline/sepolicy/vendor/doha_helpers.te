@@ -28,13 +28,15 @@ allow doha_rtc kmsg_device:chr_file w_file_perms;
 
 ### doha_battery: the battery level across reboots (#302). Reads the
 ### charger's cc_saved on shutdown, keeps it with the RTC count in its own
-### directory, and writes it back once at post-fs-data.
+### directory, and writes it back once at post-fs-data. The same for the
+### learned full capacity, cc_full.
 type doha_battery, domain;
 type doha_battery_exec, exec_type, vendor_file_type, file_type;
 init_daemon_domain(doha_battery)
 
 allow doha_battery vendor_toolbox_exec:file rx_file_perms;
-# /sys/class/power_supply/pmi632-charger/cc_saved: the path, and the file
+# /sys/class/power_supply/pmi632-charger/cc_saved and cc_full: the path, and
+# the files
 r_dir_file(doha_battery, sysfs_batteryinfo)
 allow doha_battery sysfs_doha_cc:file rw_file_perms;
 # /sys/class/rtc/rtc0/since_epoch, read only: the saved level's age
@@ -120,7 +122,7 @@ set_prop(doha_fps_id, vendor_doha_fps_prop)
 allow doha_fps_id kmsg_device:chr_file w_file_perms;
 # The downstream utags driver rewrites a hw partition it can't parse; nothing
 # here may write it (su, on test builds, aside).
-neverallow { domain userdebug_or_eng(`-su') } hw_block_device:blk_file { append write };
+neverallow { domain recovery_only(`-recovery') userdebug_or_eng(`-su') } hw_block_device:blk_file { append write };
 
 ### doha_spk_prot: CS35L41 protection firmware check and calibration write
 ### (#366). Reads /vendor/firmware/cirrus and persist's factory/audio (mounted

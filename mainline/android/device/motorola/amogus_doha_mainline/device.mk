@@ -8,6 +8,19 @@ LOCAL_PATH := device/motorola/amogus_doha_mainline
 # from 29 on), and 28 is the true launch level anyway.
 PRODUCT_SHIPPING_API_LEVEL := 28
 
+# The fingerprint of Motorola's last stock version, as in the regular build
+# (device/motorola/amogus_doha/device.mk), or apps and Google see a test-keys
+# userdebug build (#1093). Without its DeviceName=doha: our scripts and the
+# sideload zip tell mainline from LineageOS by ro.product.device.
+PRODUCT_BUILD_PROP_OVERRIDES += \
+    BuildDesc="doha_retail-user 10 QPIS30.28-Q3-28-26-4-1-3 f0a9a release-keys" \
+    BuildFingerprint=motorola/doha_retail/doha:10/QPIS30.28-Q3-28-26-4-1-3/f0a9a:user/release-keys
+
+# Moto gestures menu, as in the regular build (device/motorola/common). Patched
+# to leave out what has no sensor here (patches/hardware/motorola, #1093).
+PRODUCT_PACKAGES += \
+    MotoActions
+
 # Dynamic partitions on the physical system + vendor (BoardConfig.mk)
 PRODUCT_USE_DYNAMIC_PARTITIONS := true
 PRODUCT_RETROFIT_DYNAMIC_PARTITIONS := true
@@ -33,10 +46,30 @@ PRODUCT_SOONG_NAMESPACES += hardware/qcom-caf/bootctrl
 PRODUCT_PACKAGES += \
     android.hardware.boot-service.qti
 
+# The boot image's ramdisk is recovery's (BoardConfig.mk, #1080). The kernel's
+# built-in drivers look for firmware in its /lib/firmware before init runs.
+# For Android, first-stage init then makes first_stage_ramdisk/ the root, and
+# a driver still busy looks there until /vendor is mounted. So $(call doha-ramdisk-fw,<source dir>,<files>,<subdir/>)
+# copies firmware to both.
+DOHA_RAMDISK := $(TARGET_COPY_OUT_RECOVERY)/root
+doha-ramdisk-fw = $(foreach r,$(DOHA_RAMDISK) $(DOHA_RAMDISK)/first_stage_ramdisk,\
+    $(foreach f,$(2),$(1)/$(f):$(r)/lib/firmware/$(3)$(f)))
+
+# Recovery (#1080): USB and watchdog setup, the boot and health HALs (slots for
+# sideload, battery level), and fastbootd for the logical partitions.
+PRODUCT_COPY_FILES += \
+    $(LOCAL_PATH)/recovery/doha-recovery-start.sh:$(DOHA_RAMDISK)/system/bin/doha-recovery-start.sh \
+    $(LOCAL_PATH)/recovery/init.recovery.doha.rc:$(DOHA_RAMDISK)/init.recovery.doha.rc
+PRODUCT_PACKAGES += \
+    android.hardware.boot-service.qti.recovery \
+    android.hardware.fastboot-service.example_recovery \
+    android.hardware.health-service.example_recovery \
+    fastbootd
+
 # fstab: in the ramdisk for first-stage mount, and in /vendor for the
 # rest (mount_all in init.doha.rc).
 PRODUCT_COPY_FILES += \
-    $(LOCAL_PATH)/rootdir/fstab.doha:$(TARGET_COPY_OUT_RAMDISK)/fstab.doha \
+    $(LOCAL_PATH)/rootdir/fstab.doha:$(DOHA_RAMDISK)/first_stage_ramdisk/fstab.doha \
     $(LOCAL_PATH)/rootdir/fstab.doha:$(TARGET_COPY_OUT_VENDOR)/etc/fstab.doha
 
 # Uncompressed APEXes. Android 17's apexd mounts every APEX in the
@@ -66,6 +99,35 @@ PRODUCT_SYSTEM_PROPERTIES += \
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/rootdir/cgroups.json:$(TARGET_COPY_OUT_VENDOR)/etc/cgroups.json
 
+# And its task_profiles_28.json puts the app on screen, the background apps and
+# so on in schedtune groups. There are none here, so every task stayed in the
+# root cpu group and the power HAL's boost of the top-app group did nothing
+# (#1093). The vendor file, read last, has AOSP's own profiles back (cpu groups,
+# as on a device that launched with a newer Android).
+PRODUCT_COPY_FILES += \
+    $(LOCAL_PATH)/rootdir/task_profiles.json:$(TARGET_COPY_OUT_VENDOR)/etc/task_profiles.json
+
+# The phone's own firmware (#1091, docs/mainline/FIRMWARE.md): modem, ADSP, GPU
+# zap shader, IPA, Venus, Wi-Fi and Bluetooth are read from the phone's modem,
+# bluetooth and dsp partitions, as in the regular build. fstab.doha mounts them
+# on these directories, and links in /vendor/firmware lead the drivers there.
+# The image has no copy of any file of those partitions.
+PRODUCT_PACKAGES += \
+    doha_firmware_folders \
+    doha_firmware_modem_symlink \
+    doha_firmware_bt_symlink \
+    doha_firmware_wlan_bdf_symlink
+# IPA, Venus and Bluetooth ask for their firmware when they start, so they are
+# modules, which doha-firmware loads once the partitions are mounted. From this
+# very kernel build, with its build ID; not in a modules.load.
+DOHA_FIRMWARE_MODULES := $(notdir $(wildcard $(LOCAL_PATH)-kernel/firmware-modules/*))
+PRODUCT_COPY_FILES += \
+    $(foreach f,$(DOHA_FIRMWARE_MODULES),$(LOCAL_PATH)-kernel/firmware-modules/$(f):$(TARGET_COPY_OUT_VENDOR)/lib/modules/doha-firmware/$(f)) \
+    $(LOCAL_PATH)/rootdir/firmware/doha-firmware.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/doha-firmware.rc \
+    $(LOCAL_PATH)/rootdir/firmware/doha-firmware.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha-firmware
+# Open data that build.sh sync stages: ath10k's firmware-5.bin and regulatory.db
+DOHA_OPEN_FW := $(LOCAL_PATH)-firmware/lib/firmware
+
 # Touch firmware for both doha variants (FocalTech FT8719 on Tianma
 # panels, Himax HX83112A on DS panels; the kernel's variant selector
 # enables one driver). Both controllers are zero flash: the driver writes
@@ -78,14 +140,14 @@ PRODUCT_COPY_FILES += \
 #   the test-init initramfs of boot 6).
 # - /vendor/firmware, with firmware_class.path=/vendor/firmware
 #   (BoardConfig.mk): for a load after first-stage init has freed the
-#   ramdisk, e.g. if the panel comes up later than now.
+#   ramdisk, e.g. if the panel comes up later than now. Same place as in the
+#   regular build.
 # Copied from the 4.14 build's vendor tree, never committed.
 DOHA_TOUCH_FW_SRC := vendor/motorola/amogus_doha/proprietary/vendor/firmware
-DOHA_TOUCH_FW_DST := qcom/sm6125/motorola/doha
 DOHA_TOUCH_FW := focaltech-ft8719-a0-0000-doha.bin ds_Himax_firmware.bin
 PRODUCT_COPY_FILES += \
-    $(foreach f,$(DOHA_TOUCH_FW),$(DOHA_TOUCH_FW_SRC)/$(f):$(TARGET_COPY_OUT_RAMDISK)/lib/firmware/$(DOHA_TOUCH_FW_DST)/$(f)) \
-    $(foreach f,$(DOHA_TOUCH_FW),$(DOHA_TOUCH_FW_SRC)/$(f):$(TARGET_COPY_OUT_VENDOR)/firmware/$(DOHA_TOUCH_FW_DST)/$(f))
+    $(call doha-ramdisk-fw,$(DOHA_TOUCH_FW_SRC),$(DOHA_TOUCH_FW),) \
+    $(foreach f,$(DOHA_TOUCH_FW),$(DOHA_TOUCH_FW_SRC)/$(f):$(TARGET_COPY_OUT_VENDOR)/firmware/$(f))
 
 # AW8695 haptic driver (#234): request_firmware("aw8695_haptic_doha.bin")
 # directly under /vendor/firmware (the DT's firmware-name has no
@@ -175,21 +237,14 @@ PRODUCT_PACKAGES += \
 PRODUCT_VENDOR_PROPERTIES += \
     ro.hardware.gralloc=minigbm
 
-# GPU firmware: the A6xx SQE microcode (Motorola's a630_sqe.fw, which
-# the A610 entry of a6xx_catalog.c asks for) and the A610 zap shader
-# (qcom/sm6125/motorola/doha/a610_zap.mdt from the DT; Motorola-signed,
-# it moves the GPU out of secure mode through TZ). msm loads both when
-# the render node is first opened, long after first-stage init, so
-# /vendor/firmware (firmware_class.path, BoardConfig.mk) is enough; until
-# M5 the kernel kept asking for qcom/a630_sqe.fw and the GPU stayed off.
-# build.sh sync stages them into $(LOCAL_PATH)-firmware with
-# mainline/firmware/stage-firmware.sh (zap from the modem image).
-# The zap path is the DT's firmware-name for the GPU.
-DOHA_GPU_FW := $(LOCAL_PATH)-firmware/lib/firmware
-DOHA_GPU_ZAP_DST := qcom/sm6125/motorola/doha
+# GPU firmware: the A6xx SQE microcode, Motorola's a630_sqe.fw, which the A610
+# entry of a6xx_catalog.c asks for. At the same place as in the regular build:
+# msm looks for qcom/a630_sqe.fw first and then for the bare name. The zap
+# shader (a610_zap.mdt, Motorola-signed, moves the GPU out of secure mode) is in
+# the phone's modem partition. msm loads both when the render node is first
+# opened, long after the partitions are mounted.
 PRODUCT_COPY_FILES += \
-    $(DOHA_GPU_FW)/qcom/a630_sqe.fw:$(TARGET_COPY_OUT_VENDOR)/firmware/qcom/a630_sqe.fw \
-    $(foreach f,$(notdir $(wildcard $(DOHA_GPU_FW)/$(DOHA_GPU_ZAP_DST)/a610_zap.*)),$(DOHA_GPU_FW)/$(DOHA_GPU_ZAP_DST)/$(f):$(TARGET_COPY_OUT_VENDOR)/firmware/$(DOHA_GPU_ZAP_DST)/$(f))
+    vendor/motorola/amogus/proprietary/vendor/firmware/a630_sqe.fw:$(TARGET_COPY_OUT_VENDOR)/firmware/a630_sqe.fw
 
 # Bluetooth (M7a, #182): the WCN3950's Bluetooth core on uart9, driven by
 # the kernel's hci_qca (docs/mainline/BLUETOOTH.md). AOSP's generic HAL
@@ -206,40 +261,9 @@ PRODUCT_PACKAGES += \
 # Bluetooth LE needs its own feature (apps filter on it).
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.bluetooth_le.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.bluetooth_le.xml
-# Bluetooth firmware: the WCN3950 patch and NVM files, qca/cmbtfw<rom>.tlv
-# and qca/cmnv<rom>.bin, from the phone's bluetooth partition (Motorola's
-# files; build.sh sync stages every cm* file with stage-firmware.sh, so a
-# WCN3950 with another ROM revision finds its own). Both copies, as the
-# touch firmware:
-# - ramdisk /lib/firmware: hci_qca registers hci0 at 1.1 s and downloads
-#   the firmware in its first setup, before first-stage init. If that
-#   fails hci0 stays in setup and is never usable (M2-M5 logs: qca/cmbtfw12.tlv
-#   missing).
-# - /vendor/firmware: hci_qca downloads them again at every power-on
-#   (configuring the address, each Bluetooth enable), after the ramdisk
-#   is gone.
-DOHA_BT_FW := $(LOCAL_PATH)-firmware/lib/firmware/qca
-DOHA_BT_FW_FILES := $(notdir $(wildcard $(DOHA_BT_FW)/cm*))
-PRODUCT_COPY_FILES += \
-    $(foreach f,$(DOHA_BT_FW_FILES),$(DOHA_BT_FW)/$(f):$(TARGET_COPY_OUT_RAMDISK)/lib/firmware/qca/$(f)) \
-    $(foreach f,$(DOHA_BT_FW_FILES),$(DOHA_BT_FW)/$(f):$(TARGET_COPY_OUT_VENDOR)/firmware/qca/$(f))
-# IPA and Venus firmware (ipa_fws.mdt/.bNN, venus.mdt/.bNN; from the
-# modem image, staged by build.sh sync with FW_MODEM=1; paths from the
-# DT's firmware-name of the ipa and venus nodes). Kernel combo-1216 has
-# both drivers built in, and they call request_firmware() at probe, long
-# before /vendor is mounted: IPA once (ipa_firmware_load; no deferral on
-# a missing file, the probe fails), Venus at probe and again at each
-# later core power-up. Hence both copies, as for Bluetooth: the ramdisk
-# /lib/firmware for the probe, /vendor/firmware (firmware_class.path) for
-# the reloads after the ramdisk is gone. ~0.9 MB (venus.b02 is 853 KiB);
-# no ramdisk copy is needed for the modem, ADSP or zap shader, which
-# are loaded by user space or after /vendor is up.
-DOHA_EARLY_FW_FILES := $(notdir $(wildcard \
-    $(addprefix $(DOHA_GPU_FW)/$(DOHA_GPU_ZAP_DST)/, \
-        ipa_fws.mdt ipa_fws.b[0-9][0-9] venus.mdt venus.b[0-9][0-9])))
-PRODUCT_COPY_FILES += \
-    $(foreach f,$(DOHA_EARLY_FW_FILES),$(DOHA_GPU_FW)/$(DOHA_GPU_ZAP_DST)/$(f):$(TARGET_COPY_OUT_RAMDISK)/lib/firmware/$(DOHA_GPU_ZAP_DST)/$(f)) \
-    $(foreach f,$(DOHA_EARLY_FW_FILES),$(DOHA_GPU_FW)/$(DOHA_GPU_ZAP_DST)/$(f):$(TARGET_COPY_OUT_VENDOR)/firmware/$(DOHA_GPU_ZAP_DST)/$(f))
+# The WCN3950's patch and NVM files, qca/cmbtfw<rom>.tlv and qca/cmnv<rom>.bin,
+# are in the phone's bluetooth partition. hci_qca downloads them at every
+# power-on (see doha-firmware above).
 # Bluetooth profiles (#199). The stack (com.android.btservices) starts a
 # profile service only when its bluetooth.profile.*.enabled property is
 # true (btservice/Config.java); until #199 only GATT and ASHA (hearing
@@ -313,25 +337,15 @@ PRODUCT_PACKAGES += \
     doha-partition-ro \
     doha-rmtfs-prep \
     doha-modem-rfs
-# Modem firmware, from the modem partition (staged by build.sh sync, like
-# the zap shader): modem.mdt and its .bNN segments where the DT's
-# firmware-name points, and next to them what tqftpserv serves (it looks
-# in modem.mdt's directory): the carrier configurations (mcfg_*.mbn,
-# mbn_*) and Motorola's WLAN firmware wlanmdsp.mbn, which must match the
-# modem firmware. The remoteproc loads modem.mdt after first-stage init,
-# so no ramdisk copy. No EFS: rmtfs reads the phone's partitions.
-DOHA_MODEM_FW_FILES := $(notdir $(wildcard \
-    $(addprefix $(DOHA_GPU_FW)/$(DOHA_GPU_ZAP_DST)/, \
-        modem.* mcfg_*.mbn mbn_*.txt mbn_*.dig modemr.jsn modemuw.jsn wlanmdsp.mbn)))
+# The modem's firmware is in the phone's modem partition, and so is what
+# tqftpserv serves (it looks in modem.mdt's directory): the carrier
+# configurations and the WLAN firmware wlanmdsp.mbn, which must match the modem
+# firmware. No EFS in the image: rmtfs reads the phone's partitions.
+# ath10k's firmware-5.bin for the WCN3950 (docs/mainline/WIFI.md), from
+# linux-firmware: interface versions and feature flags only. Its board data is
+# Motorola's, in the modem partition: board.bin is a link to it.
 PRODUCT_COPY_FILES += \
-    $(foreach f,$(DOHA_MODEM_FW_FILES),$(DOHA_GPU_FW)/$(DOHA_GPU_ZAP_DST)/$(f):$(TARGET_COPY_OUT_VENDOR)/firmware/$(DOHA_GPU_ZAP_DST)/$(f))
-# ath10k's files for the WCN3950 (docs/mainline/WIFI.md): firmware-5.bin
-# from linux-firmware (interface versions and feature flags only) and
-# board-2.bin, Motorola's doha board data under the name ath10k asks for.
-# ath10k asks once WLFW is up, long after first-stage init.
-DOHA_ATH10K_FW := $(DOHA_GPU_FW)/ath10k/WCN3990/hw1.0
-PRODUCT_COPY_FILES += \
-    $(foreach f,firmware-5.bin board-2.bin,$(DOHA_ATH10K_FW)/$(f):$(TARGET_COPY_OUT_VENDOR)/firmware/ath10k/WCN3990/hw1.0/$(f))
+    $(DOHA_OPEN_FW)/ath10k/WCN3990/hw1.0/firmware-5.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/ath10k/WCN3990/hw1.0/firmware-5.bin
 
 # Sensors (#225, S3): hexagonrpcd, the FastRPC listener the ADSP's sensors
 # PD (SSC) needs, with ssc-list and ssc-stream for debugging; build.sh sync
@@ -397,8 +411,8 @@ PRODUCT_COPY_FILES += \
 # /vendor/firmware copy serves a later reload (iw reg reload).
 DOHA_REGDB := regulatory.db regulatory.db.p7s
 PRODUCT_COPY_FILES += \
-    $(foreach f,$(DOHA_REGDB),$(DOHA_GPU_FW)/$(f):$(TARGET_COPY_OUT_RAMDISK)/lib/firmware/$(f)) \
-    $(foreach f,$(DOHA_REGDB),$(DOHA_GPU_FW)/$(f):$(TARGET_COPY_OUT_VENDOR)/firmware/$(f))
+    $(call doha-ramdisk-fw,$(DOHA_OPEN_FW),$(DOHA_REGDB),) \
+    $(foreach f,$(DOHA_REGDB),$(DOHA_OPEN_FW)/$(f):$(TARGET_COPY_OUT_VENDOR)/firmware/$(f))
 
 # Composer and gralloc on the msm DRM driver: drm_hwcomposer (HWC3 AIDL)
 # and minigbm with its msm backend. Nothing uses them until the display
@@ -421,15 +435,30 @@ PRODUCT_VENDOR_PROPERTIES += \
 # display are separate DRM devices and probe order decides which is
 # card0, so let drm_hwcomposer pick the card that has KMS resources.
 
-# Generic AOSP HALs. The software Gatekeeper is only installable as its
-# APEX (the bare binary is installable: false).
+# Generic AOSP HALs. The Gatekeeper is AOSP's software one in a service of our
+# own (gatekeeper/, #130), which also gets the fingerprint TA's token; not
+# AOSP's APEX com.android.hardware.gatekeeper.nonsecure next to it.
 PRODUCT_PACKAGES += \
-    com.android.hardware.gatekeeper.nonsecure \
+    android.hardware.gatekeeper-service.doha \
     android.hardware.health-service.example \
-    android.hardware.power-service.example \
     android.hardware.security.keymint-service.nonsecure \
     android.hardware.usb-service.example \
     android.hardware.usb.gadget-service.example
+
+# Power HAL (#1093): the regular build's, Google's libperfmgr HAL in Motorola's
+# common tree. It raises the clocks while the screen is touched and while an
+# app starts; AOSP's example HAL, used before, ignores every hint.
+# rootdir/power/powerhint.json is the regular build's (device/motorola/amogus)
+# on mainline's nodes; ANDROID-USERSPACE.md, "Power HAL", has what differs.
+PRODUCT_SOONG_NAMESPACES += \
+    device/motorola/common \
+    hardware/google/interfaces \
+    hardware/google/pixel \
+    hardware/google/pixel/power-libperfmgr
+PRODUCT_PACKAGES += \
+    android.hardware.power-service.moto-common
+PRODUCT_COPY_FILES += \
+    $(LOCAL_PATH)/rootdir/power/powerhint.json:$(TARGET_COPY_OUT_VENDOR)/etc/powerhint.json
 
 # The hardware_keystore feature file (#293): without it PackageManager
 # reports no hardware keystore and apps that check
@@ -578,15 +607,9 @@ PRODUCT_COPY_FILES += \
 PRODUCT_PACKAGES_DEBUG += \
     doha_audiotest \
     doha_proxinject
-# ADSP firmware (adsp.mdt and its .bNN segments, from the modem image like
-# the zap shader; staged by build.sh sync). The ADSP runs the audio
-# services (APR); doha-audio-init boots it once /vendor is mounted, so no
-# ramdisk copy. The CDSP's image is staged too but not installed: nothing
-# uses the CDSP yet.
-DOHA_ADSP_FW_FILES := $(notdir $(wildcard \
-    $(addprefix $(DOHA_GPU_FW)/$(DOHA_GPU_ZAP_DST)/, adsp.mdt adsp.b[0-9][0-9])))
-PRODUCT_COPY_FILES += \
-    $(foreach f,$(DOHA_ADSP_FW_FILES),$(DOHA_GPU_FW)/$(DOHA_GPU_ZAP_DST)/$(f):$(TARGET_COPY_OUT_VENDOR)/firmware/$(DOHA_GPU_ZAP_DST)/$(f))
+# The ADSP runs the audio services (APR). Its firmware is in the phone's modem
+# partition; doha-audio-init boots it once that is mounted. Nothing uses the
+# CDSP yet.
 
 # Dalvik heap for a 4 GB phone. Without it ART's default 16 MB growth
 # limit applies and system_server and SystemUI died of OutOfMemoryError a
@@ -640,8 +663,8 @@ PRODUCT_PRODUCT_PROPERTIES += \
     ro.telephony.default_network=9
 # IMS data (#240, VoLTE) is on by default. The radio service opens an IMS
 # PDN only when the registered network is in ims_plmn, a comma-separated list
-# of network codes (MCC and MNC, e.g. 00101). Public copy: 20499 is only a
-# placeholder. Put your own operator's codes here for VoLTE; on any network
+# of network codes (MCC and MNC, e.g. 00101). Public copy: these three are only
+# placeholders. Put your own operator's codes here for VoLTE; on any network
 # that isn't in the list the radio service refuses the IMS PDN. This is a PDN
 # to the operator's IMS APN, not internet data: Android's mobile-data switch
 # stays off by default.
@@ -649,7 +672,16 @@ PRODUCT_PRODUCT_PROPERTIES += \
 # defaults; init only loads the build.prop value when nothing is stored.
 PRODUCT_VENDOR_PROPERTIES += \
     persist.vendor.radio.open.ims=1 \
-    persist.vendor.radio.open.ims_plmn=20499
+    persist.vendor.radio.open.ims_plmn=20499,20497,20498
+# VoLTE on operator B's network (#240): the modem has no carrier profile (MBN)
+# for it and falls back to a generic one with IMS off. mbn_fallback then selects
+# CARRIER_B over QMI PDC, as in our LineageOS build (#61): only for SIMs in its
+# table (public copy: a placeholder, see mbn_fallback.c), at most once per
+# boot, never during a call. The modem's storage is a copy in rmtfs's memory, so a reboot undoes it. Off: setprop
+# persist.vendor.doha.mbn_fallback 0. docs/mainline/VOLTE-PLAN.md section 11.
+PRODUCT_PACKAGES += doha_mbn_fallback
+PRODUCT_VENDOR_PROPERTIES += \
+    persist.vendor.doha.mbn_fallback=1
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.telephony.radio.access.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.radio.access.xml \
     frameworks/native/data/etc/android.hardware.telephony.subscription.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.subscription.xml \
@@ -746,12 +778,21 @@ PRODUCT_COPY_FILES += \
 # unset or 0 keeps it on the CPU. persist.vendor.doha.camera.gpu_isp_fast 0
 # selects the GPU path's old shader (A/B comparison, same restart).
 # persist.vendor.doha.camera.ccm 1 or 0 forces the colour matrix on or off
-# (#239); unset: on with the GPU ISP, off with the CPU ISP.
+# (#239); unset: on with the GPU ISP, off with the CPU ISP. On by default since
+# the owner's comparison with the regular build on 2026-12-31, which was made
+# with it on; it costs about 1 fps.
 # persist.vendor.doha.camera.rear 1 also loads the rear main camera (#347),
 # on by default since the owner's check on 2026-12-26. Both cameras share
 # CAMSS: if the rear one fails to probe, the front one is gone too; set it
 # to 0 and reboot for the front camera only.
+# persist.vendor.doha.camera.lens 1 also enables the rear camera's focus
+# motor and with it the autofocus (#347), on by default since the owner's
+# check on 2026-12-30. The motor's driver doesn't talk to the chip when it
+# loads, and libcamera goes on without focus if the motor can't be opened, so
+# one that doesn't answer doesn't cost the cameras. 0 and a reboot: off.
 PRODUCT_VENDOR_PROPERTIES += \
+    persist.vendor.doha.camera.ccm=1 \
+    persist.vendor.doha.camera.lens=1 \
     persist.vendor.doha.camera.rear=1
 PRODUCT_PACKAGES += \
     android.hardware.camera.provider-V1-libcamera-service \
@@ -763,9 +804,7 @@ PRODUCT_PACKAGES += \
     doha-camera-features.xml
 PRODUCT_VENDOR_PROPERTIES += \
     ro.hardware.camera=libcamera \
-    persist.vendor.doha.camera=0
-# Public copy: off, the sensor drivers need patches 0158, 0196 and 0204, which
-# are not in this repository. Set it to 1 if you add the drivers yourself.
+    persist.vendor.doha.camera=1
 
 # Deep sleep on by default (#232, #252): init.doha.rc writes the gates at
 # boot completion. "setprop persist.vendor.doha.deepsleep 0" (root) writes
@@ -778,6 +817,12 @@ PRODUCT_VENDOR_PROPERTIES += \
 # the APEX variant; the plain one needs no vendor APEX. No Widevine: it
 # is closed source and needs a licence.
 PRODUCT_PACKAGES += android.hardware.drm-service.clearkey
+# The front camera's sensor doesn't start without Samsung's code for it, which
+# the driver loads from /vendor/firmware/s5k2x5.bin at the first picture. The
+# regular build has that code inside its camera library; build.sh sync takes it
+# from there (camera/s5k2x5-fw.py, docs/mainline/FIRMWARE.md). Never committed.
+PRODUCT_COPY_FILES += \
+    $(LOCAL_PATH)-firmware/camera/s5k2x5.bin:$(TARGET_COPY_OUT_VENDOR)/firmware/s5k2x5.bin
 # The drivers of this very kernel build, with its build ID (checked by
 # doha-camera). Not in a modules.load: nothing else may load them.
 DOHA_CAMERA_MODULES := $(notdir $(wildcard $(LOCAL_PATH)-kernel/camera-modules/*))
@@ -788,3 +833,29 @@ PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/rootdir/camera/media_profiles_V1_0.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_profiles_V1_0.xml \
     $(LOCAL_PATH)/rootdir/camera/doha-camera-features.xml:$(TARGET_COPY_OUT_VENDOR)/etc/doha-camera/features-0.xml \
     $(LOCAL_PATH)/rootdir/camera/doha-camera-features-rear.xml:$(TARGET_COPY_OUT_VENDOR)/etc/doha-camera/features-1.xml
+
+# Fingerprint, phones with the FPC sensor (#130): the HAL and TrustZone's
+# listeners from qcom-open-daemons, started by doha-fingerprint.rc. Egis phones
+# have the files too, but nothing starts them there, and Android isn't told of a
+# sensor: the HAL is declared in the manifest of the hardware SKU "fpc"
+# (BoardConfig.mk), the feature in that SKU's permissions directory.
+# The sensor's place and strength come from the HAL (AIDL): no overlay.
+# The two modules aren't in a modules.load: only doha-fingerprint loads them.
+PRODUCT_PACKAGES += \
+    android.hardware.biometrics.fingerprint-service.doha \
+    tz-listenerd
+DOHA_FINGERPRINT_MODULES := $(notdir $(wildcard $(LOCAL_PATH)-kernel/fingerprint-modules/*))
+PRODUCT_COPY_FILES += \
+    $(foreach f,$(DOHA_FINGERPRINT_MODULES),$(LOCAL_PATH)-kernel/fingerprint-modules/$(f):$(TARGET_COPY_OUT_VENDOR)/lib/modules/doha-fingerprint/$(f)) \
+    $(LOCAL_PATH)/rootdir/fingerprint/doha-fingerprint.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/doha-fingerprint.rc \
+    $(LOCAL_PATH)/rootdir/fingerprint/doha-fingerprint.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha-fingerprint \
+    frameworks/native/data/etc/android.hardware.fingerprint.xml:$(TARGET_COPY_OUT_ODM)/etc/permissions/sku_fpc/android.hardware.fingerprint.xml
+
+# Google apps (#1041, docs/mainline/GAPPS.md): only when build.sh GAPPS=1 put
+# MindTheGapps into the tree. Such an image is private, never published. Its
+# makefiles export their Soong namespaces through LOCAL_PATH, so name them here.
+ifneq ($(wildcard vendor/gapps/arm64/arm64-vendor.mk),)
+$(call inherit-product, vendor/gapps/arm64/arm64-vendor.mk)
+PRODUCT_SOONG_NAMESPACES += vendor/gapps/common vendor/gapps/arm64
+PRODUCT_VENDOR_PROPERTIES += ro.vendor.doha.gapps=1
+endif

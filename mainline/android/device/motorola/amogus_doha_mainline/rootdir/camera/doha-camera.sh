@@ -6,21 +6,23 @@
 # not be unloaded (docs/mainline/CAMERA.md 3.8), and without the "ready" state
 # the camera HAL doesn't start.
 #
-# The marker is there from before the first register access until the HAL has
-# run for a while. If it is still there at the next boot, this attempt hung the
-# phone or failed, and the camera stays off until someone removes it. It is a
-# file, not a persist property: setprop succeeds even if init can't store it.
-# A HAL that stops in its first minute is no hang: the phone still runs this
-# script. Then the marker goes, and FAILS counts the boots in a row that it
-# happened on; at MAX_FAILS the marker stays.
+# The marker (doha_android#347) holds "N BUILD": N attempts since the last good
+# run, the last one in the build made at BUILD. It is on the disk before the
+# first module loads, and removed when the HAL has run for a while. A hang, a
+# restart, a failed step or a HAL that stops all leave it, and the next boot
+# tries again. After MAX_FAILS attempts the camera stays off, so that a hang
+# can't repeat at every boot. It gets one more attempt after an update, or after
+# BLOCKED_BOOTS boots that left it off (N counts those too), so nobody needs
+# root. It is a file, not a persist property: setprop succeeds even if init
+# can't store it.
 # The DOHA_CAMERA_* overrides are for the host selftest (tests/doha-camera-selftest.sh);
 # unset, every path and number is the device's.
 M=${DOHA_CAMERA_M:-/vendor/lib/modules/doha-camera}
 MARKER=${DOHA_CAMERA_MARKER:-/data/vendor/doha_camera/loading}
-FAILS=${DOHA_CAMERA_FAILS:-/data/vendor/doha_camera/hal_failures}
 SYS=${DOHA_CAMERA_SYS:-/sys}
 DEV=${DOHA_CAMERA_DEV:-/dev}
 MAX_FAILS=3
+BLOCKED_BOOTS=10
 HAL=vendor.camera.provider-libcamera
 # How long the HAL has to run. It looks for the cameras in its first seconds.
 WATCH=${DOHA_CAMERA_WATCH:-60}
@@ -28,7 +30,7 @@ WATCH=${DOHA_CAMERA_WATCH:-60}
 say() { echo "doha-camera: $*"; }
 die() {
 	say "FAILED: $*"
-	[ ! -e $MARKER ] || say "staying off at the next boots, until $MARKER is removed"
+	[ -z "$armed" ] || say "attempt $((tries + 1)) of $MAX_FAILS without a good run"
 	setprop vendor.doha.camera.state failed
 	exit 1
 }
@@ -46,6 +48,11 @@ wait_for() {
 # also needs s5k2x5 then, which is loaded anyway.
 REAR=0
 [ "$(getprop persist.vendor.doha.camera.rear)" != 1 ] || REAR=1
+# Its focus motor (#347, on by default), only with persist.vendor.doha.camera.lens 1 on top of
+# that: the sensor waits for its lens, so a motor that doesn't probe would take
+# both cameras away. Without lens=1 the kernel leaves it out.
+LENS=0
+[ $REAR = 0 ] || [ "$(getprop persist.vendor.doha.camera.lens)" != 1 ] || LENS=1
 sensor_bound() {
 	# set -- expands the glob; "[ -e glob ]" errors when it matches twice
 	set -- $SYS/bus/i2c/drivers/s5k2x5/*-0010
@@ -60,35 +67,19 @@ graph_complete() {
 		{ [ $REAR = 0 ] || grep -qs s5kgm1 $SYS/class/video4linux/v4l-subdev*/name; }
 }
 
-# set_marker: is it really on the disk? /data may be full.
+# set_marker N: is it really on the disk? /data may be full. A new file and a
+# rename: if the power goes in the middle, the old count is still there.
 set_marker() {
-	echo 1 > $MARKER && fsync $MARKER && [ "$(cat $MARKER)" = 1 ]
+	echo "$1 $build" > $MARKER.new && fsync $MARKER.new &&
+		[ "$(cat $MARKER.new)" = "$1 $build" ] && mv -f $MARKER.new $MARKER && sync &&
+		return 0
+	rm -f $MARKER.new
+	return 1
 }
 clear_marker() { rm -f $MARKER && sync; }
-# hal_failed REASON: the provider stopped or didn't start. Count it, and leave
-# the camera off for good only if it happened at MAX_FAILS boots in a row. The
-# count is on the disk before the marker goes.
-hal_failed() {
-	n=$(cat $FAILS 2>/dev/null)
-	# Only 0 or 1-3 digits without a leading zero: dash and mksh read 08 as an
-	# illegal octal number, and a failed $((...)) would end the script with the
-	# marker still set. Anything else (garbled, empty, too long) counts as 0: the
-	# count only limits a crash loop of the HAL, which is no hang, and this
-	# failure rewrites the file with a good number. The unwritable-count case
-	# below still blocks. Counting it as MAX_FAILS would switch the camera off for
-	# a file only a hand edit or a torn write can garble.
-	case $n in 0|[1-9]|[1-9][0-9]|[1-9][0-9][0-9]) ;; *) n=0 ;; esac
-	n=$((n + 1))
-	if [ $n -ge $MAX_FAILS ]; then
-		# Someone who removes the marker gets MAX_FAILS new tries
-		rm -f $FAILS
-		die "$1, at $n boots in a row"
-	fi
-	{ echo $n > $FAILS && fsync $FAILS; } || die "$1, and the failure can't be counted"
-	clear_marker
-	say "FAILED: $1 ($n of $MAX_FAILS boots in a row); trying again at the next boot"
-	setprop vendor.doha.camera.state failed
-	exit 1
+# Takes this attempt off the count again: it was no failure
+drop_attempt() {
+	if [ $tries = 0 ]; then clear_marker; else set_marker $tries; fi
 }
 hal_running() {
 	[ "$(getprop init.svc.$HAL)" = running ] &&
@@ -99,10 +90,33 @@ hal_running() {
 [ "$(getprop persist.vendor.doha.camera)" = 1 ] || { say "turned off"; exit 0; }
 [ ! -d $SYS/module/motorola_doha_camera ] || { say "already loaded"; exit 0; }
 
+# Once per boot: the count is one per boot, and a second run would find
+# modules half loaded
+[ -z "$(getprop vendor.doha.camera.state)" ] || { say "already tried in this boot"; exit 0; }
+
+build=$(getprop ro.vendor.build.date.utc)
+armed=
+tries=0
 if [ -e $MARKER ]; then
-	say "not loading: the last attempt hung or failed. Remove $MARKER to try again"
-	setprop vendor.doha.camera.state blocked
-	exit 0
+	tries= last=
+	read -r tries last rest < $MARKER
+	# 1-3 digits without a leading zero: dash and mksh read 08 as an illegal
+	# octal number. A garbled file counts as one attempt.
+	case $tries in [1-9]|[1-9][0-9]|[1-9][0-9][0-9]) ;; *) tries=1 ;; esac
+	if [ $tries -ge $MAX_FAILS ]; then
+		if [ "$last" != "$build" ]; then
+			say "trying once more: this is another build"
+			tries=$((MAX_FAILS - 1))
+		elif [ $tries -ge $((MAX_FAILS + BLOCKED_BOOTS)) ]; then
+			say "trying once more after $BLOCKED_BOOTS boots without the camera"
+			tries=$((MAX_FAILS - 1))
+		else
+			say "not loading: $MAX_FAILS attempts without a good run. Trying again after an update or $((MAX_FAILS + BLOCKED_BOOTS - tries)) more boots, or remove $MARKER"
+			set_marker $((tries + 1)) || say "can't write $MARKER"
+			setprop vendor.doha.camera.state blocked
+			exit 0
+		fi
+	fi
 fi
 
 # These modules know the camera hardware of one kernel build only
@@ -116,15 +130,20 @@ esac
 # the first two.
 [ -c $DEV/video0 ] && [ -c $DEV/video1 ] && [ ! -e $DEV/video2 ] || die "unexpected video nodes"
 
-set_marker || { rm -f $MARKER; die "can't write $MARKER, so a hang would repeat at every boot"; }
+set_marker $((tries + 1)) || { drop_attempt; die "can't write $MARKER, so a hang would repeat at every boot"; }
+armed=1
 mods="v4l2-cci videobuf2-dma-sg i2c-qcom-cci qcom-camss s5k2x5"
 [ $REAR = 0 ] || mods="$mods s5kgm1"
+[ $LENS = 0 ] || mods="$mods dw9768"
 for m in $mods; do
 	say "insmod $m"
 	insmod $M/$m.ko || die "insmod $m"
 done
 say "enabling the CCI (first register access)"
-if [ $REAR = 1 ]; then
+if [ $LENS = 1 ]; then
+	say "with the rear camera and its focus motor"
+	insmod $M/motorola-doha-camera.ko rear=1 lens=1 || die "insmod motorola-doha-camera rear=1 lens=1"
+elif [ $REAR = 1 ]; then
 	say "with the rear camera"
 	insmod $M/motorola-doha-camera.ko rear=1 || die "insmod motorola-doha-camera rear=1"
 else
@@ -138,22 +157,20 @@ wait_for 5 graph_complete || die "CAMSS has no complete media graph"
 sleep 1
 say "ready, starting the HAL"
 # From here the whole stack is loaded and the graph is complete, so a TERM (the
-# shutdown) is no hang: clear the marker, or it would block the camera at every
-# later boot. Before this point the trap is not set on purpose: a TERM during
-# the insmods or the waits above leaves a half-loaded stack, and then the marker
-# must stay. The trap comes before the setprop so that no window is left
-# between "ready" and the trap.
-trap 'say "stopped while the HAL was starting or running"; clear_marker; exit 0' TERM INT HUP
+# shutdown) is no hang: don't count this attempt. Before this point the trap is not set on
+# purpose: a TERM during the insmods or the waits above leaves a half-loaded
+# stack, and then the attempt must count. The trap comes before the setprop so
+# that no window is left between "ready" and the trap.
+trap 'say "stopped while the HAL was starting or running"; drop_attempt; exit 0' TERM INT HUP
 setprop vendor.doha.camera.state ready
 
 # A failure here makes init stop the HAL (doha-camera.rc)
-wait_for 10 hal_running || hal_failed "the HAL does not start"
+wait_for 10 hal_running || die "the HAL does not start"
 n=$WATCH
 while [ $n -gt 0 ]; do
 	sleep 1
-	hal_running || hal_failed "the HAL stopped"
+	hal_running || die "the HAL stopped"
 	n=$((n - 1))
 done
-rm -f $FAILS
 clear_marker
 say "the HAL has run for $WATCH s: done"

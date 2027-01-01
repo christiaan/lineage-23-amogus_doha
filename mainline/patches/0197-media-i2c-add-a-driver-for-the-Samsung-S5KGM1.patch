@@ -1,4 +1,4 @@
-From 97262ad6d7b33f00729d3937f9ff798afc6a4569 Mon Sep 17 00:00:00 2001
+From 3a723915f0d0e279a52f1e9ef832fce33dcb1a3b Mon Sep 17 00:00:00 2001
 From: Christiaan <christiaan@baartse.nl>
 Date: Mon, 21 Dec 2026 07:28:14 +0000
 Subject: [PATCH 197/199] media: i2c: add a driver for the Samsung S5KGM1
@@ -23,9 +23,9 @@ Derived, not known:
   exposure margin and the test pattern register (MIPI CCS 0x0600);
 - the pixel array size around the mode's window.
 
-The register settings are in s5kgm1-regs.h, which is not published, so
-this driver does not build without it. The focus actuator (a DW9767) is
-not part of this.
+The register settings are in s5kgm1-regs.h; this commit contains none of
+them. The focus actuator (a
+DW9767) is not part of this.
 
 Not tested on hardware yet.
 
@@ -38,10 +38,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 drivers/media/i2c/s5kgm1.c
 
 diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
-index ec4e291c8..dcb3bb2c4 100644
+index ae82b59b9..d92928cd6 100644
 --- a/drivers/media/i2c/Kconfig
 +++ b/drivers/media/i2c/Kconfig
-@@ -868,6 +868,16 @@ config VIDEO_S5K2X5
+@@ -870,6 +870,16 @@ config VIDEO_S5K2X5
  	  To compile this driver as a module, choose M here: the
  	  module will be called s5k2x5.
  

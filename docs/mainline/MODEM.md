@@ -502,7 +502,7 @@ before. PASS needs the two 0243 lines in that order after the run's marker,
 no `config request rejected`, and Wi-Fi connected again within
 `SSR_TIMEOUT`. No "waiting for firmware ready" line is INCONCLUSIVE
 ("race not hit", exit 3: Wi-Fi came up after FW_READY), not a FAIL: run
-again. Same token, one-shot consume and modem-restore guard as `go`.
+again. Same modem-restore guard as `go`.
 dyndbg is no substitute: `ath10k_dbg()` depends on the `debug_mask`
 module parameter, and this kernel has `CONFIG_ATH10K_DEBUG` off
 ("kconfig debug 0" at boot), so the two `ath10k_info` lines are the
@@ -537,7 +537,7 @@ qcom-open-daemons at the pinned commit (`radio-hal` `service.rs`,
 | Piece | What happens when MPSS stops and starts again |
 |---|---|
 | kernel QRTR name server (`CONFIG_QRTR`, in-kernel `ns.c`) | The modem's QRTR endpoint goes away with the remoteproc stop: the name server drops every service of that node (`DEL_SERVER` to every lookup, then `BYE`). The new MPSS boots and publishes its services again (`NEW_SERVER`: DMS, NAS, UIM, WMS, Voice, WDS, DPM, WDA, LOC, ...). Nothing in userspace restarts this. |
-| rmtfs (`-s`, in `doha-modem.rc`) | It does **not** exit: `run_rmtfs()` publishes its service once and loops; `BYE` and `DEL_CLIENT` from the dead node only log (`rmtfs_bye`, `rmtfs_del_client`, no state to drop). The new MPSS looks the RMTFS service up, finds the same socket, and opens its EFS files again (`-r`: read-only buffers, so the modem's EFS writes of the old session are lost, as at every boot). It exits only on `-ENETRESET` (its QRTR socket was reset); init then restarts it and its `-s` start of the remoteproc finds it busy, harmless. |
+| rmtfs (`-s`, in `doha-modem.rc`) | It does **not** exit: `run_rmtfs()` publishes its service once and loops; `BYE` and `DEL_CLIENT` from the dead node only log (`rmtfs_bye`, `rmtfs_del_client`, no state to drop). The new MPSS looks the RMTFS service up, finds the same socket, and opens its EFS files again. It gets the same buffers back, so the modem's EFS writes of the old session are **kept** in memory (corrected 2026-12-30: `storage_open()` returns a handle that is still open, and the restart logs show no close and the same handles); only a restart of rmtfs or the phone loses them. It exits only on `-ENETRESET` (its QRTR socket was reset); init then restarts it and its `-s` start of the remoteproc finds it busy, harmless. |
 | tqftpserv | Same: one QRTR service, `BYE` and `DEL_CLIENT` close that node's open transfers (`client_close_and_free`) and the loop goes on. The new MPSS asks again for its MCFG/PDC files (see "tqftpserv misses in the logcat: MCFG digests"). |
 | pd-mapper (`CONFIG_QCOM_PD_MAPPER`, in the kernel) | Stays registered; the booting MPSS asks it for its protection-domain list again (service 66). Nothing to do in userspace. |
 | IPA (0222, "IPA power across modem restarts") | Handles the modem's clock query and handshake; with 0222 no SoC reset (the open #328 question). |
@@ -589,6 +589,51 @@ use `dumpsys connectivity` (`ni{MOBILE ... CONNECTED`) and
 - No `setupDataCall refused` line is a failure: a refusal is the gate
   working (`DATA_SETTINGS_DISABLED`); it only shows Android asked.
 
+**The radio stayed off after every restart until #1029** (seen
+2026-12-27, image p1247, `~/doha/mainline/logs/modem-crash-noservice-2026-12-27/`).
+The WLAN firmware asserted during s2idle (`wal_css_handle_sleep_failure`)
+and took the modem down. An hour later the owner put the data-plan SIM in: SIM
+`LOADED`, but no reception and no operator name.
+- The restarted modem reports operating mode shutting-down (5) and stays
+  there. At a cold boot it also starts in that mode, but goes to low power by
+  itself 8 to 18 s after the HAL attaches (10 logs).
+- `radio-hal-open` reported `UNAVAILABLE` for it, and Android sends no
+  `setRadioPower` in that state, so nobody told the modem to go online.
+  p1226-ssr1, p1229-1 and p1230-1 ended the same way; those runs had no SIM
+  and `ssr-check.sh` didn't look.
+- By hand: `qmi-probe radio on` as root. The modem accepts it from
+  shutting-down and was registered on LTE about 1 s later.
+- Fix (qcom-open-daemons branch `ssr-radio-1029`): shutting-down counts as
+  radio off, at once after a modem restart and after 30 s at a cold boot.
+  Android then turns the radio on, unless airplane mode is on.
+- **Why at once:** the first version waited 10 s after a restart
+  (`~/doha/mainline/logs/ssr-radio-1029/`, 2026-12-27, data-plan SIM in,
+  `ssr-check.sh go --wifi-on`). Home LTE came back 12 s after the services
+  went away and the script passed, but mobile data could not be turned on
+  any more (`svc data enable` did nothing). The SIM had loaded while the
+  radio was unavailable; Android's `MultiSimSettingController` then clears
+  its state ("Radio unavailable on phone 0, clearing sub info initialized
+  flag") and leaves `defaultDataSubId=-1` (`dumpsys isub`; voice and SMS
+  too) until the next SIM load. Restarting the HAL repaired it.
+- **Second version, checked on the phone** the same day
+  (`~/doha/mainline/logs/ssr-radio-1029-v2/`): attached 20:25:20.99, going
+  online refused once (error 52, still starting) and accepted 0.5 s later,
+  home LTE at 22.5, 1.5 s after attach. The default data SIM stayed set and
+  mobile data came up when turned on. The script's only FAIL was Wi-Fi: the
+  screen was off, and then Android doesn't look for known networks on this
+  driver ("PNO is not available", #1031); it rejoined 5 s after the screen
+  went on. So keep the screen on for `--wifi-on`. Not tried: a real firmware
+  crash, a cold boot and airplane mode with this version.
+- To try a rebuilt HAL without flashing: copy it to a tmpfs mounted from
+  init's namespace (`nsenter -t 1 -m`; `/data` is nosuid, so init can't
+  start it from there), `chcon` it to the original's label and bind-mount it
+  over `/vendor/bin/hw/`. Do the same with `libril_core_rust.dylib.so`: the HAL
+  links it dynamically, and an old one with a new HAL crash-loops.
+- `ssr-check.sh` now fails if Android's `mRadioPowerState` (`dumpsys
+  telephony.registry`: 0 off, 1 on, 2 unavailable) isn't back to its value
+  from before the restart. That works without a SIM. It also
+  compares `defaultDataSubId`.
+
 **Failure signs**
 - `gsm.sim.state` stays `ABSENT`/`NOT_READY`: UIM service never came back
   or the card status/ICCID read failed; read logcat for the HAL's
@@ -636,14 +681,14 @@ that talks to the phone with adb. Modes:
   Exit 0 if all preflight checks pass ("preflight OK"), 1 otherwise.
 - `go`: preflight, then one modem restart and the post-check. Exit 0 when
   all post-checks pass, 1 when the post-check fails, 2 when it refuses
-  (no or stale token, failed preflight).
+  (failed preflight).
 - `selftest`: runs the script against a fake adb on the host. Touches no
   phone.
 - Any other argument: usage, exit 64.
 
-Env: `ADB` (default `adb`), `ANDROID_SERIAL`, `SSR_GO_TOKEN` (token file
-path), `SSR_TIMEOUT` (post-check wait, default 60 s), `SSR_POLL` (poll
-interval, default 2 s), `SSR_GUARD_S` (length of the phone-side guard, see
+Env: `ADB` (default `adb`), `ANDROID_SERIAL`, `SSR_TIMEOUT` (post-check wait, default 60 s), `SSR_POLL` (poll
+interval, default 2 s), `SSR_RADIO_S` (time between two equal reads of the
+radio state, default 3 s), `SSR_GUARD_S` (length of the phone-side guard, see
 below).
 
 The phone's shell is 32-bit (ANDROID-USERSPACE.md, "Shell arithmetic on the phone is 32-bit"), so
@@ -675,11 +720,9 @@ run `svc data disable` by hand.
 
 **What `go` needs before it runs:**
 
-- A token file, default `$HOME/doha/mainline/ssr-go-token` (or the path in
-  `SSR_GO_TOKEN`). Its first line must be today's date as `YYYY-MM-DD`
-  (local time). The owner creates it; the script only reads it. The token
-  is valid for that date only. Delete it after the run: the script does
-  not delete it.
+- The owner's go, in the chat. (Until 2026-12-27 this was a token file the
+  owner had to create for each run. Dropped at the owner's request: with
+  0222 the restart no longer resets the phone.)
 - The preflight passes twice: once before `adb root`, and again after
   `adb root` and `wait-for-device`, right before the trigger.
 - No SIM where data costs money in the phone.
@@ -704,13 +747,18 @@ WARN and does not restore; then restore by hand.
 (the #328 bug).
 
 **Post-check** (polls for up to `SSR_TIMEOUT` seconds for the modem to be
-`running`, then checks once):
+`running`, then up to `SSR_TIMEOUT` more for the radio, the default data SIM
+and the service state together; the rest is checked once):
 
 - Reset: adb gone for the whole timeout means the SoC reset (FAIL). Uptime
   lower than before means the phone rebooted (FAIL).
 - Modem remoteproc `running` again.
 - At least one `rmnet_data*` interface back.
 - `radio-hal-open` running.
+- Android's radio power state and default data SIM as before (#1029). `go`
+  refuses when the radio is already unavailable, or a loaded SIM has no
+  default data SIM, before the trigger: a failed run leaves that behind, and
+  a rerun would take it for normal. Reboot first.
 - Voice registration state (`mVoiceRegState`) as before the trigger.
   A change is a FAIL that says it may need more time: re-run `check`.
 - The dmesg lines after the trigger marker that match ipa, modem, rproc,
@@ -721,8 +769,8 @@ WARN and does not restore; then restore by hand.
 - No IPA/modem/rproc line with `error`, `fail`, `timeout` or `timed out`.
 
 **Reading the output.** Each check prints `PASS` or `FAIL`. `INFO` and
-`WARN` lines are not verdicts. The script has no INCONCLUSIVE verdict. A
-run whose only failures are "may need more time" or "not running within
+`WARN` lines are not verdicts. `INCONCLUSIVE` (exit 3) means that something
+couldn't be read, or that `--wifi-race` missed the race. A run whose only failures are "may need more time" or "not running within
 ...", with adb still reachable, is the one to repeat with `check` before
 drawing a conclusion. Exit 0 means every check passed. For a reset (adb
 gone, or uptime went back), read the pstore before anything else:
@@ -812,10 +860,10 @@ other units. The modem firmware in `/vendor` is the test unit's
 (`modem_a` backup); every doha should run the same Motorola firmware
 with its own EFS, but a unit on a different modem firmware release would
 pair its EFS with this firmware (untested; with `-r` nothing it does is
-written back). Mounting each phone's `modem_<slot>` instead, like the
-4.14 build's `/vendor/firmware_mnt`, would remove that and the firmware
-from the image; not done. The images still carry Qualcomm/Motorola
-firmware (as since M5): don't publish them.
+written back). Since #1091 each phone's own `modem_<slot>` is mounted instead, like
+the 4.14 build's `/vendor/firmware_mnt`, which removes that and the modem's
+firmware from the image (`FIRMWARE.md`). The images still carry small files of
+Motorola (touch, vibrator, speaker, GPU microcode): don't publish them.
 
 ### How it works
 
@@ -873,7 +921,8 @@ firmware (as since M5): don't publish them.
      (`ro.boot.slot_suffix` without the underscore).
   `fsg_a` and `fsg_b` are identical on the test unit (backup hashes),
   as are `modem_a` and `modem_b`.
-- **Firmware**, staged by `build.sh sync` like the zap shader
+- **Firmware** (until p1261; since #1091 `qcom/sm6125/motorola/doha` is a link to
+  the mounted modem partition, `FIRMWARE.md`), staged by `build.sh sync` like the zap shader
   (`stage-firmware.sh` with `FW_MODEM=1 FW_EFS=0 FW_WIFI=1`; the new
   `FW_EFS=0` leaves out the EFS copies and the serial, and `sync` stops
   if an `efs/` directory shows up anyway): `modem.mdt` + `.bNN`, the
@@ -940,7 +989,8 @@ Tried and dropped:
   carrier files would then be served from its own partition.
 - **Mounting NON-HLOS** at `/vendor/firmware_mnt`: the pinned tqftpserv
   only reads the remoteproc firmware directory, so it would serve
-  nothing without a patch.
+  nothing without a patch. (Since #1091 that directory is a link to the mount, so
+  no patch is needed.)
 - `ota_firewall/ruleset`, `ticf.bin`, `datablock/slid_00` are not on the
   modem partition nor in persist's top level (names only checked); the
   misses are expected and harmless.
@@ -1612,7 +1662,8 @@ IPv6 included); with the data-plan SIM in, data stays off too unless you
 want a data check afterwards (`svc data enable`, then disable again).
 Pick the config id from `pdc-list` on this phone with the SIM that is in.
 
-**5. Expected modem reset after Activate.** The modem restarts (subsystem
+**5. Expected modem reset after Activate.** (2026-12-30: our LineageOS logs show no
+restart after an Activate, see VOLTE-PLAN.md section 11.) The modem restarts (subsystem
 restart): the QMI sockets and `radio-hal-open` lose the service for tens
 of seconds, the SIM and registration come back by themselves, and the
 Activate indication may never arrive. The probe treats a timeout after

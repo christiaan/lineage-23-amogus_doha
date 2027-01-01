@@ -177,6 +177,18 @@ fpsnone fps_cut_mid_tag "short read"
 : > "$H";                                   fpsnone fps_empty "short read"
 head -c 20000 /dev/zero > "$H";             fpsnone fps_all_zero "no __UTAG_HEAD__"
 rm -f "$H";                                 fpsnone fps_missing_device "short read"
+# a read doesn't end where a tag does, and one tag is longer than a read:
+# fps_id at each offset around the 4096 bytes of the first one
+for l in 3900 3904 3908 3912 3916 3920 3924 3928 3932 3936 3940 3944 3948 3952 3956 3960 3964 3968 4090; do
+	{ tag __UTAG_HEAD__ "" 0; tag x "$(head -c $l /dev/zero | tr '\0' y)"; tag fps_id egis; tag fps_id2 fpc; tag __UTAG_TAIL__ "" 0; head -c 4096 /dev/zero; } > "$H"
+	fpsrun > "$t/w.out"; [ "$(cat "$t/w.out") $(grep -c 'fps_id2 differs: hex 66706300' "$t/kmsg.out")" = "0 vendor.doha.fps_id=egis 1" ] || echo "$l"
+done > "$t/window.out"
+doha_expect fps_across_reads "$(cat "$t/window.out")" ""
+# init waits for it: not a process per tag
+chain a=1 b=2 c=3 d=4 e=5 f=6 g=7 fps_id=fpc
+printf '#!/bin/sh\necho >> "$T/od.out"\nPATH=%s exec od "$@"\n' "$PATH" > "$t/bin/od"; chmod +x "$t/bin/od"; fpsrun > /dev/null
+doha_expect fps_reads "$(wc -l < "$t/od.out")" 1
+rm "$t/bin/od"
 # a real unit's hw image: DOHA_HW_BACKUP names a private backup (hw.img.zst),
 # decompressed to the tmp dir (never committed). This file is public, so no
 # default path: skipped when unset or not on this host

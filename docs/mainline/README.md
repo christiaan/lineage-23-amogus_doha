@@ -20,6 +20,7 @@ there), and the date of the newest commit touching the file
 - [WATCHDOG.md](WATCHDOG.md): hardware watchdog. Tickets #252, #87, #76, #256, #212, #157. No row. 2026-12-22.
 - [SPLASH-SMMU.md](SPLASH-SMMU.md): splash screen and apps_smmu. Tickets #149, #87. No row. 2026-12-04.
 - [SLOT-SWITCH-252.md](SLOT-SWITCH-252.md): booting mainline from slot B without a PC (design). Tickets #302, #252, #215. State: design only, nothing written to the phone; #252 is on master (#388). 2026-12-22.
+- [RECOVERY.md](RECOVERY.md): recovery inside the boot image. Tickets #1080, #257. State: installed on the test unit; updates by sideload keep /data; factory reset from Settings works. 2026-12-31.
 - [KERNEL-74-MOVE.md](KERNEL-74-MOVE.md): desk comparison of the p1222d kernel patches against the v7.4 rebase (#363), patch by patch.
 
 ## Display, touch and camera
@@ -31,12 +32,12 @@ there), and the date of the newest commit touching the file
 - [REAR-CAMERAS.md](REAR-CAMERAS.md): rear cameras, desk study. Tickets #127, #239. Covered by the camera row (rear driver patches 0195-0198). 2026-12-23.
 - [GPU-ISP.md](GPU-ISP.md): software ISP on the GPU. Tickets #239, #317, #87. No row of its own; the camera row is "ours, streams". 2026-12-20.
 - [VIDEO.md](VIDEO.md): Venus video decode and encode. Tickets #238, #223, #87, #239, #221. State: works (H.264 decode and encode); HEVC through Codec2 stalls, cause candidates and v4l2_codec2 patch 0005 (backlog 1031). 2026-12-24.
-- [HIMAX-TEST-PLAN.md](HIMAX-TEST-PLAN.md): review of the HX83112A panel and touch code for the Himax variant, and the test plan for that unit (#237).
+- [HIMAX-TEST-PLAN.md](HIMAX-TEST-PLAN.md): review of the HX83112A panel and touch code for the Himax variant, and the test plan for that unit (#237). State: panel and touch work there; suspend, five fingers and the facts passed with himax-6a; sound failed there, himax-6d tries again and has not run yet. 2026-12-30.
 
 ## Audio and peripherals
 
 - [AUDIO.md](AUDIO.md): audio on mainline: APR, ADSP, codec, speaker and call audio. Tickets #224, #189, #194, #155, #268, #266, #87. State: works (#155, #189; call audio #266, #268). 2026-12-23.
-- [HAPTICS.md](HAPTICS.md): AW8695 haptics and the vibrator HAL. Tickets #234, #227. State: probes and drives the chip; not yet felt by a person. 2026-12-22.
+- [HAPTICS.md](HAPTICS.md): AW8695 haptics and the vibrator HAL. Tickets #234, #227. State: driver works (felt on the Himax phone); the test unit's motor is broken; boosted clicks felt on the Himax phone, not as stronger; not tested through Android. 2026-12-28.
 - [LIGHTS.md](LIGHTS.md): lights HAL and notification LED. Tickets #236, #285, #204, #159. State: status LED master (#381), p1222c PASS; LED not yet looked at. 2026-12-22.
 - [NFC.md](NFC.md): NXP PN553 NFC. Tickets #235, #232, #224. State: partial; powers up and answers NCI reset. 2026-12-23.
 - [SENSORS.md](SENSORS.md): sensors via the ADSP SSC and the AP side. Tickets #132, #225, #156, #87, #224, #268, #256. State: SSC lists sensors (works, listing); AP side partial. 2026-12-23.
@@ -70,8 +71,8 @@ there), and the date of the newest commit touching the file
 
 ## Packaging and updates
 
-- [PACKAGING.md](PACKAGING.md): packaging and updates for the mainline image. Tickets #252, #302, #259, #257, #231, #87, #256. State: docs and scripts; OTA design is a proposal (#252 on master). 2026-12-23.
-- [FIRMWARE.md](FIRMWARE.md): vendor firmware for the mainline images. Tickets #155, #151, #87, #180, #150, #259, #234. No row; each firmware is covered in its subsystem row. 2026-12-22.
+- [PACKAGING.md](PACKAGING.md): packaging and updates for the mainline image. Tickets #252, #302, #259, #257, #231, #87, #256. State: docs and scripts; OTA design is a proposal (#252 on master); section 8: sideload zip from LineageOS recovery, first install and data-keeping update pass on the test unit (FocalTech/FPC only). 2027-01-01.
+- [FIRMWARE.md](FIRMWARE.md): vendor firmware: the phone's own partitions (Android image), extraction (kernel-only images). Tickets #155, #151, #87, #180, #150, #259, #234, #1091. No row; each firmware is covered in its subsystem row. 2027-01-01.
 - [ANDROID-USERSPACE.md](ANDROID-USERSPACE.md): Android 17 userspace on a mainline kernel (HALs, radio service, milestones M1-M7). Tickets #302, #195, #254, #194, #176, #231, #201, #222. State: radio service runs (#222); other milestones mixed, see the flags below. 2026-12-23.
 - [LINEAGE-PARITY.md](LINEAGE-PARITY.md): what behaves differently for a user from the regular LineageOS 24.0 build, with the fix for each row. From the built images, not checked on the phone. #87. 2026-12-26.
 - [RIL-WORKLIST.md](RIL-WORKLIST.md): every radio HAL method (real, stub OK, not supported) crossed with when Android calls it, and the gaps by ticket. Tickets #360, #281, #295. 2026-12-23.

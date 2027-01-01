@@ -1,0 +1,107 @@
+From 1915c174bbb8806f26f26f5cb5943f14fe679770 Mon Sep 17 00:00:00 2001
+From: Marco Ziliani <rylos78@gmail.com>
+Date: Wed, 30 Dec 2026 13:11:42 +0000
+Subject: [PATCH] libcamera: camera_lens: Close the lens subdev when not in use
+
+Lens drivers power the lens when the subdev is opened. CameraLens opens it
+in init() and keeps it open as long as the camera manager lives, which on
+Android is as long as the camera provider runs: always. With the DW9767's
+new kernel driver the focus motor and the sensor would then keep their
+power for good.
+
+Close the subdev at the end of init(), add open() and close(), and let
+setFocusPosition() open it when needed. Nothing here sets a focus position
+yet, so the lens stays without power, where it was until now.
+
+This is patch 1/2 of an RFC on the list, unchanged. Patch 2/2 is for the
+IPU3. The simple pipeline handler will have to open the lens at start and
+close it at stop once it has a focus algorithm. Drop this when the kernel
+powers lenses with the stream (under discussion on linux-media).
+
+Link: https://lists.libcamera.org/pipermail/libcamera-devel/2026-October/063062.html
+Tested-by: Naushir Patuck <naush@raspberrypi.com>
+Signed-off-by: Marco Ziliani <rylos78@gmail.com>
+---
+ include/libcamera/internal/camera_lens.h |  2 ++
+ src/libcamera/camera_lens.cpp            | 42 ++++++++++++++++++++++++
+ 2 files changed, 44 insertions(+)
+
+diff --git a/include/libcamera/internal/camera_lens.h b/include/libcamera/internal/camera_lens.h
+index f347c5e..f63bcfa 100644
+--- a/include/libcamera/internal/camera_lens.h
++++ b/include/libcamera/internal/camera_lens.h
+@@ -27,6 +27,8 @@ public:
+ 	~CameraLens();
+ 
+ 	int init();
++	int open();
++	void close();
+ 	int setFocusPosition(int32_t position);
+ 
+ 	const std::string &model() const { return model_; }
+diff --git a/src/libcamera/camera_lens.cpp b/src/libcamera/camera_lens.cpp
+index ccc2a6a..7be5bfd 100644
+--- a/src/libcamera/camera_lens.cpp
++++ b/src/libcamera/camera_lens.cpp
+@@ -73,9 +73,47 @@ int CameraLens::init()
+ 		return ret;
+ 
+ 	model_ = subdev_->model();
++
++	/*
++	 * Lens drivers commonly keep the lens powered for as long as the
++	 * subdev is open, and the lens power often depends on the camera
++	 * sensor (e.g. through a runtime PM device link). Close the subdev
++	 * until the lens is actually used, so that a long-lived camera
++	 * manager doesn't keep the lens and the sensor powered.
++	 */
++	subdev_->close();
++
+ 	return 0;
+ }
+ 
++/**
++ * \brief Open the lens subdev
++ *
++ * Pipeline handlers call this function when the camera starts, to power the
++ * lens for the duration of the capture session. The subdev is also opened on
++ * demand by setFocusPosition().
++ *
++ * \return 0 on success or a negative error code otherwise
++ */
++int CameraLens::open()
++{
++	if (subdev_->isOpen())
++		return 0;
++
++	return subdev_->open();
++}
++
++/**
++ * \brief Close the lens subdev
++ *
++ * Pipeline handlers call this function when the camera stops, to let the lens
++ * driver power the lens down.
++ */
++void CameraLens::close()
++{
++	subdev_->close();
++}
++
+ /**
+  * \brief This function sets the focal point of the lens to a specific position.
+  * \param[in] position The focal point of the lens
+@@ -86,6 +124,10 @@ int CameraLens::init()
+  */
+ int CameraLens::setFocusPosition(int32_t position)
+ {
++	int ret = open();
++	if (ret)
++		return ret;
++
+ 	ControlList lensCtrls(subdev_->controls());
+ 	lensCtrls.set(V4L2_CID_FOCUS_ABSOLUTE, static_cast<int32_t>(position));
+ 
+-- 
+2.53.0
+

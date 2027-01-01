@@ -1,0 +1,133 @@
+From 815d1fc829b8fb31225cc29781fba3f9894cdef9 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 31 Dec 2026 14:53:46 +0000
+Subject: [PATCH] android: Longer frames for photos in the dark
+
+The HAL kept every frame at 33.3 ms if the app's range reaches 30 fps. So the
+exposure stopped there, and a photo in the dark got all its light from the
+gain, or stayed dark. The vendor's HAL offers [7, 30] and uses it for the
+preview of the camera app.
+
+Offer [8, 30] instead of [15, 30], and use the whole range if the stream set has
+a photo and no video encoder, and the capture intent isn't a video: an app can
+also record from a preview stream, through the GPU. CameraX then asks for the
+intent of its video. How dark it must be is up to the exposure modes of the
+tuning files. Other sets stay at 33.3 ms.
+
+Always send limits, also for a request without a range. Without them the IPA
+would take the longest frame that the exposure modes allow, for video too.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/android/camera_capabilities.cpp |  8 ++++--
+ src/android/camera_device.cpp       | 43 ++++++++++++++++++++++-------
+ src/android/camera_device.h         |  4 +++
+ 3 files changed, 43 insertions(+), 12 deletions(-)
+
+diff --git a/src/android/camera_capabilities.cpp b/src/android/camera_capabilities.cpp
+index 40aed75..0b217a4 100644
+--- a/src/android/camera_capabilities.cpp
++++ b/src/android/camera_capabilities.cpp
+@@ -1632,8 +1632,12 @@ int CameraCapabilities::initializeStaticMetadata()
+ 	 * smaller than 10^9 / minFps.
+ 	 */
+ 	int32_t minFps = std::ceil(1e9 / maxFrameDuration_);
+-	/* Apps use this range for the preview: don't let it get any slower */
+-	minFps = std::max(minFps, std::min(15, maxYUVFps));
++	/*
++	 * Apps use this range for the preview: don't let it get any slower.
++	 * 1/8 s is for photos in the dark; without a photo in the stream set
++	 * CameraDevice::processControls() keeps to 30 fps.
++	 */
++	minFps = std::max(minFps, std::min(8, maxYUVFps));
+ 	std::vector<int32_t> availableAeFpsTarget = {
+ 		minFps, maxYUVFps, maxYUVFps, maxYUVFps,
+ 	};
+diff --git a/src/android/camera_device.cpp b/src/android/camera_device.cpp
+index e3c05be..4a9082c 100644
+--- a/src/android/camera_device.cpp
++++ b/src/android/camera_device.cpp
+@@ -855,6 +855,8 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
+ 	 *   keeps the full size source and its field of view.
+ 	 */
+ 	fullSource_ = false;
++	photoOnly_ = jpegStream != nullptr;
++	videoIntent_ = false;
+ 	std::vector<Camera3StreamConfig> merged;
+ 	Camera3StreamConfig source;
+ 	Size largest;
+@@ -870,6 +872,8 @@ int CameraDevice::configureStreams(camera3_stream_configuration_t *stream_list)
+ 
+ 		for (const auto &stream : streamConfig.streams) {
+ 			const bool still = stream.stream == jpegStream;
++			if (stream.stream->usage & GRALLOC_USAGE_HW_VIDEO_ENCODER)
++				photoOnly_ = false;
+ 			if (!still) {
+ 				const Size size(stream.stream->width,
+ 						stream.stream->height);
+@@ -1165,20 +1169,39 @@ int CameraDevice::processControls(Camera3RequestDescriptor *descriptor)
+ 		}
+ 	}
+ 
+-	if (settings.getEntry(ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &entry) &&
+-	    entry.count == 2 && entry.data.i32[0] > 0 && entry.data.i32[1] > 0 &&
+-	    camera_->controls().find(controls::FrameDurationLimits.id()) !=
+-		    camera_->controls().end()) {
++	/* The still picture of a video doesn't end the video */
++	if (settings.getEntry(ANDROID_CONTROL_CAPTURE_INTENT, &entry) &&
++	    entry.count == 1 &&
++	    *entry.data.u8 != ANDROID_CONTROL_CAPTURE_INTENT_STILL_CAPTURE)
++		videoIntent_ = *entry.data.u8 == ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_RECORD ||
++			       *entry.data.u8 == ANDROID_CONTROL_CAPTURE_INTENT_VIDEO_SNAPSHOT;
++
++	if (camera_->controls().find(controls::FrameDurationLimits.id()) !=
++	    camera_->controls().end()) {
++		/* For a request without a range, or with nonsense in it */
++		int32_t minFps = 15, maxFps = 30;
++		if (settings.getEntry(ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &entry) &&
++		    entry.count == 2 && entry.data.i32[0] > 0 && entry.data.i32[1] > 0) {
++			minFps = entry.data.i32[0];
++			maxFps = entry.data.i32[1];
++		}
++
+ 		/*
+ 		 * At most 33.3 ms if the range reaches 30 fps: in the dark AE
+ 		 * would otherwise slow the frames down to the low end of the
+-		 * range (15 fps for [15, 30]) before it raises the gain. The
+-		 * gain goes up instead. A range entirely under 30 fps, such as
+-		 * [10, 24], is the app's choice and is kept as it is.
++		 * range (8 fps for [8, 30]). The gain goes up instead. A range
++		 * entirely under 30 fps, such as [10, 24], is the app's choice
++		 * and is kept as it is.
++		 *
++		 * But a photo needs the light: with a photo and no video in the
++		 * stream set the whole range is used. A video that an app takes
++		 * from a preview stream through the GPU doesn't show there, but
++		 * in the capture intent. The exposure modes of the tuning files
++		 * say how much gain comes before longer frames.
+ 		 */
+-		const int64_t minDuration = 1000000 / entry.data.i32[1];
+-		int64_t maxDuration = 1000000 / entry.data.i32[0];
+-		if (entry.data.i32[1] >= 30)
++		const int64_t minDuration = 1000000 / maxFps;
++		int64_t maxDuration = 1000000 / minFps;
++		if (maxFps >= 30 && (!photoOnly_ || videoIntent_))
+ 			maxDuration = std::min<int64_t>(maxDuration, 33333);
+ 		const std::array<int64_t, 2> limits{ minDuration, maxDuration };
+ 		controls.set(controls::FrameDurationLimits, limits);
+diff --git a/src/android/camera_device.h b/src/android/camera_device.h
+index f452866..d9931a3 100644
+--- a/src/android/camera_device.h
++++ b/src/android/camera_device.h
+@@ -132,6 +132,10 @@ private:
+ 	std::vector<CameraStream> streams_;
+ 	/* The streams are made from the full size picture, see configureStreams() */
+ 	bool fullSource_ = false;
++	/* A photo and no video in the stream set: frames may take longer in the dark */
++	bool photoOnly_ = false;
++	/* The last request that wasn't for a still picture was for a video */
++	bool videoIntent_ = false;
+ 
+ 	libcamera::Mutex descriptorsMutex_ LIBCAMERA_TSA_ACQUIRED_AFTER(stateMutex_);
+ 	std::queue<std::unique_ptr<Camera3RequestDescriptor>> descriptors_

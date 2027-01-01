@@ -22,8 +22,8 @@
 #     the #302 SIGN pair (discharge to 60 %, charge-check inside the 30-80 % window
 #     of PR 748: the SIGN case needs the battery at 40-70 %, which only
 #     discharge-run.sh gets it to).
-#     doze-check (item 651, owner present) and ssr-check go (#328, only with the
-#     owner's token file) sit after the SIGN pair.
+#     doze-check (item 651, owner present) and ssr-check go (#328, only after the
+#     owner's go in the chat) sit after the SIGN pair.
 #  2. usb-mode-check.sh then usb-unbind-check.sh (item 795) last of the cable-in
 #     ones (#254): usb-unbind-check switches the USB
 #     gadget, the host port may wedge (needs `doha83-usb-port reset` or a replug),
@@ -64,7 +64,7 @@ A=$(cd "$(dirname "$0")" && pwd)
 #                    row min stays 60; with --cap it is discharge_min (rate 6 min/point).
 #  charge-check      2.5 min (150 s of samples)     p1223q-2-chg, 2026-12-23 (charge.tsv, uptime 1-150)
 #  doze-check        no run yet (header: NOT yet run on the phone); 15 min is an ESTIMATE (item 651)
-#  ssr-check go      no run yet; needs the owner's ssr-go-token (item 655); 5 min ESTIMATE
+#  ssr-check go      no run yet; needs the owner's go in the chat (item 655); 5 min ESTIMATE
 #  usb-mode-check    no run yet; read-only, 3 min ESTIMATE (item 795)
 #  eas-ab-365        no run yet; 2 x 20 min windows + overhead, 45 min ESTIMATE (836a)
 #  usb-unbind-check  no run yet                     -
@@ -76,7 +76,7 @@ bt-s2idle-check|35|in|no|root|794|2700|bt-s2idle-check.sh run <tag>-bts
 discharge-run|60|in|no|root|794+allow_control|3900|discharge-run.sh run <tag>-dis --to 60
 charge-check|10|in|no|root|794+allow_control|900|charge-check.sh run <tag>-sign
 doze-check|15|in|yes|root|794|900|doze-check.sh run --cable-in <tag>-doze
-ssr-check|5|in|token|root|794|600|ssr-check.sh go
+ssr-check|5|in|go|root|794|600|ssr-check.sh go
 usb-mode-check|3|in|no|root|794|300|usb-mode-check.sh run <tag>-mode
 usb-unbind-check|5|in|no|root|729rc|900|usb-unbind-check.sh run <tag>-unbind
 pwrkey-wake-check|5|out|yes|root|794|600|PW_TCP=<ip>:5555 pwrkey-wake-check.sh run <tag>-pwr

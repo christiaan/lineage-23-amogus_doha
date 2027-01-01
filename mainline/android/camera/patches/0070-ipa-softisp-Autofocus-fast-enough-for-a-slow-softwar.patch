@@ -1,0 +1,1040 @@
+From d34f03999f8ab48aba2154f2214fff91f25e935a Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 13:57:00 +0000
+Subject: [PATCH] ipa: softisp: Autofocus fast enough for a slow software ISP
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The search of the previous patches is the IPU3's: from position 0 in steps
+of 30 to the peak, then around it in steps of 1, one step for every 4th frame.
+Fed with the contrast measured on the Moto G8 Plus, at the 12 to 20 pictures a
+second of its CPU, that takes 16 to 27 seconds, and it runs again when the
+picture changes by 10%. In fact it never gets there: the lens rests in the
+middle of its range (512 of 256 to 768), the search takes that first picture
+for the one at position 0, finds everything after it worse, and ends at the
+far end. It also takes the contrast of a frame for that of the last position asked
+for, while a few frames were still on their way.
+
+Replace it for the software ISP:
+
+- The lens positions form a grid of 8 steps over the range of the driver.
+  The search starts where the lens is, climbs to the peak until the contrast is
+  clearly lower on both sides, and calculates the top from the three
+  positions around it. That is 4 to 6 positions for most pictures, and 9 if there
+  is nothing to focus on; then the lens goes to its rest position.
+- Only frames exposed with the lens at rest count, and during the search
+  every frame is measured.
+- The contrast is relative to the brightness, so the exposure control doesn't
+  look like a change of the focus. The first search waits for the exposure.
+- In continuous mode, a new search starts when the contrast or the
+  brightness of the scene has changed by half, and the picture is steady
+  again (or after 12 measurements, if it isn't).
+- The middle quarter of the picture counts, or the windows of AfWindows.
+- Another window doesn't cut a scan short in continuous mode, or an app that
+  lets it follow something would keep the search from ever ending. It
+  counts for the next scan, 60 frames after the last one at the earliest. One
+  that hardly moves is the same window. Only a new trigger can start a
+  running scan again, and only in its first 60 frames.
+- A pause before a scan has measured anything puts the lens back.
+- Pause and trigger act once, as their documentation says and Barnabás
+  Pőcze asked for in the review of v5. Manual is the default mode, also
+  from that review.
+- The state, the pause state, and the lens position are reported,
+  the last where the lens was and not where it was sent.
+- LensPosition is in dioptres, by the tuning file's map. The one of the S5KGM1
+  is a guess until it has been measured.
+- A lens that never comes to rest or fails ends the search after 60 frames.
+
+Without a lens there are no focus controls and no focus statistics, and
+the algorithm does nothing.
+
+The new class is separate from AfAlgorithm in libipa, which is waiting for
+its next version on the list.
+
+Link: https://lists.libcamera.org/pipermail/libcamera-devel/2026-December/064486.html
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/ipa/softisp/algorithms/af.cpp         | 296 ++++++++++++++++-
+ src/ipa/softisp/algorithms/af.h           |  33 +-
+ src/ipa/softisp/algorithms/af_search.cpp  | 379 ++++++++++++++++++++++
+ src/ipa/softisp/algorithms/af_search.h    | 132 ++++++++
+ src/ipa/softisp/algorithms/meson.build    |   1 +
+ src/ipa/softisp/data/s5kgm1-nocolour.yaml |   6 +
+ src/ipa/softisp/data/s5kgm1.yaml          |   6 +
+ 7 files changed, 835 insertions(+), 18 deletions(-)
+ create mode 100644 src/ipa/softisp/algorithms/af_search.cpp
+ create mode 100644 src/ipa/softisp/algorithms/af_search.h
+
+diff --git a/src/ipa/softisp/algorithms/af.cpp b/src/ipa/softisp/algorithms/af.cpp
+index 5c93b72f..236b6f94 100644
+--- a/src/ipa/softisp/algorithms/af.cpp
++++ b/src/ipa/softisp/algorithms/af.cpp
+@@ -7,12 +7,18 @@
+ 
+ #include "af.h"
+ 
++#include <algorithm>
++#include <cmath>
++
++#include <linux/v4l2-controls.h>
++
+ #include <libcamera/base/log.h>
+ 
+ #include <libcamera/control_ids.h>
+ 
+ #include "libcamera/internal/software_isp/debayer_params.h"
+ #include "libcamera/internal/software_isp/swisp_stats.h"
++#include "libcamera/internal/value_node.h"
+ 
+ namespace libcamera {
+ 
+@@ -20,17 +26,119 @@ namespace ipa::softisp::algorithms {
+ 
+ LOG_DEFINE_CATEGORY(IPASoftIspAf)
+ 
+-int Af::init(IPAContext &context, [[maybe_unused]] const ValueNode &tuningData)
++namespace {
++
++/* Without a map: the nearest position is at 10 cm, the rest position far away */
++constexpr double kDefaultNear = 10.0;
++
++/* Don't focus before the exposure has settled, but start after 8 updates */
++constexpr double kExposureChange = 1.15;
++constexpr unsigned int kMaxExposures = 8;
++
++/* Windows that overlap this much are the same target */
++constexpr double kSameWindow = 0.7;
++
++double area(const Rectangle &r)
++{
++	return static_cast<double>(r.width) * r.height;
++}
++
++bool sameTarget(const std::vector<Rectangle> &a, const std::vector<Rectangle> &b)
++{
++	return std::equal(a.begin(), a.end(), b.begin(), b.end(),
++			  [](const Rectangle &x, const Rectangle &y) {
++				  return area(x.boundedTo(y)) >=
++					 kSameWindow * std::max(area(x), area(y));
++			  });
++}
++
++} /* namespace */
++
++/*
++ * The tuning data, both optional:
++ * - map: pairs of the distance in dioptres (one over metres) and the lens
++ *   position, from far to near. The lens position must go up.
++ * - range: the first and last lens position to search. Default is the range
++ *   of the driver.
++ */
++int Af::init(IPAContext &context, const ValueNode &tuningData)
+ {
+-	/* Informs that lens controls can get focus data */
++	const auto lens = context.lensControls.find(V4L2_CID_FOCUS_ABSOLUTE);
++	if (lens == context.lensControls.end()) {
++		LOG(IPASoftIspAf, Debug) << "No lens, no autofocus";
++		return 0;
++	}
++
++	const int32_t min = lens->second.min().get<int32_t>();
++	const int32_t max = lens->second.max().get<int32_t>();
++	const int32_t rest = lens->second.def().get<int32_t>();
++	rest_ = rest;
++
++	range_ = tuningData["range"].get<std::vector<int32_t>>();
++	if (range_ && (range_->size() != 2 || (*range_)[0] >= (*range_)[1])) {
++		LOG(IPASoftIspAf, Error) << "Invalid focus range";
++		return -EINVAL;
++	}
++
++	const auto map = tuningData["map"].get<std::vector<double>>();
++	if (map) {
++		bool valid = map->size() >= 4 && map->size() % 2 == 0;
++		for (size_t i = 0; valid && i < map->size(); i += 2) {
++			valid = !i || ((*map)[i] > (*map)[i - 2] && (*map)[i + 1] > (*map)[i - 1]);
++			map_.append((*map)[i], (*map)[i + 1]);
++		}
++		if (!valid) {
++			LOG(IPASoftIspAf, Error) << "Invalid focus map";
++			return -EINVAL;
++		}
++	} else if (rest < max) {
++		map_.append(0.0, rest);
++		map_.append(kDefaultNear, max);
++	} else {
++		map_.append(0.0, min);
++		map_.append(kDefaultNear, std::max(max, min + 1));
++	}
++	inverseMap_ = map_.inverse().first;
++
++	search_.setRange(range_ ? std::clamp((*range_)[0], min, max) : min,
++			 range_ ? std::clamp((*range_)[1], min, max) : max, rest);
++
+ 	context.afEnabled = true;
+ 
+-	return afAlgo_.init(context.ctrlMap);
++	const Pwl::Interval domain = map_.domain();
++	context.ctrlMap[&controls::AfMode] =
++		ControlInfo({ { static_cast<int32_t>(controls::AfModeManual),
++				static_cast<int32_t>(controls::AfModeAuto),
++				static_cast<int32_t>(controls::AfModeContinuous) } },
++			    static_cast<int32_t>(controls::AfModeManual));
++	context.ctrlMap[&controls::AfTrigger] = ControlInfo(controls::AfTriggerValues);
++	context.ctrlMap[&controls::AfPause] = ControlInfo(controls::AfPauseValues);
++	context.ctrlMap[&controls::AfMetering] = ControlInfo(controls::AfMeteringValues);
++	context.ctrlMap[&controls::AfWindows] =
++		ControlInfo(Rectangle{}, Rectangle(65535, 65535, 65535, 65535), Rectangle{});
++	context.ctrlMap[&controls::LensPosition] =
++		ControlInfo(static_cast<float>(domain.start),
++			    static_cast<float>(domain.end), dioptres(rest));
++
++	return 0;
+ }
+ 
+-int Af::configure(IPAContext &context, const IPAConfigInfo &configInfo)
++int Af::configure(IPAContext &context, [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
+-	afAlgo_.configure(context.activeState.af, context.ctrlMap, configInfo.lensControls);
++	if (!context.afEnabled)
++		return 0;
++
++	search_.reset();
++	windows_.clear();
++	requestedWindows_.clear();
++	metering_ = false;
++	lastExposure_ = 0;
++	exposures_ = 0;
++	settled_ = false;
++	reported_ = rest_;
++
++	context.activeState.af.focus = search_.position();
++	context.activeState.af.mode = ipa::af::AfMode::Auto;
+ 
+ 	return 0;
+ }
+@@ -40,31 +148,185 @@ void Af::queueRequest(IPAContext &context,
+ 		      [[maybe_unused]] IPAFrameContext &frameContext,
+ 		      const ControlList &controls)
+ {
+-	afAlgo_.queueRequest(context.activeState.af, controls);
++	if (!context.afEnabled)
++		return;
++
++	const auto metering = controls.get(controls::AfMetering);
++	if (metering)
++		metering_ = *metering == controls::AfMeteringWindows;
++	const auto windows = controls.get(controls::AfWindows);
++	if (windows)
++		requestedWindows_ = { windows->begin(), windows->end() };
++
++	std::vector<Rectangle> wanted;
++	if (metering_)
++		std::copy_if(requestedWindows_.begin(), requestedWindows_.end(),
++			     std::back_inserter(wanted),
++			     [](const Rectangle &r) { return !r.isNull(); });
++	const bool newTarget = !sameTarget(wanted, windows_);
++	const unsigned int scans = search_.scans();
++
++	if (const auto mode = controls.get(controls::AfMode))
++		search_.setMode(*mode);
++	if (const auto trigger = controls.get(controls::AfTrigger))
++		search_.trigger(*trigger, newTarget);
++	if (const auto pause = controls.get(controls::AfPause))
++		search_.pause(*pause);
++	if (const auto position = controls.get(controls::LensPosition))
++		search_.moveTo(std::lround(map_.eval(map_.domain().clamp(*position))));
++	if (newTarget && search_.scans() == scans)
++		search_.restart();
++
++	/* One scan has one target: another one waits for the next scan */
++	if (search_.scans() != scans)
++		windows_ = std::move(wanted);
++
++	context.activeState.af.focus = search_.position();
+ }
+ 
+-void Af::prepare([[maybe_unused]] IPAContext &context,
++void Af::prepare(IPAContext &context,
+ 		 [[maybe_unused]] const uint32_t frame,
+ 		 [[maybe_unused]] IPAFrameContext &frameContext,
+ 		 DebayerParams *params)
+ {
+-	params->focusStats = DebayerParams::FocusStats::WithOthers;
++	params->focusStats = DebayerParams::FocusStats::Off;
++	if (!context.afEnabled)
++		return;
++
++	switch (search_.need()) {
++	case AfSearch::Need::Nothing:
++		break;
++	case AfSearch::Need::Sometimes:
++		params->focusStats = DebayerParams::FocusStats::WithOthers;
++		break;
++	case AfSearch::Need::EveryFrame:
++		params->focusStats = DebayerParams::FocusStats::EveryFrame;
++		break;
++	}
++}
++
++/*
++ * The contrast of the zones to focus on: the mean square of the gradient, over
++ * the square of the mean brightness, so that a change of the exposure or of
++ * the light doesn't look like one of the focus.
++ */
++std::optional<AfSearch::Sample>
++Af::measure(const IPAContext &context, const IPAFrameContext &frameContext,
++	    const SwIspStats *stats) const
++{
++	const int columns = SwIspStats::kFocusColumns;
++	const int rows = SwIspStats::kFocusRows;
++	const Rectangle &area = stats->focusWindow;
++	std::array<double, SwIspStats::kFocusColumns * SwIspStats::kFocusRows> weights{};
++
++	if (area.isNull())
++		return std::nullopt;
++
++	/* The part of each zone that a window covers, or the nearest zone */
++	for (const Rectangle &window : windows_) {
++		const Rectangle w =
++			window.transformedBetween(context.sensorInfo.analogCrop,
++						  Rectangle(context.sensorInfo.outputSize));
++		const double width = static_cast<double>(area.width) / columns;
++		const double height = static_cast<double>(area.height) / rows;
++		const double x0 = (w.x - area.x) / width, x1 = x0 + w.width / width;
++		const double y0 = (w.y - area.y) / height, y1 = y0 + w.height / height;
++		double covered = 0;
++
++		for (int row = 0; row < rows; row++) {
++			for (int column = 0; column < columns; column++) {
++				const double part =
++					std::max(0.0, std::min(x1, column + 1.0) - std::max(x0, column + 0.0)) *
++					std::max(0.0, std::min(y1, row + 1.0) - std::max(y0, row + 0.0));
++				double &weight = weights[row * columns + column];
++				weight = std::max(weight, part);
++				covered += part;
++			}
++		}
++
++		if (covered <= 0) {
++			const int column = std::clamp<int>(std::floor((x0 + x1) / 2), 0, columns - 1);
++			const int row = std::clamp<int>(std::floor((y0 + y1) / 2), 0, rows - 1);
++			weights[row * columns + column] = 1;
++		}
++	}
++
++	/* The middle: a quarter of the picture */
++	if (windows_.empty())
++		for (int row = rows / 4; row < rows - rows / 4; row++)
++			for (int column = columns / 4; column < columns - columns / 4; column++)
++				weights[row * columns + column] = 1;
++
++	double gradient = 0, luminance = 0, samples = 0;
++	for (size_t i = 0; i < weights.size(); i++) {
++		gradient += weights[i] * stats->focusZones[i].gradient;
++		luminance += weights[i] * stats->focusZones[i].luminance;
++		samples += weights[i] * stats->focusZones[i].samples;
++	}
++	if (samples <= 0)
++		return std::nullopt;
++
++	/* The luminance has 12 bits, the black level 8 */
++	const double brightness =
++		std::max(luminance / samples - context.activeState.blc.level * 16, 1.0);
++	const double exposure = frameContext.sensor.exposure * frameContext.sensor.gain;
++
++	return AfSearch::Sample{
++		gradient / samples / (brightness * brightness),
++		brightness / std::max(exposure, 1e-9),
++		frameContext.lensPosition,
++	};
++}
++
++/* At the start of a session the exposure changes a lot at first */
++bool Af::exposureSettled(const IPAFrameContext &frameContext, const SwIspStats *stats)
++{
++	if (settled_ || !stats->valid)
++		return settled_;
++
++	const double exposure = frameContext.sensor.exposure * frameContext.sensor.gain;
++	const bool steady = exposure < lastExposure_ * kExposureChange &&
++			    lastExposure_ < exposure * kExposureChange;
++	lastExposure_ = exposure;
++	exposures_++;
++
++	/* The first update takes effect after the second statistics at best */
++	settled_ = (steady && exposures_ > 2) || exposures_ >= kMaxExposures;
++
++	return settled_;
++}
++
++float Af::dioptres(int32_t position) const
++{
++	return inverseMap_.eval(inverseMap_.domain().clamp(position));
+ }
+ 
+ void Af::process(IPAContext &context,
+-		 [[maybe_unused]] const uint32_t frame,
+-		 [[maybe_unused]] IPAFrameContext &frameContext,
++		 const uint32_t frame,
++		 IPAFrameContext &frameContext,
+ 		 const SwIspStats *stats,
+-		 [[maybe_unused]] ControlList &metadata)
++		 ControlList &metadata)
+ {
+-	if (!stats->focusValid)
++	if (!context.afEnabled)
+ 		return;
+ 
+-	double variance = 0;
+-	for (const SwIspStats::FocusZone &zone : stats->focusZones)
+-		variance += zone.gradient;
+-	LOG(IPASoftIspAf, Debug) << "Focus stats: " << variance;
+-	afAlgo_.process(context.activeState.af, variance);
++	/* The next frame may have overwritten the statistics already */
++	std::optional<AfSearch::Sample> sample;
++	if (stats->frame == frame && exposureSettled(frameContext, stats) && stats->focusValid)
++		sample = measure(context, frameContext, stats);
++
++	search_.process(sample);
++
++	context.activeState.af.focus = search_.position();
++
++	metadata.set(controls::AfMode, search_.mode());
++	metadata.set(controls::AfState, search_.state());
++	metadata.set(controls::AfPauseState, search_.pauseState());
++
++	/* Where the lens was, which can be on its way to another position */
++	if (frameContext.lensPosition)
++		reported_ = *frameContext.lensPosition;
++	metadata.set(controls::LensPosition, dioptres(reported_));
+ }
+ 
+ REGISTER_IPA_ALGORITHM(Af, "Af")
+diff --git a/src/ipa/softisp/algorithms/af.h b/src/ipa/softisp/algorithms/af.h
+index 32f33118..97e9fb56 100644
+--- a/src/ipa/softisp/algorithms/af.h
++++ b/src/ipa/softisp/algorithms/af.h
+@@ -7,8 +7,15 @@
+ 
+ #pragma once
+ 
++#include <optional>
++#include <vector>
++
++#include <libcamera/geometry.h>
++
+ #include "libipa/af.h"
++#include "libipa/pwl.h"
+ 
++#include "af_search.h"
+ #include "algorithm.h"
+ #include "ipa_context.h"
+ 
+@@ -38,7 +45,31 @@ public:
+ 		     ControlList &metadata) override;
+ 
+ private:
+-	AfAlgorithm afAlgo_;
++	std::optional<AfSearch::Sample> measure(const IPAContext &context,
++						const IPAFrameContext &frameContext,
++						const SwIspStats *stats) const;
++	bool exposureSettled(const IPAFrameContext &frameContext, const SwIspStats *stats);
++	float dioptres(int32_t position) const;
++
++	AfSearch search_;
++
++	/* Lens position by the reciprocal of the distance in metres, and back */
++	Pwl map_;
++	Pwl inverseMap_;
++	std::optional<std::vector<int32_t>> range_;
++
++	/* What to focus on, in the coordinates of the sensor. None: the middle */
++	std::vector<Rectangle> windows_;
++	std::vector<Rectangle> requestedWindows_;
++	bool metering_ = false;
++
++	/* The last known position of the lens; it starts at rest */
++	int32_t rest_ = 0;
++	int32_t reported_ = 0;
++
++	double lastExposure_ = 0;
++	unsigned int exposures_ = 0;
++	bool settled_ = false;
+ };
+ 
+ } /* namespace ipa::softisp::algorithms */
+diff --git a/src/ipa/softisp/algorithms/af_search.cpp b/src/ipa/softisp/algorithms/af_search.cpp
+new file mode 100644
+index 00000000..d1f45687
+--- /dev/null
++++ b/src/ipa/softisp/algorithms/af_search.cpp
+@@ -0,0 +1,379 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * The focus position: modes and search
++ */
++
++#include "af_search.h"
++
++#include <algorithm>
++#include <cmath>
++
++#include <libcamera/base/log.h>
++
++#include <libcamera/control_ids.h>
++
++namespace libcamera {
++
++namespace ipa::softisp::algorithms {
++
++LOG_DEFINE_CATEGORY(IPASoftIspAfSearch)
++
++/*
++ * The search climbs to the peak of the contrast on a coarse grid of lens
++ * positions, starting where the lens is, and calculates the top from the
++ * three positions around it. There is no fine scan: on this grid the peak is a
++ * few steps wide, and each step takes a few frames.
++ *
++ * A sample only counts if the lens stood still at the position asked for.
++ * The frames that were on their way when it moved have none.
++ */
++
++namespace {
++
++bool differs(double a, double b, double factor)
++{
++	a = std::max(a, 1e-9);
++	b = std::max(b, 1e-9);
++	return a > b * factor || b > a * factor;
++}
++
++} /* namespace */
++
++void AfSearch::setRange(int32_t min, int32_t max, int32_t rest)
++{
++	const bool first = min_ == max_;
++
++	min_ = min;
++	max_ = std::max(min, max);
++	rest_ = std::clamp(rest, min_, max_);
++	position_ = first ? rest_ : std::clamp(position_, min_, max_);
++}
++
++/* A new session. The lens starts where it was in the last one */
++void AfSearch::reset()
++{
++	mode_ = controls::AfModeManual;
++	phase_ = Phase::Idle;
++	focused_ = pausing_ = paused_ = interrupted_ = false;
++	missing_ = 0;
++	reference_.reset();
++	last_.reset();
++}
++
++void AfSearch::setMode(int32_t mode)
++{
++	if (mode == mode_)
++		return;
++
++	mode_ = mode;
++	pausing_ = paused_ = false;
++	phase_ = Phase::Idle;
++
++	if (mode_ == controls::AfModeContinuous)
++		start();
++}
++
++/* \a newTarget: for another part of the picture than the last scan */
++void AfSearch::trigger(int32_t trigger, bool newTarget)
++{
++	if (mode_ != controls::AfModeAuto)
++		return;
++
++	if (trigger == controls::AfTriggerStart &&
++	    (!busy() || (newTarget && busyFrames_ < kMaxRestart)))
++		start();
++	else if (trigger == controls::AfTriggerCancel && busy())
++		phase_ = Phase::Idle;
++}
++
++void AfSearch::pause(int32_t pause)
++{
++	if (mode_ != controls::AfModeContinuous)
++		return;
++
++	switch (pause) {
++	case controls::AfPauseImmediate:
++		if (busy()) {
++			bool focused = false;
++			if (phase_ == Phase::Scanning && scan_.empty()) {
++				/* Nothing measured yet: back to where the lens was */
++				position_ = previousPosition_;
++				focused = previousFocused_;
++			} else if (phase_ == Phase::Scanning) {
++				/* The best so far, rather than halfway a scan */
++				auto best = std::max_element(scan_.begin(), scan_.end(),
++							     [](auto &a, auto &b) { return a.second < b.second; });
++				position_ = gridPosition(best->first);
++			}
++			finish(focused);
++			interrupted_ = true;
++		}
++		pausing_ = false;
++		paused_ = true;
++		break;
++	case controls::AfPauseDeferred:
++		pausing_ = !paused_ && busy();
++		paused_ = !pausing_;
++		break;
++	case controls::AfPauseResume:
++		pausing_ = paused_ = false;
++		/* Without a focus to keep, look for one */
++		if (!busy() && (!focused_ || interrupted_))
++			start();
++		break;
++	}
++}
++
++void AfSearch::moveTo(int32_t position)
++{
++	if (mode_ != controls::AfModeManual)
++		return;
++
++	position = std::clamp(position, min_, max_);
++	if (position != position_)
++		focused_ = false;
++	position_ = position;
++}
++
++/*
++ * The part of the picture to focus on has changed. An app may let it follow
++ * something that moves: always finish a scan, or it never ends, and keep the
++ * lens still for a while after it. To be called again until a scan starts.
++ */
++void AfSearch::restart()
++{
++	if (mode_ == controls::AfModeContinuous && !paused_ && !busy() &&
++	    stillFrames_ >= kRestartInterval)
++		start();
++}
++
++int32_t AfSearch::gridPosition(int index) const
++{
++	return min_ + (max_ - min_) * index / kSteps;
++}
++
++void AfSearch::start()
++{
++	if (!busy()) {
++		previousPosition_ = position_;
++		previousFocused_ = focused_;
++		busyFrames_ = 0;
++	}
++
++	scans_++;
++	scan_.clear();
++	focused_ = interrupted_ = false;
++
++	if (max_ == min_) {
++		finish(false);
++		return;
++	}
++
++	index_ = std::lround(static_cast<double>(position_ - min_) * kSteps / (max_ - min_));
++	direction_ = index_ <= kSteps / 2 ? 1 : -1;
++	position_ = gridPosition(index_);
++	phase_ = Phase::Scanning;
++
++	LOG(IPASoftIspAfSearch, Debug) << "Scan from " << position_;
++}
++
++/*
++ * The peak is found when the contrast is clearly lower on both sides of the
++ * best position, or the range ends there. Else measure further on the side
++ * that is still open, first in the direction the lens is going.
++ */
++std::optional<int> AfSearch::nextIndex() const
++{
++	const auto best = std::max_element(scan_.begin(), scan_.end(),
++					   [](auto &a, auto &b) { return a.second < b.second; });
++
++	for (int direction : { direction_, -direction_ }) {
++		for (int i = best->first + direction; i >= 0 && i <= kSteps; i += direction) {
++			const auto it = scan_.find(i);
++			if (it == scan_.end())
++				return i;
++			if (it->second < best->second * kPastPeak)
++				break;
++		}
++	}
++
++	return std::nullopt;
++}
++
++void AfSearch::finishScan()
++{
++	const auto [low, high] =
++		std::minmax_element(scan_.begin(), scan_.end(),
++				    [](auto &a, auto &b) { return a.second < b.second; });
++
++	if (high->second <= low->second * kMinimumPeak) {
++		LOG(IPASoftIspAfSearch, Debug) << "Nothing to focus on";
++		promised_ = 0;
++		focused_ = false;
++		settleAt(rest_);
++		return;
++	}
++
++	/*
++	 * One over the contrast grows with the square of the distance to the
++	 * focus, or nearly: the lowest point of the parabola through three
++	 * positions is the focus.
++	 */
++	double offset = 0;
++	const auto left = scan_.find(high->first - 1);
++	const auto right = scan_.find(high->first + 1);
++	if (left != scan_.end() && right != scan_.end()) {
++		const double l = 1 / std::max(left->second, 1e-9);
++		const double m = 1 / high->second;
++		const double r = 1 / std::max(right->second, 1e-9);
++		const double curve = l - 2 * m + r;
++		if (curve > 0)
++			offset = std::clamp((l - r) / curve / 2, -0.5, 0.5);
++	}
++
++	index_ = high->first;
++	promised_ = high->second;
++	focused_ = true;
++	settleAt(std::clamp<int32_t>(gridPosition(index_) +
++				     std::lround(offset * (max_ - min_) / kSteps),
++				     min_, max_));
++}
++
++void AfSearch::settleAt(int32_t position)
++{
++	position_ = position;
++	phase_ = Phase::Settling;
++}
++
++void AfSearch::finish(bool focused)
++{
++	phase_ = Phase::Done;
++	focused_ = focused;
++	missing_ = 0;
++	stillFrames_ = 0;
++	changed_ = 0;
++	reference_.reset();
++	last_.reset();
++	if (pausing_) {
++		pausing_ = false;
++		paused_ = true;
++	}
++
++	LOG(IPASoftIspAfSearch, Debug)
++		<< (focused ? "Focused at " : "No focus, lens at ") << position_
++		<< " after " << scan_.size() << " positions";
++}
++
++/* Has the scene changed since the focus was found? */
++void AfSearch::watch(const Sample &sample)
++{
++	if (!reference_) {
++		reference_ = last_ = sample;
++		return;
++	}
++
++	const bool steady = !differs(sample.contrast, last_->contrast, 1.15);
++	last_ = sample;
++
++	if (!differs(sample.contrast, reference_->contrast, kSceneChange) &&
++	    !differs(sample.brightness, reference_->brightness, kSceneChange)) {
++		changed_ = 0;
++		return;
++	}
++
++	if (++changed_ < kChangedSteady || (!steady && changed_ < kChangedMoving))
++		return;
++
++	LOG(IPASoftIspAfSearch, Debug)
++		<< "The scene has changed: contrast " << reference_->contrast
++		<< " -> " << sample.contrast << ", brightness "
++		<< reference_->brightness << " -> " << sample.brightness;
++	start();
++}
++
++/* For every frame, with a sample if there is one */
++void AfSearch::process(const std::optional<Sample> &sample)
++{
++	if (busy())
++		busyFrames_++;
++	else
++		stillFrames_++;
++
++	if (!sample || sample->position != position_) {
++		if (busy() && ++missing_ > kMaxMissing) {
++			LOG(IPASoftIspAfSearch, Warning)
++				<< "No frame with the lens at " << position_;
++			finish(false);
++		}
++		return;
++	}
++
++	switch (phase_) {
++	case Phase::Idle:
++		break;
++
++	case Phase::Scanning:
++		LOG(IPASoftIspAfSearch, Debug)
++			<< "Contrast " << sample->contrast << " at " << position_;
++		missing_ = 0;
++		scan_[index_] = sample->contrast;
++		if (const std::optional<int> next = nextIndex()) {
++			direction_ = *next > index_ ? 1 : -1;
++			index_ = *next;
++			position_ = gridPosition(index_);
++		} else {
++			finishScan();
++		}
++		break;
++
++	case Phase::Settling:
++		missing_ = 0;
++		if (focused_ && sample->contrast < promised_ * kMissedPeak &&
++		    position_ != gridPosition(index_)) {
++			position_ = gridPosition(index_);
++			break;
++		}
++		finish(focused_);
++		reference_ = last_ = *sample;
++		break;
++
++	case Phase::Done:
++		if (mode_ == controls::AfModeContinuous && !paused_)
++			watch(*sample);
++		break;
++	}
++}
++
++AfSearch::Need AfSearch::need() const
++{
++	if (busy())
++		return Need::EveryFrame;
++	if (phase_ == Phase::Done && mode_ == controls::AfModeContinuous)
++		return Need::Sometimes;
++	return Need::Nothing;
++}
++
++int32_t AfSearch::state() const
++{
++	switch (phase_) {
++	case Phase::Scanning:
++	case Phase::Settling:
++		return controls::AfStateScanning;
++	case Phase::Done:
++		return focused_ ? controls::AfStateFocused : controls::AfStateFailed;
++	case Phase::Idle:
++	default:
++		return controls::AfStateIdle;
++	}
++}
++
++int32_t AfSearch::pauseState() const
++{
++	return paused_ ? controls::AfPauseStatePaused
++	       : pausing_ ? controls::AfPauseStatePausing
++			  : controls::AfPauseStateRunning;
++}
++
++} /* namespace ipa::softisp::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/softisp/algorithms/af_search.h b/src/ipa/softisp/algorithms/af_search.h
+new file mode 100644
+index 00000000..5fde49f8
+--- /dev/null
++++ b/src/ipa/softisp/algorithms/af_search.h
+@@ -0,0 +1,132 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * The focus position: modes and search
++ */
++
++#pragma once
++
++#include <map>
++#include <optional>
++#include <stdint.h>
++
++#include <libcamera/controls.h>
++
++namespace libcamera {
++
++namespace ipa::softisp::algorithms {
++
++class AfSearch
++{
++public:
++	/* What a frame tells about the focus */
++	struct Sample {
++		/* How sharp it is, whatever its brightness */
++		double contrast;
++		/* How bright the scene is, whatever the exposure */
++		double brightness;
++		/* The lens position, if the lens stood still */
++		std::optional<int32_t> position;
++	};
++
++	/* How often it needs one */
++	enum class Need {
++		Nothing,
++		Sometimes,
++		EveryFrame,
++	};
++
++	void setRange(int32_t min, int32_t max, int32_t rest);
++	void reset();
++
++	void setMode(int32_t mode);
++	void trigger(int32_t trigger, bool newTarget);
++	void pause(int32_t pause);
++	void moveTo(int32_t position);
++	void restart();
++
++	void process(const std::optional<Sample> &sample);
++
++	Need need() const;
++	int32_t position() const { return position_; }
++	int32_t mode() const { return mode_; }
++	int32_t state() const;
++	int32_t pauseState() const;
++	/* Goes up with every scan that starts */
++	unsigned int scans() const { return scans_; }
++
++private:
++	enum class Phase {
++		Idle,
++		/* Measures the grid */
++		Scanning,
++		/* Goes to the best position, and waits for a frame from there */
++		Settling,
++		/* Keeps still; looks for changes in continuous mode */
++		Done,
++	};
++
++	/* The grid: this many steps from one end of the range to the other */
++	static constexpr int kSteps = 8;
++	/* Far enough past the peak if the contrast is this much lower */
++	static constexpr double kPastPeak = 0.9;
++	/* Less difference than this over the scan is no peak, but noise */
++	static constexpr double kMinimumPeak = 1.2;
++	/* The end position is not as sharp as the scan promised */
++	static constexpr double kMissedPeak = 0.7;
++	/* Another scene: this much more or less contrast or light */
++	static constexpr double kSceneChange = 1.5;
++	/* ... in this many samples, with a steady picture or not */
++	static constexpr unsigned int kChangedSteady = 3;
++	static constexpr unsigned int kChangedMoving = 12;
++	/* Give up after this many frames without a usable one */
++	static constexpr unsigned int kMaxMissing = 60;
++	/* In continuous mode, frames between a scan and one for another region */
++	static constexpr unsigned int kRestartInterval = 60;
++	/* A trigger for another region starts a running scan again until here */
++	static constexpr unsigned int kMaxRestart = 60;
++
++	bool busy() const { return phase_ == Phase::Scanning || phase_ == Phase::Settling; }
++	int32_t gridPosition(int index) const;
++	void start();
++	std::optional<int> nextIndex() const;
++	void finishScan();
++	void finish(bool focused);
++	void settleAt(int32_t position);
++	void watch(const Sample &sample);
++
++	int32_t min_ = 0;
++	int32_t max_ = 0;
++	int32_t rest_ = 0;
++
++	int32_t mode_ = 0;
++	int32_t position_ = 0;
++	Phase phase_ = Phase::Idle;
++	bool focused_ = false;
++	bool pausing_ = false;
++	bool paused_ = false;
++
++	std::map<int, double> scan_;
++	int index_ = 0;
++	int direction_ = 1;
++	double promised_ = 0;
++	/* Frames without a usable one, also over a scan that was started again */
++	unsigned int missing_ = 0;
++	unsigned int scans_ = 0;
++	/* Frames since the first of the scans in a row, and since the last */
++	unsigned int busyFrames_ = 0;
++	unsigned int stillFrames_ = 0;
++
++	/* The lens before the scan, for when it is cut short */
++	int32_t previousPosition_ = 0;
++	bool previousFocused_ = false;
++	bool interrupted_ = false;
++
++	/* The picture when the search ended, and the one before the current */
++	std::optional<Sample> reference_;
++	std::optional<Sample> last_;
++	unsigned int changed_ = 0;
++};
++
++} /* namespace ipa::softisp::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/softisp/algorithms/meson.build b/src/ipa/softisp/algorithms/meson.build
+index 7d107711..cf1b9d92 100644
+--- a/src/ipa/softisp/algorithms/meson.build
++++ b/src/ipa/softisp/algorithms/meson.build
+@@ -3,6 +3,7 @@
+ softisp_ipa_algorithms = files([
+     'adjust.cpp',
+     'af.cpp',
++    'af_search.cpp',
+     'awb.cpp',
+     'agc.cpp',
+     'blc.cpp',
+diff --git a/src/ipa/softisp/data/s5kgm1-nocolour.yaml b/src/ipa/softisp/data/s5kgm1-nocolour.yaml
+index c7a82e62..bf40d2c6 100644
+--- a/src/ipa/softisp/data/s5kgm1-nocolour.yaml
++++ b/src/ipa/softisp/data/s5kgm1-nocolour.yaml
+@@ -10,6 +10,12 @@ algorithms:
+   - BlackLevel:
+       # 64 at 10 bits, as a 16-bit value
+       blackLevel: 4096
++  # Only used if the kernel offers the lens (a DW9767). Not calibrated: the
++  # position without current (512) stands for far away, and the end of the
++  # driver's range (768) for 10 cm. The search covers the whole range of the
++  # driver (256-768); "range: [ first, last ]" would limit it.
++  - Af:
++      map: [ 0.0, 512, 10.0, 768 ]
+   - Awb:
+   # The look, chosen by eye on recorded frames, not a calibration: without
+   # these the picture is flat. The contrast curve darkens what is below half
+diff --git a/src/ipa/softisp/data/s5kgm1.yaml b/src/ipa/softisp/data/s5kgm1.yaml
+index 8668edc0..6ee0de6e 100644
+--- a/src/ipa/softisp/data/s5kgm1.yaml
++++ b/src/ipa/softisp/data/s5kgm1.yaml
+@@ -9,6 +9,12 @@ algorithms:
+   - BlackLevel:
+       # 64 at 10 bits, as a 16-bit value
+       blackLevel: 4096
++  # Only used if the kernel offers the lens (a DW9767). Not calibrated: the
++  # position without current (512) stands for far away, and the end of the
++  # driver's range (768) for 10 cm. The search covers the whole range of the
++  # driver (256-768); "range: [ first, last ]" would limit it.
++  - Af:
++      map: [ 0.0, 512, 10.0, 768 ]
+   # The colour matrix also amplifies the cast of a wrong white balance, so
+   # start near the right gains and go to the measured ones at once.
+   - Awb:
+-- 
+2.53.0
+

@@ -1,0 +1,433 @@
+From 0892f89cc67d05d0e13a39e0ed37aa5f1bb090a4 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Mon, 28 Dec 2026 09:58:24 +0000
+Subject: [PATCH] Input: aw8695 - play short requests as the vendor's boosted
+ click
+
+Key and long press vibration is likely weaker than on the regular 4.14
+build. Its driver answers every request shorter than 100 ms with waveform
+1 (a 27 ms click that ends with a brake), played once with the boost on,
+and only loops waveform 2 from the battery for longer ones. Ours looped
+waveform 2 without the boost whatever the length. In a felt test on a
+phone with a working motor the plays with the boost were the stronger
+ones (doha_android #234).
+
+ff-memless hands the driver only a summed magnitude, so it can't tell a
+click from a long vibration. Create the force feedback device directly
+and keep the length of the effect:
+
+- a play shorter than 100 ms plays waveform 1 once, boost on after going
+  active, 3 ms, GO, gain at most 0x80 without battery compensation (the
+  vendor's AW8695_HAPTIC_RAM_MODE);
+- longer plays, and those without a length, are unchanged;
+- the driver now ends a play itself after its length;
+- an upload to a running effect sets its magnitude and the time left, as
+  Android's setAmplitude() needs. The play stays what it was when it
+  started: a long vibration isn't turned into a click when less than
+  100 ms is left. A click isn't started again, only its gain is written.
+  The same magnitude no longer restarts a running loop.
+
+Dropped with ff-memless, and unused by Android: mixing several effects
+(the newest play wins), the repeat count, FF_GAIN and replay.delay (now
+refused with -EINVAL).
+
+Checked on the host against a simulated chip: click, loop, amplitude
+changes, early stop, replays and close. Not run on a phone yet. Whether
+the chip takes a new gain in the middle of a click is unverified.
+
+Refs doha_android #234
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/input/misc/Kconfig  |   1 -
+ drivers/input/misc/aw8695.c | 225 +++++++++++++++++++++++++++++-------
+ 2 files changed, 186 insertions(+), 40 deletions(-)
+
+diff --git a/drivers/input/misc/Kconfig b/drivers/input/misc/Kconfig
+index b0a568f95..da3c341ca 100644
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -140,7 +140,6 @@ config INPUT_AW86927
+ config INPUT_AW8695
+ 	tristate "Awinic AW8695 Haptic Driver Support"
+ 	depends on I2C && INPUT
+-	select INPUT_FF_MEMLESS
+ 	select REGMAP_I2C
+ 	help
+ 	  Say Y here if you have an Awinic AW8695 (or AW8697) haptic chip,
+diff --git a/drivers/input/misc/aw8695.c b/drivers/input/misc/aw8695.c
+index 1958393e0..236ede923 100644
+--- a/drivers/input/misc/aw8695.c
++++ b/drivers/input/misc/aw8695.c
+@@ -8,8 +8,8 @@
+  * short click and waveform 2 the loopable long vibration (as in the
+  * Moto G8 Plus firmware). No f0 calibration, no RTP and no CONT mode.
+  *
+- * Hardware status: probes on a Moto G8 Plus and accepts force feedback plays;
+- * vibration has not been felt yet.
++ * Hardware status: the looped waveform is felt on a Moto G8 Plus, with and
++ * without the boost.
+  */
+ 
+ #include <linux/bitfield.h>
+@@ -89,7 +89,24 @@
+ #define AW8695_VBAT_MAX_MV		4500
+ /* The vendor driver keeps GO set for at least 2 ms before clearing it */
+ #define AW8695_GO_MIN_US		2000
++#define AW8695_WAV_CLICK		1	/* 27 ms, ends with a brake */
+ #define AW8695_WAV_LONG			2	/* loopable */
++/* The vendor driver answers every shorter request with the click */
++#define AW8695_CLICK_BELOW_MS		100
++#define AW8695_MAX_EFFECTS		16
++
++enum aw8695_mode {
++	AW8695_IDLE,
++	AW8695_CLICK,
++	AW8695_LONG,
++};
++
++struct aw8695_req {
++	u16 mag;
++	u16 length;			/* ms, 0 = until stopped */
++	bool click;
++	bool start;			/* new play, not a change to the running one */
++};
+ 
+ struct aw8695 {
+ 	struct device *dev;
+@@ -98,12 +115,18 @@ struct aw8695 {
+ 	struct input_dev *input;
+ 	const char *fw_name;
+ 	struct mutex lock;		/* serialises chip access */
+-	struct work_struct work;
+-	spinlock_t req_lock;		/* protects the request below */
+-	u16 req_mag;
+-	bool active;			/* opened, under req_lock */
+-	bool fw_loaded;		/* under lock */
+-	ktime_t go_time;		/* last GO set, under lock */
++	struct work_struct work;	/* carries out req */
++	struct delayed_work stop_work;	/* ends a play after its length */
++	spinlock_t req_lock;		/* protects the next three */
++	struct aw8695_req req;
++	int cur_id;			/* effect last started, -1 = none */
++	bool active;			/* opened */
++	/* all under lock: */
++	bool fw_loaded;
++	enum aw8695_mode mode;
++	u16 mag;			/* of the running play */
++	ktime_t stop_at;		/* KTIME_MAX = no limit */
++	ktime_t go_time;		/* last GO set */
+ };
+ 
+ /*
+@@ -111,6 +134,7 @@ struct aw8695 {
+  * looped waveform with the boost bypassed and the battery-compensated gain,
+  * as the vendor driver's long vibration; true keeps the previous start
+  * (boost on after leaving standby, 3 ms, GO, plain gain) for an A/B test.
++ * Clicks always use the boost.
+  */
+ static bool boost;
+ module_param(boost, bool, 0644);
+@@ -176,32 +200,39 @@ static unsigned int aw8695_vbat_gain(struct aw8695 *h, unsigned int gain)
+ 	return gain;
+ }
+ 
+-static int aw8695_do_play(struct aw8695 *h, u16 mag)
++static unsigned int aw8695_gain(u16 mag)
++{
++	return max(1, mag * AW8695_GAIN_MAX / 0xffff);
++}
++
++static int aw8695_do_play(struct aw8695 *h, u16 mag, bool click)
+ {
++	bool use_boost = click || boost;
+ 	unsigned int val, gain;
+ 	int err;
+ 
+ 	err = aw8695_stop(h);
+-	if (err || !mag)
++	if (err)
+ 		return err;
+ 
+-	gain = max(1, mag * AW8695_GAIN_MAX / 0xffff);
+-	if (!boost)
++	gain = aw8695_gain(mag);
++	if (!use_boost)
+ 		gain = aw8695_vbat_gain(h, gain);
+ 	err = regmap_write(h->regmap, AW8695_DATDBG, gain);
+ 	if (err)
+ 		return err;
+ 	err = regmap_write(h->regmap, AW8695_WAVSEQ1,
+-			   AW8695_WAV_LONG);
++			   click ? AW8695_WAV_CLICK : AW8695_WAV_LONG);
+ 	if (err)
+ 		return err;
++	/* The click plays once, the long vibration loops until stopped */
+ 	err = regmap_update_bits(h->regmap, AW8695_WAVLOOP1,
+ 				 AW8695_WAVLOOP1_SEQ1_MASK,
+ 				 FIELD_PREP(AW8695_WAVLOOP1_SEQ1_MASK,
+-					    AW8695_WAVLOOP_INFINITE));
++					    click ? 0 : AW8695_WAVLOOP_INFINITE));
+ 	if (err)
+ 		return err;
+-	/* WAVSEQ2 = 0 ends the sequence after waveform 2 */
++	/* WAVSEQ2 = 0 ends the sequence after the first waveform */
+ 	err = regmap_write(h->regmap, AW8695_WAVSEQ2, 0);
+ 	if (err)
+ 		return err;
+@@ -210,9 +241,9 @@ static int aw8695_do_play(struct aw8695 *h, u16 mag)
+ 	 * RAM mode with the boost bypassed while still in standby, leave
+ 	 * standby, clear the latched interrupts. A looped waveform is its
+ 	 * long vibration (AW8695_HAPTIC_RAM_LOOP_MODE): it stays in bypass and
+-	 * sets GO straight away. Only its short, unlooped click
++	 * sets GO straight away. Its short, unlooped click
+ 	 * (AW8695_HAPTIC_RAM_MODE) turns the boost on after going active and
+-	 * waits 3 ms; the boost parameter keeps that path for an A/B test.
++	 * waits 3 ms; the boost parameter does that for the loop too.
+ 	 */
+ 	err = regmap_update_bits(h->regmap, AW8695_SYSCTRL,
+ 				 AW8695_SYSCTRL_PLAY_MASK | AW8695_SYSCTRL_BST_BOOST, 0);
+@@ -224,7 +255,7 @@ static int aw8695_do_play(struct aw8695 *h, u16 mag)
+ 	err = regmap_read(h->regmap, AW8695_SYSINT, &val);	/* clears it */
+ 	if (err)
+ 		return err;
+-	if (boost) {
++	if (use_boost) {
+ 		err = regmap_set_bits(h->regmap, AW8695_SYSCTRL, AW8695_SYSCTRL_BST_BOOST);
+ 		if (err)
+ 			return err;
+@@ -236,47 +267,155 @@ static int aw8695_do_play(struct aw8695 *h, u16 mag)
+ 	return err;
+ }
+ 
++static void aw8695_apply(struct aw8695 *h, const struct aw8695_req *req)
++{
++	int err = 0;
++
++	/* A change to a play that has ended meanwhile, or a second stop */
++	if (!req->start && h->mode == AW8695_IDLE)
++		return;
++
++	if (!req->mag) {
++		h->mode = AW8695_IDLE;
++		if (aw8695_stop(h))
++			dev_warn(h->dev, "stop failed\n");
++		return;
++	}
++
++	if (req->start || (h->mode == AW8695_LONG && req->mag != h->mag)) {
++		bool click = req->start ? req->click : false;
++
++		h->mode = AW8695_IDLE;
++		err = aw8695_do_play(h, req->mag, click);
++		if (err) {
++			dev_warn(h->dev, "play failed: %d\n", err);
++			aw8695_stop(h);
++			return;
++		}
++		h->mode = click ? AW8695_CLICK : AW8695_LONG;
++	} else if (req->mag != h->mag) {
++		/* A click is too short to start again, only change its gain */
++		err = regmap_write(h->regmap, AW8695_DATDBG, aw8695_gain(req->mag));
++		if (err)
++			dev_warn(h->dev, "gain change failed: %d\n", err);
++	}
++	h->mag = req->mag;
++
++	if (req->length) {
++		h->stop_at = ktime_add_ms(ktime_get(), req->length);
++		mod_delayed_work(system_percpu_wq, &h->stop_work,
++				 msecs_to_jiffies(req->length));
++	} else {
++		h->stop_at = KTIME_MAX;
++		cancel_delayed_work(&h->stop_work);
++	}
++}
++
+ static void aw8695_work(struct work_struct *work)
+ {
+ 	struct aw8695 *h = container_of(work, struct aw8695, work);
++	struct aw8695_req req;
+ 	unsigned long flags;
+ 	bool active;
+-	u16 mag;
+ 
++	/* After close() the chip stays stopped, a late work must not restart it */
++	mutex_lock(&h->lock);
+ 	spin_lock_irqsave(&h->req_lock, flags);
+-	mag = h->req_mag;
++	req = h->req;
++	h->req.start = false;
+ 	active = h->active;
+ 	spin_unlock_irqrestore(&h->req_lock, flags);
++	if (active && h->fw_loaded)
++		aw8695_apply(h, &req);
++	mutex_unlock(&h->lock);
++}
++
++static void aw8695_stop_work(struct work_struct *work)
++{
++	struct aw8695 *h = container_of(to_delayed_work(work), struct aw8695, stop_work);
++	s64 left;
+ 
+-	/* After close() the chip stays stopped, a late work must not restart it */
+ 	mutex_lock(&h->lock);
+-	if (active && h->fw_loaded && aw8695_do_play(h, mag))
+-		dev_warn(h->dev, "play failed\n");
++	if (h->mode == AW8695_IDLE || h->stop_at == KTIME_MAX)
++		goto out;
++	/* Fired a bit early, or a newer play started while this waited */
++	left = ktime_ms_delta(h->stop_at, ktime_get());
++	if (left > 0) {
++		schedule_delayed_work(&h->stop_work, msecs_to_jiffies(left));
++		goto out;
++	}
++	h->mode = AW8695_IDLE;
++	if (aw8695_stop(h))
++		dev_warn(h->dev, "stop failed\n");
++out:
+ 	mutex_unlock(&h->lock);
+ }
+ 
++static u16 aw8695_magnitude(const struct ff_effect *effect)
++{
++	return max(effect->u.rumble.strong_magnitude, effect->u.rumble.weak_magnitude);
++}
++
+ /*
+- * ff-memless calls this from a timer: no sleeping, so hand over to a work item.
+- * It passes a combined effect with only the summed rumble magnitudes (no
+- * replay length): ff-memless itself ends an effect after its replay.length
+- * by calling here again with magnitude 0. So the magnitude drives start and
+- * stop, and the loopable waveform runs until the 0 arrives.
++ * ff-memless isn't used: it hands the driver only the summed magnitude, while
++ * the choice between the click and the long vibration needs the length.
+  */
+-static int aw8695_play(struct input_dev *dev, void *data, struct ff_effect *effect)
++static int aw8695_upload(struct input_dev *dev, struct ff_effect *effect,
++			 struct ff_effect *old)
+ {
+ 	struct aw8695 *h = input_get_drvdata(dev);
+ 	unsigned long flags;
+ 
++	if (effect->replay.delay)
++		return -EINVAL;
++
++	/*
++	 * A running effect takes the new magnitude and counts the new length
++	 * from now. It stays a click or a long vibration.
++	 */
+ 	spin_lock_irqsave(&h->req_lock, flags);
+-	if (h->active) {
+-		h->req_mag = max(effect->u.rumble.strong_magnitude,
+-				 effect->u.rumble.weak_magnitude);
++	if (old && h->active && h->cur_id == effect->id) {
++		h->req.mag = aw8695_magnitude(effect);
++		h->req.length = effect->replay.length;
+ 		schedule_work(&h->work);
+ 	}
+ 	spin_unlock_irqrestore(&h->req_lock, flags);
+ 	return 0;
+ }
+ 
++/*
++ * Called with dev->event_lock held and interrupts off: no sleeping, so hand
++ * over to a work item. There is one motor: a new play replaces the running one.
++ * The repeat count isn't supported, every play runs once.
++ */
++static int aw8695_playback(struct input_dev *dev, int effect_id, int value)
++{
++	struct aw8695 *h = input_get_drvdata(dev);
++	const struct ff_effect *effect = &dev->ff->effects[effect_id];
++	unsigned long flags;
++
++	spin_lock_irqsave(&h->req_lock, flags);
++	if (!h->active)
++		goto out;
++	if (value > 0) {
++		h->cur_id = effect_id;
++		h->req.mag = aw8695_magnitude(effect);
++		h->req.length = effect->replay.length;
++		h->req.click = h->req.length && h->req.length < AW8695_CLICK_BELOW_MS;
++		h->req.start = true;
++	} else if (h->cur_id == effect_id) {
++		h->cur_id = -1;
++		h->req.mag = 0;
++		h->req.start = false;
++	} else {
++		goto out;
++	}
++	schedule_work(&h->work);
++out:
++	spin_unlock_irqrestore(&h->req_lock, flags);
++	return 0;
++}
++
+ /*
+  * Firmware: u16 BE checksum of bytes 2.., u16 BE RAM base address, then the
+  * RAM image. The base address splits the RAM into the waveform area and the
+@@ -356,7 +495,8 @@ static int aw8695_open(struct input_dev *dev)
+ 		return err;
+ 
+ 	spin_lock_irqsave(&h->req_lock, flags);
+-	h->req_mag = 0;
++	h->req = (struct aw8695_req){};
++	h->cur_id = -1;
+ 	h->active = true;
+ 	spin_unlock_irqrestore(&h->req_lock, flags);
+ 	return 0;
+@@ -370,10 +510,11 @@ static void aw8695_close(struct input_dev *dev)
+ 	/* No new plays and no restart by a work already queued */
+ 	spin_lock_irqsave(&h->req_lock, flags);
+ 	h->active = false;
+-	h->req_mag = 0;
+ 	spin_unlock_irqrestore(&h->req_lock, flags);
+ 	cancel_work_sync(&h->work);
++	cancel_delayed_work_sync(&h->stop_work);
+ 	mutex_lock(&h->lock);
++	h->mode = AW8695_IDLE;
+ 	aw8695_stop(h);
+ 	mutex_unlock(&h->lock);
+ }
+@@ -474,9 +615,12 @@ static int aw8695_hw_init(struct aw8695 *h)
+ 	return 0;
+ }
+ 
+-static void aw8695_cancel_work(void *work)
++static void aw8695_cancel_work(void *data)
+ {
+-	cancel_work_sync(work);
++	struct aw8695 *h = data;
++
++	cancel_work_sync(&h->work);
++	cancel_delayed_work_sync(&h->stop_work);
+ }
+ 
+ static int aw8695_probe(struct i2c_client *client)
+@@ -491,7 +635,8 @@ static int aw8695_probe(struct i2c_client *client)
+ 	mutex_init(&h->lock);
+ 	spin_lock_init(&h->req_lock);
+ 	INIT_WORK(&h->work, aw8695_work);
+-	err = devm_add_action_or_reset(h->dev, aw8695_cancel_work, &h->work);
++	INIT_DELAYED_WORK(&h->stop_work, aw8695_stop_work);
++	err = devm_add_action_or_reset(h->dev, aw8695_cancel_work, h);
+ 	if (err)
+ 		return err;
+ 
+@@ -522,9 +667,11 @@ static int aw8695_probe(struct i2c_client *client)
+ 	input_set_drvdata(h->input, h);
+ 	input_set_capability(h->input, EV_FF, FF_RUMBLE);
+ 
+-	err = input_ff_create_memless(h->input, NULL, aw8695_play);
++	err = input_ff_create(h->input, AW8695_MAX_EFFECTS);
+ 	if (err)
+-		return dev_err_probe(h->dev, err, "ff memless\n");
++		return dev_err_probe(h->dev, err, "ff create\n");
++	h->input->ff->upload = aw8695_upload;
++	h->input->ff->playback = aw8695_playback;
+ 	return input_register_device(h->input);
+ }
+ 
+-- 
+2.53.0
+

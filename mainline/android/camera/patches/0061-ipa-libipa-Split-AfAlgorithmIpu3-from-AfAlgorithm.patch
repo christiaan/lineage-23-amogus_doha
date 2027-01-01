@@ -1,0 +1,64 @@
+From daa74dcbad85127d6b06015e0992bdf33deb9d74 Mon Sep 17 00:00:00 2001
+From: Milan Zamazal <mzamazal@redhat.com>
+Date: Mon, 14 Dec 2026 17:09:26 +0100
+Subject: [PATCH] ipa: libipa: Split AfAlgorithmIpu3 from AfAlgorithm
+
+Let's preserve the current implementation of the autofocus, originally
+used in ipu3 IPA, and put it into AfAlgorithmIpu3 before making
+functional changes to AfAlgorithm class.
+
+Link: https://lists.libcamera.org/pipermail/libcamera-devel/2026-December/064464.html
+Signed-off-by: Milan Zamazal <mzamazal@redhat.com>
+---
+ src/ipa/ipu3/algorithms/af.h | 2 +-
+ src/ipa/libipa/af.cpp        | 5 +++++
+ src/ipa/libipa/af.h          | 4 ++++
+ 3 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/src/ipa/ipu3/algorithms/af.h b/src/ipa/ipu3/algorithms/af.h
+index fcf1c9cf..c10a9b50 100644
+--- a/src/ipa/ipu3/algorithms/af.h
++++ b/src/ipa/ipu3/algorithms/af.h
+@@ -44,7 +44,7 @@ public:
+ private:
+ 	double afEstimateVariance(std::span<const y_table_item_t> y_items, bool isY1);
+ 
+-	AfAlgorithm afAlgo_;
++	AfAlgorithmIpu3 afAlgo_;
+ };
+ 
+ } /* namespace ipa::ipu3::algorithms */
+diff --git a/src/ipa/libipa/af.cpp b/src/ipa/libipa/af.cpp
+index 12b18fe7..33e748f7 100644
+--- a/src/ipa/libipa/af.cpp
++++ b/src/ipa/libipa/af.cpp
+@@ -371,6 +371,11 @@ void AfAlgorithmBase::process(af::ActiveState &state, double variance)
+  * \brief If the fine scan completes, it is set to true
+  */
+ 
++/**
++ * \class AfAlgorithmIpu3
++ * \brief The original autofocus logic implementation from ipu3 IPA
++ */
++
+ } /* namespace ipa */
+ 
+ } /* namespace libcamera */
+diff --git a/src/ipa/libipa/af.h b/src/ipa/libipa/af.h
+index 440b22f3..33f33918 100644
+--- a/src/ipa/libipa/af.h
++++ b/src/ipa/libipa/af.h
+@@ -65,6 +65,10 @@ protected:
+ 	bool fineCompleted_;
+ };
+ 
++class AfAlgorithmIpu3 : public AfAlgorithmBase
++{
++};
++
+ class AfAlgorithm : public AfAlgorithmBase
+ {
+ };
+-- 
+2.53.0
+

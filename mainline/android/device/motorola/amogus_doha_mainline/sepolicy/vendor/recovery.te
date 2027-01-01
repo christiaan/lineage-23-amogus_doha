@@ -1,0 +1,22 @@
+# Recovery (doha_android#1080). It runs from the boot image's ramdisk with a
+# policy of its own; these rules are only in that one.
+recovery_only(`
+  # minui draws on /dev/dri/card*. AOSP allows the card node
+  # (graphics_device); the directory has our own label.
+  allow recovery gpu_device:dir r_dir_perms;
+  # The other node in it, the GPU, is tried first and has no screen.
+  # Backlight: 50 %, and dimmed after two minutes (BoardConfig.mk).
+  allow recovery sysfs_backlight:dir r_dir_perms;
+  allow recovery sysfs_backlight:lnk_file r_file_perms;
+  allow recovery sysfs_backlight:file rw_file_perms;
+  # Battery level in the menu, and the kernel log of the previous boot.
+  allow recovery sysfs_batteryinfo:dir r_dir_perms;
+  allow recovery pstorefs:dir r_dir_perms;
+  allow recovery pstorefs:file r_file_perms;
+  # init.recovery.doha.rc starts watchdogd from the ramdisk.
+  domain_trans(init, rootfs, watchdogd)
+')
+# AOSP's recovery policy gives recovery write access to every block device
+# (private/recovery.te), also to the ones our neverallow rules protect in
+# Android: the modem's EFS and persist, hw and the partition table. Those rules
+# therefore leave recovery out in recovery's policy only (recovery_only).

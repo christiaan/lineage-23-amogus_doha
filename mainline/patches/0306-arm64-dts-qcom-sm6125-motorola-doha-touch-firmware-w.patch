@@ -1,0 +1,47 @@
+From db85b4f6d8e83b55ded1eb9df2db4bcc40bfb3b3 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Fri, 1 Jan 2027 08:12:16 +0000
+Subject: [PATCH 306/306] arm64: dts: qcom: sm6125-motorola-doha: touch
+ firmware without a directory
+
+Motorola's system and LineageOS keep the two touch controllers' files
+directly in /vendor/firmware, next to the vibrator's, whose
+firmware-name here has no directory either. Ask for them there.
+
+qcom/sm6125/motorola/doha/ then holds only files that are in the
+phone's own modem partition. The Android image can make that directory
+a link to the mounted partition instead of carrying copies, which a
+directory with other files in it would prevent.
+
+Refs #1091
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+index 558c1b1ce..ec1d40ca0 100644
+--- a/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
++++ b/arch/arm64/boot/dts/qcom/sm6125-motorola-doha.dts
+@@ -1499,7 +1499,7 @@ touchscreen_ft8719: touchscreen-ft8719@0 {
+ 		pinctrl-names = "default";
+ 
+ 		panel = <&panel>;
+-		firmware-name = "qcom/sm6125/motorola/doha/focaltech-ft8719-a0-0000-doha.bin";
++		firmware-name = "focaltech-ft8719-a0-0000-doha.bin";
+ 
+ 		touchscreen-size-x = <1080>;
+ 		touchscreen-size-y = <2280>;
+@@ -1518,7 +1518,7 @@ touchscreen_hx83112a: touchscreen-hx83112a@0 {
+ 		pinctrl-names = "default";
+ 
+ 		panel = <&panel>;
+-		firmware-name = "qcom/sm6125/motorola/doha/ds_Himax_firmware.bin";
++		firmware-name = "ds_Himax_firmware.bin";
+ 
+ 		touchscreen-size-x = <1080>;
+ 		touchscreen-size-y = <2280>;
+-- 
+2.53.0
+

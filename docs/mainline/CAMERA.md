@@ -213,9 +213,10 @@ The pieces:
 - `qcom,sm6125-camss` and `qcom,sm6125-cci`, with bindings.
 - `s5k2x5.c`: chip ID check (0x2185), the power sequence of #127, one mode
   (2880x2160 RAW10 GRBG, 30 fps), exposure, analogue gain, vertical blanking,
-  test pattern. Its tables are in `s5k2x5-regs.h`, patch 0158, which is
-  **private like `camera-raw.md` and not in this repository**, so the driver
-  doesn't build from this copy. The one write to the sensor's OTP control range is
+  test pattern. Its tables are in `s5k2x5-regs.h`, patch 0158: settings as observed
+  on the I2C bus, meaning mostly unknown (published by decision of the port's author,
+  2027-01-01; `camera-raw.md` itself stays private). The sensor's code is in a firmware
+  file (3.9). The one write to the sensor's OTP control range is
   left out.
 - The front camera in doha's device tree, nodes disabled.
 - `motorola-doha-camera.ko`, which enables them. An enabled node without a
@@ -376,6 +377,39 @@ afterwards, so a stream gives no more frames until userspace stops and starts
 it. imx355 and ov08x40 do the same, and the driver keeps it that way
 (0167).
 
+### 3.9 Samsung's code is not in the drivers (#87, 2027-01-01)
+
+Both sensors have a processor of their own, and the stock software sends it code
+at each start: four blocks for the front one (224, 5536, 1144 and 3848 bytes), one
+of 1260 bytes for the rear one. The register tables had them as writes to 0x6f12.
+The owner decided that our sources don't carry that code, as they go to GitHub.
+Tested on the test unit that day with two modules that could leave blocks out:
+
+| | Without the code | Now |
+|---|---|---|
+| Rear, S5KGM1 | works in both modes: 19 starts, all frames complete, 30 and 60 fps, test patterns bit-identical, brightness and noise the same | left out. A start is 0.15 to 0.4 s faster |
+| Front, S5K2X5 | no frame at all, also with only one block left out, and with 22 other settings tried | loaded from `/vendor/firmware/s5k2x5.bin` (`FIRMWARE.md`) |
+
+- The settings stay in the tables, in the same order. In the front table
+  `S5K2X5_FW_CODE` marks where a block goes. The host test
+  `mainline/tests/s5k2x5-fw-test.sh` runs the driver's own start code: with the
+  file, all 6081 steps (writes and waits) are the same as with the code in the
+  table. The rear tables lost exactly the 630 writes of the block.
+- s5k5baf.c is the example in mainline for a sensor whose code comes from a file.
+- **A start that fails** has to leave the other camera alone. CAMSS didn't do
+  that: it starts the VFE, ISPIF, CSID and CSIPHY before the sensor and left them
+  running when the sensor refused, so the next start through the same VFE line
+  would have done nothing but give a kernel warning. Found by reading, fixed in
+  patch 0307. It stops them as after a normal stream, which takes up to a second
+  and logs `VFE sof timeout`.
+
+**Works on the test unit** (p1263, 2027-01-01): photos 3 of 3 with each camera,
+6 of 6 switches, 1080p video with both (rear 18.4 fps, front 26.5), no camera
+fault in the log. With an empty file instead of `s5k2x5.bin` the front camera stops
+with an error (the camera app shows a black preview and no message), the rear one
+works right after (0307), and the front one again once the file is back, without a
+restart. Not tested: another unit, and sleep with the camera open.
+
 ## 4. Existing groundwork (observed)
 #127: RAW10 from the S5K2X5 on 4.14 without Qualcomm libs
 (`docs/clean-room/camera-raw.md`, which is private and not in this
@@ -514,14 +548,14 @@ starts the provider. Each step is in the kernel log (`doha-camera:`).
 Before the first module, `doha-camera` writes the marker
 `/data/vendor/doha_camera/loading`, checks that it is on the disk (else it
 stops), and removes it when the provider has run for 60 s without a restart.
-So after a hang or a step that failed, the next boots leave the camera alone
-(`vendor.doha.camera.state` is `blocked`); `rm` the marker as root and reboot
-to try again. A provider that stops or doesn't start in that minute is not
-started again in that boot, but it is no hang: the phone still runs
-`doha-camera`, which counts it in `/data/vendor/doha_camera/hal_failures`
-and removes the marker, so the next boot tries again. Only at the third such
-boot in a row does the marker stay; a provider that runs its minute resets
-the count. Switching the phone off during it is no failure.
+The marker counts the attempts without such a good run (#347): a hang or other
+restart, a step that failed, or a provider that stops or doesn't start in that
+minute (not started again in that boot). The next boot tries again. After three
+in a row the camera stays off (`vendor.doha.camera.state` is `blocked`), and it
+gets one more attempt after an update (another `ro.vendor.build.date.utc`) or
+after ten blocked boots, so no root is needed; `rm` the marker as root and
+reboot to try at once. A good run resets the count, and switching the phone off
+after `ready` isn't counted.
 Not caught: a hang after that minute, e.g. in a later recording, and a wipe of
 `/data` (also by `doha_return.sh`) removes the marker. The kernel command line
 is for those.
@@ -993,8 +1027,9 @@ flash and the shared PHY mux are small items that are easy to forget.
   its chip ID is 0x08d1 at the first try (lines 1143, 1223). Still open:
   slots 2 (S5K5E9) and 3 (OV16885), addresses and chip IDs (REAR-CAMERAS.md
   line 30 says unknown).
-- Whether the DW9767 works with dw9768.c. Still open: the C4 driver leaves
-  the actuator out (line 1094), so nothing has been tried. Fixed focus.
+- Whether the DW9767 works with dw9768.c. Yes, with patches
+  0284-0289 (p1249, section "Autofocus of the rear camera"). Off by default,
+  so still fixed focus; autofocus is written, not run on a phone.
 - SM6125 CPU class and softISP fps: fps is now measured, the CPU class is
   not. Front 5.5 MP gave 15-30 fps (line 1229); rear 12 MP started at
   30 fps, then 5-10 fps, CPU bound (line 1229, 1270); 1080p video through
@@ -1067,7 +1102,7 @@ front camera's. Built; first phone test below ("First phone test"). Kernel branc
 | Patch | What |
 |---|---|
 | 0195 | binding `samsung,s5kgm1` (the S5K2X5's, renamed) |
-| 0196 | `s5kgm1-regs.h`: init (639 writes) and 4000x3000 mode (342) tables, **private like 0158 and not in this repository**; the OTP write 0x0a02 is left out, the 3000 us wait after the soft reset (0x6010) kept |
+| 0196 | `s5kgm1-regs.h`: init (639 writes; 9 since 2027-01-01, see 3.9) and 4000x3000 mode (342) tables, settings only; the OTP write 0x0a02 is left out, the 3000 us wait after the soft reset (0x6010) kept |
 | 0197 | `s5kgm1.c` (`CONFIG_VIDEO_S5KGM1=m`): chip ID 0x08d1, one mode 4000x3000 RAW10 4 lanes, exposure, analogue gain, vblank, hblank, pixel rate, link frequency, test pattern, pixel array and crop rectangles |
 | 0198 | `motorola-doha-camera.ko rear=1`: enables the rear sensor node and its CAMSS endpoint |
 | 0199 | DT: sensor on `cci_i2c0` at 0x10, MCLK0 (gpio 34), reset gpio 48, CSIPHY 0; the shared supplies renamed |
@@ -1298,6 +1333,7 @@ Aperture driven by `am start -a android.media.action.STILL_IMAGE_CAMERA` and tap
   `Input 4000x3000-GRBG-10-CSI2P`, 44 ms/frame debayer). Shutter tap to JPEG
   in /sdcard/DCIM/Camera: ~0.5 s. JPEG 2000x1500 (Aperture's choice from the
   offered 3992x3000 ... 320x240), 1.3 MB, EXIF `manufacturer=libcamera`.
+  (Why not 12 MP, and the fix: "C4 12 MP photos" below.)
   The flip button gave id 0: 2872x2160 (the front sensor, 24 ms/frame), 2.0 MB.
 - **Video works**: 1920x1080 H.264 through the hardware `c2.v4l2.avc.encoder`
   (Codec2) plus the AAC encoder, ~5.5 s, 7.3 MB, 106 frames = **19.4 fps**
@@ -1320,6 +1356,373 @@ Aperture driven by `am start -a android.media.action.STILL_IMAGE_CAMERA` and tap
 - Returned with `doha_return.sh p347c-done`: LineageOS 24.0 up, no SIM, data
   off, no MOBILE network, only a link-local rmnet address.
 
+#### C4 12 MP photos from the camera app (#347, libcamera patch 0074, 2026-12-30)
+
+**Works on the phone** (test unit, 2026-12-30, p1251-install with the new
+library mounted over the old one): CameraX logs `bestSizes=[3992x2994, 1600x1200]`,
+and four photos of an indoor scene are 3992x2994 and 5.1 MB, equally sharp. Two
+were 1 s apart, the last was followed at once by Home; the HAL kept its pid, no
+tombstone, 50 MB resident. Not measured: how long the preview stands still. Not
+tried: the front camera with this patch, noisy pictures in little light. Logs:
+`~/doha/mainline/logs/p1251-first/photo12.txt`, `logcat-photo12.txt`.
+
+Restarting the HAL by hand within a minute of the start makes `doha-camera` count
+a failed boot and stop it (`vendor.doha.camera.state=failed`); `setprop ctl.start
+vendor.camera.provider-libcamera` brings it back.
+
+**Cause.** The app asked for a 4:3 photo and our largest size isn't one. The
+software ISP needs a border of 8 pixels, so a 4000x3000 picture becomes
+3992x3000. CameraX 1.7.0-rc01 (the version in Aperture) calls a size 4:3 when it
+is so exactly, or when a side is a multiple of 16 and the other one fits
+(`AspectRatioUtil.hasMatchingAspectRatio()`). `SupportedOutputSizesSorter` puts
+all sizes of the wanted shape before the others. In the log of p1250-first:
+`candidateSizes = [3992x3000, 2000x1500, ...]`, then
+`bestSizes=[2000x1500, 1600x1200]`.
+
+| Largest size | 4:3 for CameraX? | Photo until now |
+|---|---|---|
+| rear 3992x3000 | no: not exact, and neither side is a multiple of 16 | 2000x1500 |
+| front 2872x2160 | yes: 2160 is a multiple of 16, and 2872 x 3/4 = 2154 is within 16 of it | 2872x2160 |
+
+Hardware level (LIMITED), frame durations and stream combinations play no part: a
+preview plus a photo of the largest size is allowed for a LIMITED camera, and the
+front camera gets it. Android's own rules for photo sizes expect a HAL to
+offer a 4:3 size when the sensor's largest one is just off it.
+
+**Change.** The HAL also offers the largest exact 4:3 size for JPEG: 3992x2994 on
+the rear camera (12.0 MP), 2872x2154 on the front one. The front keeps 2872x2160
+in the camera app, which comes first in the same group. The size is computed from
+the sensor's, so it holds for every G8 Plus.
+
+**Preview and video.** The new size is offered for JPEG only, so the lists for
+preview and video are the same as before, and so is the source of the photo mode:
+`2 streams from 3992x3000`, binned for each frame without a photo.
+What does change is the photo itself:
+
+- Its frame is no longer binned (about 43 ms in p347b) and the JPEG has four times
+  the pixels. The HAL returns frames in order, so the preview stands still for that
+  long at each photo, as with the front camera. How long: not measured.
+- Aperture's video mode has no photo stream. Another app that takes a 12 MP photo
+  during a video gets that same pause.
+
+**Memory.** `jpeg.maxSize` was already for 3992x3000: 17,964,000 bytes, so it stays.
+The app's photo buffers grow from about 4.7 to 17.9 MB each (allocated when used,
+one per photo; at most 8 by CameraX's and the HAL's limits), and the HAL's copy
+of the cut picture from 4.5 to 17.9 MB while the camera is open.
+
+**Does the JPEG fit?** Our encoder with made-up noise, 3992x2994 in a buffer of
+17.9 MB: at quality 95 (Aperture's default) even pure noise fits (17.4 MB). At
+quality 100 (Aperture set to best quality) a very noisy picture (15 of 255 steps
+in every pixel and colour) takes 17.5 MB, and more noise than that
+doesn't fit: the photo then fails with `does not fit in`. That was already so per
+pixel for the smaller photos; real pictures should stay far below it (the
+2000x1500 one of p347c was 1.3 MB).
+
+**Checked on the PC:** the patch applies after 0001-0073; `camera_capabilities.cpp`
+passes the compiler's syntax check; CameraX's rule, copied to C++, takes 3992x2994 and refuses
+3992x3000; `test/run.sh` passes. Not compiled for Android.
+
+**Phone test** (5 minutes, an image with patch 0074):
+
+```
+adb logcat -c
+adb shell am start -a android.media.action.STILL_IMAGE_CAMERA
+# rear camera, 4:3. Wait 5 s, take 5 photos one after the other, then one more
+# and press Home at once. Open the app again: one photo with the front camera,
+# 10 s of video with the rear one.
+adb logcat -d > cam12.txt
+grep -E "bestSizes=|streams from" cam12.txt
+grep -E "does not fit in|Post-processing still running|not returned after|Fatal" cam12.txt
+grep -E "lowmemorykiller|DEBUG +: (pid|signal)" cam12.txt
+adb shell 'ls -lt /sdcard/DCIM/Camera | head'
+adb shell 'dumpsys meminfo $(pidof android.hardware.camera.provider-V1-libcamera-service) | grep -E "TOTAL"'
+```
+
+PASS when all of these hold:
+
+- Photo mode, rear: `bestSizes=[3992x2994, 1600x1200]` and `2 streams from 3992x3000`.
+- Pulled to the PC, `identify` gives 3992x2994 for the rear photos (or the turned
+  size in EXIF) and 2872x2160 for the front one. All open, with a thumbnail, and
+  the rear ones show more detail than before at 100%.
+- The preview is as smooth as before, except for a short stop at each photo.
+- The video is 1920x1080 at the same rate as before.
+- The second and third `grep` find nothing.
+
+FAIL, and what to bring back:
+
+- Still 2000x1500: the `candidateSizes` line. 3992x2994 must be in the list of
+  `ImageCaptureConfig`.
+- A photo is missing or the app says it failed: `cam12.txt` and the quality setting.
+- `Post-processing still running after 1000 ms`: the JPEG takes over a second. At two
+  of those in a row the HAL ends itself, and the camera restarts.
+- The preview stops for more than about a second per photo.
+
+Photos in 16:9 were still 1920x1080 (2 MP) on both cameras with this patch, because
+that was the only 16:9 size above 720p that we offered. See patch 0079 below.
+
+Sources:
+[CameraX AspectRatioUtil](https://github.com/androidx/androidx/blob/androidx-main/camera/camera-core/src/main/java/androidx/camera/core/impl/utils/AspectRatioUtil.java),
+[SupportedOutputSizesSorter](https://github.com/androidx/androidx/blob/androidx-main/camera/camera-core/src/main/java/androidx/camera/core/internal/SupportedOutputSizesSorter.java),
+read in the [1.7.0-rc01 sources](https://dl.google.com/dl/android/maven2/androidx/camera/camera-core/1.7.0-rc01/camera-core-1.7.0-rc01-sources.jar)
+(`SupportedSurfaceCombination` is in `camera-camera2` of the same version);
+Android's rules for JPEG sizes: `scaler.availableStreamConfigurations` in
+`system/media/camera/docs/metadata_definitions.xml` of the tree.
+
+#### Photos in the dark, and 16:9 photos (#347, libcamera patches 0075-0080, 2026-12-31)
+
+**Tested on the PC only, not on the phone.** Both cameras get all of this.
+
+**What limited a dark photo** (from the code):
+
+| | Mainline until now | Regular build (its `dumpsys media.camera`: `~/doha/logs/boot24-20261112-dbg`, `~/doha/mainline/logs/c4-347`) | Now |
+|---|---|---|---|
+| Longest exposure | 33.2 ms: the HAL kept each frame at 33.3 ms if the app's range reached 30 fps (0024) | preview requests have [7, 30] fps, so up to 1/7 s; the sensor's own limit is 0.33 s | 1/8 s in photo mode |
+| Highest analogue gain | 16 | 16 (ISO 100-1600) | 16 |
+| Digital gain | none: the AGC calculated it, nothing used it | not known; surely some (guess) | up to 4 |
+| Noise reduction | none | yes, five modes listed | colours of photos, from gain 4 |
+| Black level in the dark | about half an 8-bit level too high, so a green cast | not known | corrected |
+
+Vertical blanking was no limit: libcamera's AGC sets it already, up to 0.68 s per
+frame, and the front camera ran at 66.6 ms with it (p347b).
+
+**What changed:**
+
+- **0075, HAL:** the range is [8, 30] instead of [15, 30], and is used in full if the
+  app has a photo stream, no video encoder stream, and requests without a video
+  intent (`VIDEO_RECORD`, `VIDEO_SNAPSHOT`). All else keeps 33.3 ms. The intent
+  is for apps that record from a preview stream through the GPU: CameraX's stream
+  sharing passes on the template of its video. A request without a range gets
+  [15, 30]. **Limit:** an app that records that way, has a photo stream too, and
+  asks for a preview intent and [8, 30] can't be told from a photo app. Its
+  video drops to 8 fps in the dark; [30, 30] in its requests avoids that.
+- **0076, exposure:** in the dark first gain 4 at 30 fps, then up to 1/15 s, gain 8,
+  1/8 s, gain 16, then up to 4x in the software ISP. So the preview gets slower
+  only from gain 4 on. The steps are in the four tuning files (`AeExposureMode`,
+  `maxDigitalGain`). Digital gain also makes dark video brighter, at 30 fps.
+  Light after a covered lens: the preview was white for 6.9 s in the simulation
+  before these patches (at 30 fps), would be for 20.3 s with frames of 1/8 s, and
+  is now for 4.1 s. The AGC stops at what can be had, and goes down without
+  its filter if the picture is much too bright. That also holds in good light:
+  a sudden bright view gets dark enough in fewer, larger steps.
+- **0077, green cast:** the CPU ISP uses the upper 8 of 10 bits and always rounded
+  down. In the dark that took most from red and blue, and misled the white balance
+  too. The GPU ISP gets the better white balance; its shader isn't corrected.
+- **0078, colour noise:** a filter for photos only, on the colours only. It measures
+  the noise in the picture, so it isn't tuned to a sensor. The EXIF data now has
+  the real ISO (it always said 100), and the camera's sensitivity range is
+  100-6400 to match, digital gain included (it was a fixed 32-2400). Android's
+  separate range for gain after the raw data is only for cameras with raw streams.
+- **0079, 16:9:** 3968x2232 (8.9 MP) on the rear camera, 2848x1602 on the front.
+  Not 3992x2246: CameraX takes a size as 16:9 only if it is so exactly, or nearly
+  with a side that is a multiple of 16. It costs 0.6% of the width.
+- **0080, autofocus:** the first search measured its first position at the default
+  exposure, nearly black in the dark. With 0076 the difference with the next
+  positions grew, and `focus-scan.sh` failed at a 20th of the light, where it
+  passed before. It now waits for the exposure that the AGC asked for, about
+  0.5 s longer at the start, and focuses down to a 100th of the light (it was
+  a 20th). The limit for "nothing to focus on" went from 1.2 to 1.15.
+
+**On the PC** (`test/colour-start.sh`, colour chart; light 1 needs gain 5 at 1/30 s;
+mean red, green, blue of the picture):
+
+| Light | Before | Now, video (30 fps) | Now, photo |
+|---|---|---|---|
+| 0.3 | 105 109 102, gain 16 | 110 113 109, 1/30 s, gain 16 | 112 115 110, 1/15 s, gain 8 |
+| 0.1 | 54 59 51 | 105 109 102, 1/30 s, gain 16 | 111 114 109, 1/8 s, gain 14 |
+| 0.05 | 33 40 32 | 81 86 78, 1/30 s, gain 16 | 109 112 106, 1/8 s, gain 16 |
+| 0.015 | 11 20 12 | 39 45 40, 1/30 s, gain 16 | 87 92 84, 1/8 s, gain 16 |
+| 0.007 | 5 12 7 | 25 31 29, 1/30 s, gain 16 | 54 60 53, 1/8 s, gain 16 |
+
+The noise in that test now follows the recordings with gain 1 and 8 (`p347a`); at gain
+16 it is extrapolated. On a full size recording made 50 times darker the colour noise
+went from 17 to 2.3 of 255. The filter took 17 ms for 12 MP on the PC. On the phone
+that is maybe 5 to 10 times as long (guess), in the thread that also makes the JPEG.
+
+**Checked:** 0001-0080 apply as in `build.sh`; the changed files of the HAL,
+libcamera and the IPA compile with clang 19 on the PC (not with the Android build;
+two other HAL files need Android's headers); `run.sh`, `colour-start.sh` (now also
+with checks in the dark) and `focus-scan.sh` pass.
+
+**On the phone (p1257, 2026-12-31):** the owner photographed the same nearly dark
+room with the test unit and with a G8 Plus that runs the regular camera software,
+and found mainline "way better" in the dark. Logs and pictures: `~/doha/mainline/logs/p1257-first/`
+(`dark/cmp.png`, regular on the left), numbers in #347 comment 23833.
+
+- Mainline: 1/8 s, ISO 6400 (every limit reached), finer noise, colours near
+  neutral. Regular: 1/12 s, ISO 7808, coarser noise, strongly orange.
+- The first photo was out of focus on both phones, the second sharp on both.
+- Our fault: dark areas are blue instead of black, and a few bright dots stay. See
+  "Blue shadows and coloured dots" below.
+- The colour noise filter took 98 to 131 ms for 12 MP at gain 64.
+- Dim room light: photos of 3992x2994 and 3968x2232 (rear), 2872x2160 and
+  2848x1602 (front). 1080p video 19.2 fps rear, as before, and 28.4 fps front.
+  The front preview in photo mode went to 15.7 fps, as the steps of 0076 mean it to.
+- Not compared yet: a room in the evening with a lamp on.
+
+**Risks to look at:** 1/8 s by hand blurs, and moving people do from 1/15 s on. The
+steps in the tuning files are where to change that. The autofocus gets 8 frames per
+second in the dark, so a search takes longer: `focus-scan.sh` doesn't simulate that.
+
+**Phone test** (20 minutes, an image with these patches). The owner sets up one dark
+scene and doesn't touch it between the two builds: a room in the evening with the
+main light off and one small lamp in a corner, curtains closed. In view, at 1 to 2 m:
+something with fine print, something red, something blue, and a grey or white sheet of
+paper. The phone stands against something, at a marked place.
+
+```
+# on the regular build and on mainline, each time:
+adb logcat -c
+adb shell am start -a android.media.action.STILL_IMAGE_CAMERA
+# Rear camera, 4:3, no flash, no night mode. Wait 5 s, then 3 photos from the marked
+# place and 3 held by hand. Set 16:9: 1 photo. Front camera: 1 photo.
+# With the rear camera in photo mode, in the dark and then with the main light on:
+adb shell dumpsys media.camera | grep -A1 -E "sensor.(exposureTime|frameDuration) \\("
+# Then 10 s of video in the dark.
+mkdir -p dark-$BUILD && cd dark-$BUILD    # BUILD=regular or BUILD=mainline
+adb shell ls -t /sdcard/DCIM/Camera | head -9 | tr -d '\r' |
+  while read -r f; do adb pull "/sdcard/DCIM/Camera/$f" < /dev/null; done
+for f in *.jpg; do identify -format '%f %wx%h\n' "$f"
+  identify -verbose "$f" | grep -iE "exif:(ExposureTime|PhotographicSensitivity|ISOSpeed)"; done
+ffprobe -v error -show_entries stream=avg_frame_rate,nb_frames,duration -of compact *.mp4
+adb logcat -d > logcat.txt
+grep -E "colour noise|streams from|bestSizes=" logcat.txt
+grep -E "does not fit in|Post-processing still running|not returned after|Fatal" logcat.txt
+```
+
+PASS on mainline:
+
+- Dark photos: exposure up to 1/8 s, and as bright as the regular build's or nearly
+  so. Grey paper looks grey, not green, and there are no blotches of colour.
+- `Gain ..., colour noise ... smoothed in N ms` for each dark photo, N under 300.
+- A hand over the lens for 5 s in a lit room, then away: a normal preview within
+  about 4 s.
+- With the main light on: `frameDuration` 33.3 ms, the preview as smooth as before,
+  no `colour noise` line for a photo in good light.
+- Dark video has the same frame rate as before these patches in the same light
+  (about 20 fps on the CPU ISP, not 8).
+- The 16:9 photo is 3968x2232, the front one 2848x1602 if set to 16:9.
+- The last `grep` finds nothing. The rear camera still focuses in the dark, and in good
+  light at most about 0.5 s later after opening than before.
+
+What to bring back: both directories, and the owner's view of the photos side by side,
+the ones held by hand too: too blurred means lower steps in the tuning files.
+
+Sources: [libcamera series "frame duration control, faster AGC with digital gain,
+temporal denoise"](https://lists.libcamera.org/pipermail/libcamera-devel/2026-August/061642.html)
+(refused for having been written with AI; it has the same order of exposure, analogue
+and digital gain, and applies the digital gain to the colour gains. Its noise
+reduction is for the GPU only. No code was taken);
+[digital gain for libipa's AGC](https://lists.libcamera.org/pipermail/libcamera-devel/2026-November/063618.html)
+(only the titles read: rkisp1). I found no noise reduction for the CPU ISP. In that
+first thread libcamera's maintainer refuses code written with AI and says a policy is
+coming, so these patches probably can't go upstream as they are.
+CameraX's `AspectRatioUtil` as for 0074.
+
+#### Blue shadows and coloured dots in the dark (#347, libcamera patches 0081 and 0082, 2026-12-31)
+
+**Tested on the PC and on the owner's two photos, not on the phone.**
+
+**Cause of the blue:** noise around the black level is cut off below it, so its mean
+stays above black. The colour gains and the steep start of the gamma curve make
+most of that in blue, the channel with the highest gain in warm light. A model of
+the photo's path through the software ISP with that alone gives the brightness
+groups of the photo and their noise: gains of about 1.4 (red) and 3.1 (blue), noise
+of 3.3 to 3.6 levels of 10 bits (3.3 expected at gain 16), and less than 1 level of
+light in the darkest part. An error in the black level of one channel isn't needed
+to explain it; one of a few tenths of a level can't be excluded.
+
+**Is the whole picture too blue?** Of `17-59-34-924.jpg`, mean red, green, blue:
+
+| | Photo | Without the floor (0081 applied to the photo) | Regular build |
+|---|---|---|---|
+| All | 19 17 27 | 18 19 20 | 23 11 11 |
+| Darkest 5% | 10 9 24 | 9 12 14 | 5 4 5 |
+| Black table | 12 12 26 | 10 14 16 | 6 4 6 |
+| Wall | 25 24 31 | 23 25 25 | 34 18 12 |
+| White object | 30 30 31 | 29 31 27 | 45 22 13 |
+| Wooden box | 31 25 24 | 29 26 20 | 51 20 11 |
+
+So the blue is the floor: 15 levels in black, 6 on the wall, 1 to 4 on the brightest
+objects. The white balance isn't too blue, and isn't misled by noise (its sums
+aren't cut off): it makes the lamp light neutral. The regular build leaves it
+orange. The table keeps a little green and blue.
+
+**Why the chart test didn't show it:** it had no black in it, and made RGB, where the
+matrix comes before the gamma. The HAL asks for NV12. `colour-start -y -g -L 0.002`
+(grey steps, NV12) now gives 21 19 27, the same as the phone's first photo.
+
+**0081** subtracts the floor from U and V, per block of 2x2 pixels where the colour
+matrix is applied, less with more brightness. U and V have a sign, so nothing is cut
+off there. A lookup table alone can't do it: one that makes black neutral makes
+dark grey yellow, and the best one found left 6 levels of blue. The amount follows from
+the sensor's noise (`blackNoise` in `s5kgm1.yaml` and `s5k2x5.yaml`), the gains
+and the tone curve, so it isn't tuned to this scene. The noise of the rear camera is
+measured at gain 1 and 8. The front camera has the same values; only gain 1 is
+measured there. Only with the colour matrix, and only on the CPU ISP.
+
+| Simulation, 1/8 s, gain 16 x 4 | Before | Now |
+|---|---|---|
+| Mean of the grey steps, photo | 21 19 27 | 21 20 22 |
+| Mean of the grey steps, preview | 24 14 35 | 20 18 22 |
+| Largest cast of dark grey (U, V), photo / preview | 5.5 / 11.9 | 0.8 / 2.3 |
+| The same in cool light | 3.4 / 9.4 | 0.8 / 1.2 |
+| Recording `p347a/bright` made 670 times darker, darkest 5%, photo | 12 9 20 | 12 11 14 |
+| The same, preview | 17 6 30 | 13 10 17 |
+
+The colour chart in light 1 and 10 stays the same to the bit, the recording at gain 4
+to within 2 levels. **Cost:** 9 more vector instructions per 32 pixels, also in good
+light: at most 0.5 ms of the 52 ms of a 1080p frame (calculated with llvm-mca for
+the A53 and A73, not measured). The NEON code gives the picture of the scalar code
+to within 1 level, but for 8 of 14 million random values.
+
+**0082, dots:** they are hot pixels: 2598 are at the same place in both photos. The
+colour noise filter kept them, as no neighbour is like them. After the interpolation
+a hot pixel is exactly 3x3 pixels, with nothing beside it. A far lamp can be as
+small, but the lens spreads its light. So a dot loses its colour only if there is no
+luma or colour beyond the noise right beside those 3x3 pixels; in doubt it stays.
+(The first version limited each sample to those 3 away. The review found that far
+lamps lost their colour; in the test below it changed all of them.)
+
+- The two photos: 79% of the 2598 are gone. Of the dots of more than 60 levels
+  about 275 are left of 940.
+- Coloured lamps (red, green, blue, amber; weak to overexposed) drawn into one of the
+  photos, with the noise of the sensor and a blur of 0.8 pixels (sigma, assumed):
+
+| Size of the lamp in pixels | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|
+| Keeps its colour | 95.7% | 98.9% | 100% | 100% | 100% | 99.7% |
+
+- Those that lose it are mostly weak and blue or red. With more blur, as by hand at
+  1/8 s, fewer do (98.4% at 1 pixel and a blur of 1).
+- It takes about a third of the time of the filter on the PC, so maybe 30 to 45 ms
+  more per dark photo on the phone (guess). The log line now has the number of dots.
+- The brightness of a dot stays, so a red or green one becomes a small grey dot.
+
+**White balance, not changed:** a slightly warm look needs recordings, one dark scene
+isn't enough. Photos to take, rear camera, both builds, from the same place, with a
+sheet of white paper, something grey, something of wood and a face or hand in view:
+
+1. a living room in the evening with the usual lamps (warm, 2700 K);
+2. the same with one small lamp only;
+3. a kitchen or desk with a white LED lamp (4000 K);
+4. by a window in daylight without lamps, and outside in the shade;
+5. a warm lamp and a window in one picture;
+6. a wooden table or a coloured wall that fills the picture (grey world's weak point).
+
+**On the phone:** a photo of the same dark room: black objects without blue, in the preview
+too; few coloured dots; the wood and red things still have their colour; 1080p video
+still at 19 fps; `... dots smoothed in N ms` under 200;
+far lamps and LEDs in the dark still have their colour. Front camera: dark areas
+without a cast, as its noise is assumed.
+
+Sources: [purple-black after clipping noise and white balance, US 9686448](https://image-ppubs.uspto.gov/dirsearch-public/print/downloadPdf/9686448),
+[colour bias of clipped raw noise, arXiv 2607.11090](https://arxiv.org/pdf/2607.11090),
+[dcraw sets negative values to 0](https://ninedegreesbelow.com/photography/dcraw-float-c-code.html),
+[why to keep them](https://www.dpreview.com/forums/post/67156672),
+[black point errors, J. Kasson](https://blog.kasson.com/?p=38036). All read as search
+summaries only. libcamera's own [black level series](https://patchwork.libcamera.org/cover/26996/)
+is about other errors, going by its summary.
+
 ### C4 second rear mode: 1920x1080 at 60 fps (#347, p347f, 2026-12-21)
 
 **Built; tested on the phone 2026-12-21 (p347f, see "Phone result" below).** Capture 2 (`camera-raw-rear.md`, private)
@@ -1335,8 +1738,8 @@ amended, as they were tested in that form):
 
 | Patch | What |
 |---|---|
-| 0204 | `s5kgm1-regs.h`: mode B's register list (342 writes, same PLL entries as mode A), **private like 0196 and not in this repository**; adds mode B's line/frame length macros (`S5KGM1_1920X1080_HTS/VTS`) |
-| 0205 | `s5kgm1.c`: a mode table (size, line and frame length, crop rectangle, register list), `set_fmt` takes the nearest mode (`v4l2_find_nearest_size`), `enum_frame_size` lists both, `V4L2_SEL_TGT_CROP` is the mode's crop, hblank, vblank and exposure ranges follow the mode; renames mode A's macros to `S5KGM1_4000X3000_HTS/VTS` (that hunk is in `s5kgm1-regs.h`, so it's left out here) |
+| 0204 | `s5kgm1-regs.h`: mode B's register list (342 writes, same PLL entries as mode A), settings only; adds mode B's line/frame length macros (`S5KGM1_1920X1080_HTS/VTS`) |
+| 0205 | `s5kgm1.c`: a mode table (size, line and frame length, crop rectangle, register list), `set_fmt` takes the nearest mode (`v4l2_find_nearest_size`), `enum_frame_size` lists both, `V4L2_SEL_TGT_CROP` is the mode's crop, hblank, vblank and exposure ranges follow the mode; renames mode A's macros to `S5KGM1_4000X3000_HTS/VTS` |
 | 0206 | review fixes (see below) |
 
 **Review fixes (PR #357 review, branch `s5kgm1-fixes-347`, kernel branch of
@@ -1465,7 +1868,7 @@ Mode B works, one unit. Mode A is unchanged.
 - Needed on this image: `persist.vendor.doha.camera 0` for the kernel steps
   leaves `/data/vendor/doha_camera/loading` behind (the module loading by
   `camera-host.sh`), after which `doha-camera` refuses to load ("the last
-  attempt hung or failed"); remove that file before restarting for the
+  attempt hung or failed"; since #347 only after three such boots); remove that file before restarting for the
   libcamera test. `cam` also needed `/vendor/lib64/egl` in `LD_LIBRARY_PATH`
   and the `out/` IPA module and tuning (`env.sh` in the log folder).
 - Ended with `doha_return.sh p347f-done`: LineageOS booted, no SIM, no mobile
@@ -2185,51 +2588,356 @@ camera over a lit desk. Good: at most two or three brightness steps, steady
 within about 2 seconds, no return to black. Take a photo. Record 10 seconds of 1080p and
 check the frame rate. Repeat the recording with `ccm 0`.
 
-### Autofocus of the rear camera: what it takes (#347, 2026-12-26)
+### Autofocus of the rear camera (#347, 2026-12-26)
 
-**Today there is none, at any level.** The lens motor is a Dongwoon DW9767
-on the sensor's I2C bus (7-bit 0x0c, supply gpio 47;
-`camera-raw-rear.md`). Mainline Linux has no driver that names it; the
-closest is `dw9768` (not in our kernel config). There is no device tree node.
-libcamera can find a lens and set its position (`CameraLens`), but the software
-ISP has no focus control and no focus algorithm, in our version or upstream.
-The HAL reports only `AF_MODE_OFF`.
+**It works on the phone** (test unit, 2026-12-30, p1250-install plus patch 0073,
+indoor light, cable in). By hand with `focus_absolute`: a room with most detail
+beyond 2 m is sharpest at 480, a letter at a short distance at 640; the lens
+repeats its positions in both directions. The camera app on the first scene ends
+at 480 and 475 by itself, within about 2.5 s of opening it, and is as sharp as
+the best position by hand (64 to 67 against 60). In 10 s it searched once more
+and came back to 474. The motor is off again after closing the app. The
+owner's check the same day: text at 10 to 15 cm gets sharp by itself, and a tap
+on something farther away focuses there. Not tried yet: video, little light. So far away is about 480, not 512 as the distance
+scale assumes. Logs: `~/doha/mainline/logs/p1249-first/lens-*`,
+`p1250-first/af*`.
 
-**Why photos are sharp anyway (expected, not measured):** without power the lens rests
-on its springs. This motor moves both ways (the stock driver type is
-`BIVCM`), so its rest position is somewhere inside the focus range, not at one
-end. With f/1.7 and 4.71 mm the depth of field is large at a few metres. Things
-close to the lens are blurred: in the recordings a desk with cables is sharp
-(`p347f/rear4000`), and a cable right in front of the lens is not (`p347a`).
+**State (2026-12-30): all three parts work on the phone, and it is on by
+default** (`persist.vendor.doha.camera.lens=1` in `device.mk`, from p1252 on):
+moving the lens by hand, autofocus in libcamera and in the Android HAL. Kernel
+patches 0284-0289, `dw9768.ko` in the camera modules, libcamera patches
+0049-0073. With the property on 0 and a reboot the kernel offers no lens, and
+libcamera and the HAL offer no focus controls. A motor that doesn't answer
+should only cost the focus: the driver's probe doesn't touch the chip, and
+`CameraLens::init()` and `SimpleCameraData::startLens()` go on without it (read
+in the source, not tried).
 
-**Plan, 5 parts**, each one ticket step with its own phone test:
+**Measured on the phone (p1249, test unit; `~/doha/mainline/logs/p1249-first/`).**
+The registers read `fb 03 00 02 00 00 00 03`, position 512. A higher position
+focuses nearer. The sharpness of a letter close to the lens (distance not
+measured), once up and once down:
 
-1. Register check: with gpio 47 on, read registers 0x00-0x07 at 0x0c and
-   compare with the DW9768's map. Nothing is written. If they don't match,
-   capture the stock driver's init table first (the gap in
-   `camera-raw-rear.md`).
-2. Kernel: `dw9768` with a DW9767 compatible, node, supply, `lens-focus` link to
-   the sensor. Test: move the lens by hand (`v4l2-ctl`), see the picture
-   change. Risk: a wrong init value makes the lens click or ring; stay within
-   the positions the stock camera used (48-399 of 1023).
-3. libcamera: manual focus in the software ISP. A patch exists on the
-   list ("software_isp: Add focus control", posted by Pavel Machek, February
-   2026, not merged when last seen).
-4. libcamera: a sharpness number per frame in the statistics (the middle of
-   the picture, NEON), and a search for the maximum. `rkisp1` had a
-   hill-climbing patch series (2023, not merged) to start from. This is the largest
-   part. One measurement in four pictures at 12 fps would make a 15-step scan
-   take 5 seconds, so it must measure every picture while it searches.
-5. HAL: AF modes, trigger, states and tap-to-focus regions, and the
-   minimum focus distance.
+| Position | 256 | 320 | 384 | 448 | 512 | 576 | 640 | 704 | 768 |
+|---|---|---|---|---|---|---|---|---|---|
+| Up | 21.3 | 21.9 | 23.1 | 25.0 | 28.7 | 37.5 | 45.1 | 38.0 | 30.3 |
+| Down | | 22.0 | 23.1 | 25.1 | 28.9 | 37.5 | 45.2 | 38.0 | |
 
-Parts 1 and 2 already give a choice of fixed focus, e.g. closer for documents.
-Nothing of this is written yet.
+One peak, and no visible hysteresis. The position for far away is not measured.
 
-Sources: [dw9768 driver](https://git.zx2c4.com/linux-dev/tree/drivers/media/i2c/dw9768.c),
-[software_isp: Add focus control](https://patchwork.libcamera.org/patch/26241/),
-[rkisp1 autofocus series](https://patchwork.libcamera.org/cover/18139),
-[focus on the Librem 5](https://lists.libcamera.org/pipermail/libcamera-devel/2025-April/049734.html),
+**The hardware.** The lens motor is a Dongwoon DW9767 on the sensor's I2C bus
+(7-bit 0x0c, supply gpio 47; `docs/clean-room/camera-raw-rear.md`). Without
+power the lens rests on its springs. The stock driver type is `BIVCM`
+(bidirectional), so the rest position is probably inside the focus range,
+and not at one end. That would explain why photos are sharp without any
+focus: at f/1.7 and 4.71 mm the depth of field is large at a few metres. Things
+close to the lens are blurred (`p347a`: a cable right in front of it).
+
+**What was wrong in the plan of 2026-12-26:**
+
+- *"Stay within the positions the stock camera used (48-399 of 1023)."* Those
+  numbers are steps, not positions: the open 4.14 driver looks each one up in a
+  table (`msm_actuator_bivcm_move_focus`), and we don't have that table. The
+  only real position seen is 335, which the stock camera sets once per session
+  (`CFG_SET_POSITION` is written as is).
+- *`dw9768` with just another compatible.* That driver goes to position 0 at
+  every power-up and before every power-down. On a bidirectional motor 0
+  is full current the wrong way, against the end stop.
+- *A lens in the device tree is harmless until it is used.* The sensor waits for
+  the lens named in `lens-focus`, and CAMSS for the sensor, so a motor without a
+  driver takes both cameras away. And libcamera opens the lens when it looks for
+  cameras and never closes it, which keeps the motor powered for good.
+- *There is no focus algorithm upstream.* Since October there is one on the
+  libcamera list, see part 2. The old parts 3 and 4 are now one part.
+- The separate register check (old part 1) is in the driver now: it reads
+  before it writes, and refuses a chip that doesn't look right.
+
+**Part 1, what was made:**
+
+| Patch | What |
+|---|---|
+| 0284 | Binding: `dongwoon,dw9767` |
+| 0285 | `dw9768`: no I2C write to a chip without power (a similar fix is on the list since 2026-12-29) |
+| 0286 | `dw9768`: the DW9767, with the limits below |
+| 0287 | V4L2: the sensor has power whenever the lens has, as a sensor without power can block their shared I2C bus |
+| 0288 | `motorola-doha-camera.ko lens=1` enables the motor; without it `lens-focus` is removed and all is as before |
+| 0289 | Device tree: the motor, its supply on gpio 47, `lens-focus` |
+| libcamera 0049 | Closes the lens after the search for cameras (Marco Ziliani's RFC patch 1/2, unchanged) |
+
+**Limits for the motor**, all in the kernel, so no app or HAL can go past them:
+
+- Range 256-768 around the middle (512), so at most half the current either way.
+- In use, a move of more than 64 is split, with about 7 ms between the steps.
+  At power-up and before power-down it moves in steps of 16.
+- Before power-down the lens goes back to its rest position, so that it
+  doesn't snap back.
+- Power is off when nobody has the lens open (1 second later), in system
+  suspend, and after a failed start. The supply stays off for at least 100 ms.
+- The driver only accepts 512, the middle, as the position after power-up. From
+  another one the first move could push the lens against its end stop. So
+  otherwise it logs the registers, writes nothing and leaves the power off.
+
+**Assumed, not known:** that the DW9767 has the DW9768's registers, that 512 is
+"no current", and the resonance settings (the driver's defaults; wrong ones
+make the lens ring or settle slowly). No datasheet, register dump or other
+driver for it was found. Its relatives DW9763, GT9764 and GT9769 do have these
+registers, and a GT9764 owner reports that the position reads 512 there.
+Whether all G8 Plus units have this motor is also unknown; the log line
+from step 2 will tell for each phone.
+
+**Checked on the PC:** the touched objects and the device tree compile without
+warnings (`W=1`, p1247k's config plus `VIDEO_DW9768=m`); the driver's moves,
+refusals and power-off against a simulated chip; `camera_lens.cpp` (syntax only);
+the loader's selftests. All symbols the two modules need are exported by p1247k. Not
+checked: the final link of `dw9768.ko`, a full
+kernel or libcamera build, the binding with `dt_binding_check`.
+
+**Phone test of part 1** (about 10 minutes; needs an image with the patches above,
+`adb root`, and `v4l2-ctl` from `~/doha/mainline/camera-tools/bin`). Put
+something with fine print 10-15 cm from the lens on one side of the picture,
+and something with detail 2 m or more away on the other. The phone must not
+move during step 4.
+
+```
+# 1. Switch the motor on
+adb root; adb wait-for-device
+adb push ~/doha/mainline/camera-tools/bin/v4l2-ctl /data/local/tmp/
+adb shell setprop persist.vendor.doha.camera.lens 1
+adb reboot; adb wait-for-device
+# (wait a minute after the lock screen, then)
+adb root; adb wait-for-device
+
+# 2. What the chip says, and is the motor off again?
+adb shell 'dmesg | grep -iE "dw9768|camera-lens|doha-camera"'
+adb shell 'cat /sys/bus/i2c/devices/*-000c/power/runtime_status'
+adb shell 'dumpsys media.camera | grep "Number of camera devices"'
+
+# 3. The lens node; open the camera app on the rear camera
+L=$(adb shell 'for s in /sys/class/video4linux/v4l-subdev*; do
+  grep -q dw9768 $s/name && echo /dev/${s##*/}; done' | tr -d '\r'); echo "$L"
+adb shell am start -a android.media.action.STILL_IMAGE_CAMERA
+
+# 4. Hold the lens open and move it: middle, both ways, back
+# (redirect on the exec line itself: Android's sh closes an earlier `exec 3<>`)
+adb shell "nohup sh -c 'exec sleep 300 3<>$L' >/dev/null 2>&1 &"
+adb shell 'sleep 3; cat /sys/bus/i2c/devices/*-000c/power/runtime_status'  # must be: active
+for p in 512 472 432 392 352 312 272 256 384 512 552 592 632 672 712 752 768 640 512; do
+  adb shell "/data/local/tmp/v4l2-ctl -d $L -c focus_absolute=$p"
+  sleep 2; adb exec-out screencap -p > lens-$p.png
+done
+
+# 5. Let go: is the motor off a few seconds later?
+adb shell "pkill -f '[s]leep 300'"; sleep 3
+adb shell 'cat /sys/bus/i2c/devices/*-000c/power/runtime_status'
+adb shell 'dmesg | grep -iE "dw9768|cci" | tail'
+
+# 6. Sharpness per position (crop to the near object, then to the far one)
+for f in lens-*.png; do echo "$f $(magick $f -crop 400x400+X+Y +repage \
+  -colorspace Gray -morphology Convolve Laplacian:0 \
+  -format '%[fx:standard_deviation]' info:)"; done
+```
+
+PASS when all of these hold:
+
+- Step 2: a line `registers 0-7: ..., position 512`, no `unknown registers`, `runtime_status` is `suspended`, and both
+  cameras are there.
+- Step 4: no error from `v4l2-ctl`. The near object is sharpest at another
+  position than the far one, and their sharpness goes up and down once over the
+  range. Listen: a soft tick is fine.
+- Step 5: `suspended` again, no I2C or CCI errors, and the picture is as it was
+  before the test.
+- After that, one suspend with the lens held: repeat the first command of
+  step 4 with `sleep 1200` (the sleep check takes about 600 s), close the camera
+  app, check that `runtime_status` is `active`, and run
+  `mainline/android/sleep-check.sh <run> 10`. The holder must still be there
+  afterwards (`pgrep -f '[s]leep 1200'`) and `runtime_status` must be `active`
+  again; otherwise the lens wasn't held and the test says nothing. Then look
+  for new errors in `dmesg`. The app opens the rear camera again.
+
+Stop, and switch it off again (below), if the lens rattles or buzzes, if the
+picture keeps shaking at one position, or if the driver refuses the chip. With
+`unknown registers` the eight bytes in the log are the result to bring back.
+Write down: the register line, the position where 2 m and further is sharpest,
+and the one where 10 cm is sharpest. The test unit was dropped hard, so if only the picture test fails
+there, repeat it on another phone before blaming the driver.
+
+Off again: `setprop persist.vendor.doha.camera.lens 0`, reboot. If both cameras
+still stay off (three failed boots), also `rm /data/vendor/doha_camera/loading`.
+
+**Part 2: autofocus in libcamera.** Built on Milan Zamazal's series
+"Autofocus basics for software ISP" (v5, 2026-12-14; no v6 on 2026-12-30, not
+merged):
+
+| Patch | What |
+|---|---|
+| 0050-0066 | The 17 patches, with their authors. Only the 7th (0056) needed a merge by hand |
+| 0067 | Three bugs from the review (Petr Hodina): a 32-bit difference, the end of the fine search, a reference to the old mode |
+| 0068 | Contrast statistics in 8x8 zones, for each frame during a scan |
+| 0069 | The lens is open only while the camera streams; each frame knows its lens position |
+| 0070 | Our own search, and the controls |
+| 0071 | The generated interface files |
+
+*Why our own search.* The one of the series steps through the whole range,
+then in steps of 1 around the peak, with one step for every 4th frame. Fed with the
+curve above it needs 80 steps: 16 s at 20 pictures a second, 27 s at
+12. That is with a lens that rests at 0. Ours rests at 512, and with that the
+search ended at the far end. Its statistics are also only filled in by the
+plain path of the CPU debayer, not by the one with a lens shading table or colour
+matrix. The software ISP no longer calls that search; its code stays in for
+a later rebase.
+
+*How ours works* (`src/ipa/softisp/algorithms/af_search.cpp`):
+
+- It waits until the exposure has settled, then measures the contrast at
+  positions 64 apart, starting where the lens is and going uphill. It stops when
+  the contrast is clearly lower on both sides, or at the end of the range, and
+  puts the lens at the top of a parabola through the best three.
+- The contrast is divided by the brightness. It counts in the middle quarter of
+  the picture, or in the window the user tapped.
+- A frame counts only if the lens was at rest during its whole exposure (30 ms
+  after the driver is done). Pictures wait in a queue, so an older one
+  can still show the previous position.
+- In continuous mode it scans again when contrast or brightness stays changed,
+  or for another region. A scan is never cut short for a region: that waits for
+  the next one, 60 frames later at the earliest, and a region that hardly moved
+  (70% overlap) is the same one. So an app whose region follows something can't
+  keep a scan, and a photo that waits for it, from ending.
+- A new tap (trigger) with another region starts a running scan again, only in
+  its first 60 frames.
+- A lock before the scan has measured anything puts the lens back where it was.
+- With nothing to focus on, the lens goes to its rest position. Without a usable
+  frame for 60 frames it gives up.
+- The position stays within the driver's range (256-768), checked again in the
+  kernel. At the end of a session the lens is closed, and the
+  driver takes it back to rest and switches it off.
+
+**Part 3: the Android HAL** (0072). For a camera with a lens: AF modes off, auto,
+continuous picture and continuous video, trigger and cancel, the states,
+one focus region (tap to focus), nearest distance 10 dioptres, and manual
+distance with the AF mode off; the lens is reported as moving until it is there.
+Continuous focus is the default. For a camera
+without a lens the reported features, requests and results are the same as before.
+
+**What it costs.** The statistics pass over a 3992x3000 frame on the PC, best of
+80: 1.19 ms before and the same without a lens, 1.58 ms with focus. It normally
+runs on every 4th frame, and on every frame during a scan. The one figure from the
+phone is 8.4 ms per pass (GPU-ISP.md section 12). Scaled from that, an estimate:
+about 9 ms per frame extra during a scan of a second or a few, 0.7 ms after it.
+
+*GPU ISP* (`gpu_isp 1`; our images use the CPU ISP unless that is set). Its fast
+shader takes the exposure statistics in the middle half of the width and height
+(0.29 ms). The focus must see all of the picture for a tap near the edge, so it
+gets a pass of its own: together 1.91 ms on every 4th frame, 1.58 ms on the
+other frames of a scan. So with the lens on, the GPU ISP loses
+part of what the fast shader gained.
+
+**Guesses, to be checked:**
+
+- The scale in `s5kgm1.yaml` (`map`): 0 dioptres at 512, 10 at 768. It only
+  matters for the distances that apps see or set by hand; the search doesn't use it.
+- That far away is sharp at 512 or below.
+- 30 ms for the lens to come to rest.
+- That the contrast of the middle has one peak in real scenes. A near object in
+  front of a detailed background has two, and the search takes the first one it finds.
+
+**Tested on the PC:** `camera/test/focus-scan.sh` runs the real statistics, CPU
+debayer and focus code in a closed loop with a model of the lens, blurred as
+measured above. All 37 scenarios end as they should, also with a region that
+keeps moving, a lock at the start of a scan, and the statistics as the GPU ISP
+takes them (without a GPU). Time to focus:
+
+| Pictures per second | 30 | 20 | 12 |
+|---|---|---|---|
+| From the start of the camera | 1.1-1.6 s | 1.7-2.6 s | 2.6-4.1 s |
+
+`colour-start.sh` (exposure and colour, no lens) and `run.sh` (HAL checks, now with
+the AF states) pass. The Android modules (`libcamera`, `ipa_softisp`,
+`camera.libcamera`, the tuning files) compile in the build container; no image was
+built. Not tested: the GPU ISP itself with the lens on,
+the pipeline handler's part (0069) and the HAL's translation of requests, which only
+run on a phone. The IPU3 part of the series was not compiled: that module
+doesn't build in our pinned version, in code that we didn't touch, and Android
+doesn't use it.
+
+**Phone test of parts 2 and 3** (about 10 minutes, an image with patches
+0049-0072). Needed: something with fine print, and a view with detail at 3 m or more.
+
+```
+# 1. Switch the motor on, wait a minute after the lock screen
+adb root; adb wait-for-device
+adb shell setprop persist.vendor.doha.camera.lens 1
+adb reboot; adb wait-for-device; sleep 90; adb root; adb wait-for-device
+
+# 2. What the cameras report: rear 0 1 3 4 (order may differ), front 0
+adb shell dumpsys media.camera | grep -A1 -E "afAvailableModes|minimumFocusDistance"
+lens() { adb shell 'cat /sys/bus/i2c/devices/*-000c/power/runtime_status'; }
+lens                                     # suspended
+
+# 3. Camera app, rear camera. Don't tap the picture.
+adb logcat -c
+adb shell am start -a android.media.action.STILL_IMAGE_CAMERA
+sleep 5; lens                            # active
+#   a. point at the far view, wait 5 s, take a photo
+#   b. fine print at 10-15 cm, wait 5 s, take a photo
+#   c. back to the far view, wait 5 s, take a photo
+#   d. print on one side, far view on the other: tap the print, wait 3 s,
+#      photo; tap the far side, wait 3 s, photo
+#      then the same with something small near a corner of the picture
+#   e. record 20 s of video, going from far to near and back
+
+# 4. Close the app
+adb shell input keyevent HOME; sleep 5; lens     # suspended
+adb shell 'dmesg | grep -iE "dw9768|cci" | tail'
+adb logcat -d | grep -iE "lens|focus" | tail -20
+
+# 5. The front camera: a photo, and "lens" while it is open: suspended
+
+# 6. Off again, reboot, one photo with each camera
+adb shell setprop persist.vendor.doha.camera.lens 0; adb reboot
+```
+
+PASS when all of these hold:
+
+- Step 2: the rear camera lists four AF modes and 10.0, the front one only mode 0.
+- 3a, 3b and 3c: the photo is sharp where it was pointed, without a tap,
+  within 5 seconds, and the picture doesn't keep pumping when the phone is still.
+- 3d: each photo is sharp on the side that was tapped.
+- 3e: the video gets sharp again after each change and doesn't stutter for longer
+  than the scan.
+- The lens is `active` only while the rear camera is open, and there are no new
+  I2C or CCI errors, no `Can't move the lens` and no `No frame with the lens at`.
+- Step 6: both cameras work as before.
+
+FAIL, and what to bring back:
+
+- Far is blurred and near is sharp, or the other way round: the focus is outside
+  256-768, or the search stopped too early. Note the position from part 1's step 4
+  where the far view is sharpest.
+- It scans again and again with the phone still: `kSceneChange` in
+  `af_search.cpp` is too tight. Bring a video of the screen.
+- `No frame with the lens at`: frames never count as steady.
+- For the search itself, contrast by contrast: in the provider's `.rc` file set
+  `LIBCAMERA_LOG_LEVELS` to `*:INFO,IPASoftIspAfSearch:DEBUG` and build again.
+
+Stop and switch it off (step 6) if the lens rattles or buzzes. The test unit was
+dropped hard; if only the sharpness fails, repeat it on another phone.
+
+Sources:
+[dw9768 driver](https://git.zx2c4.com/linux-dev/tree/drivers/media/i2c/dw9768.c),
+[dw9768: guard set_ctrl()](https://lore.kernel.org/linux-media/20261229-dw9768-pm-set-ctrl-v1-0-f53e7ef63983@gmail.com/),
+[DW9763 has the DW9768's registers](https://lore.kernel.org/linux-media/20261121-dw9763-v1-1-f215290602f0@gmail.com/),
+[GT9764, position reads 512](https://lore.kernel.org/linux-media/tencent_E823072BF5C3CEE0CA3D57468F40DF200805@qq.com/),
+[Giantec AN971, power timing](https://www.giantec-semi.com/juchen1123/uploads/pdf/AN971_VCM%20Driver.pdf),
+[power link between lens and sensor](https://lore.kernel.org/linux-media/20260922-sensors_pm-v1-1-05adf2098b5e@adishatz.org/),
+[lens power with the stream](https://lore.kernel.org/linux-media/20261208193448.28807-1-johannes.goede@oss.qualcomm.com/),
+[Autofocus basics for software ISP, v5](https://lists.libcamera.org/pipermail/libcamera-devel/2026-December/064452.html)
+and [its test on four phones](https://lists.libcamera.org/pipermail/libcamera-devel/2026-December/064626.html),
+its reviews: [1](https://lists.libcamera.org/pipermail/libcamera-devel/2026-December/064521.html),
+[2](https://lists.libcamera.org/pipermail/libcamera-devel/2026-December/064522.html),
+[3](https://lists.libcamera.org/pipermail/libcamera-devel/2026-December/064523.html),
+[4](https://lists.libcamera.org/pipermail/libcamera-devel/2026-December/064486.html),
+[Android's AF states](https://developer.android.com/reference/android/hardware/camera2/CaptureResult#CONTROL_AF_STATE),
+[close the lens when not in use](https://lists.libcamera.org/pipermail/libcamera-devel/2026-October/063061.html),
+[software_isp: Add focus control](https://patchwork.libcamera.org/patch/26241/) (older, manual only),
 [an earlier exposure oscillation in the software ISP](https://patchwork.libcamera.org/cover/24533) (another cause, already in our version),
 [colour matrix in the software ISP, and its cost](https://lists.libcamera.org/pipermail/libcamera-devel/2025-February/048616.html).
 

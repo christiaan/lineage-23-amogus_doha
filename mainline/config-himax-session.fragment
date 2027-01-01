@@ -1,0 +1,24 @@
+# Extra options for the RAM-only session image of the borrowed Himax phone
+# (#237, docs/mainline/HIMAX-TEST-PLAN.md, "Session image himax-6a"):
+#   EXTRA_FRAGMENTS=himax-session mainline/build.sh config
+# On top of config-doha.fragment, without the Android options.
+
+# Suspend: which interrupt woke the phone (/sys/power/pm_wakeup_irq), and a
+# panic (then panic=10 restarts the phone into its own OS) when a driver's
+# suspend or resume callback hangs. As in config-android.fragment, but with a
+# shorter timeout: the owner is waiting next to it. A hang in the s2idle loop
+# itself still needs the power key.
+CONFIG_PM_DEBUG=y
+CONFIG_EXPERT=y
+CONFIG_DPM_WATCHDOG=y
+CONFIG_DPM_WATCHDOG_ENABLED=y
+CONFIG_DPM_WATCHDOG_TIMEOUT=40
+CONFIG_DPM_WATCHDOG_WARNING_TIMEOUT=20
+
+# The touch drivers log the chip id, the firmware version and the CRC result
+# with dev_dbg only; himax_hx83112a.dyndbg=+p on the command line shows them.
+CONFIG_DYNAMIC_DEBUG=y
+
+# initcall_blacklist=sdhci_msm_driver_init needs the symbol names: with it the
+# eMMC controller has no driver, so the image has no block device at all.
+CONFIG_KALLSYMS=y

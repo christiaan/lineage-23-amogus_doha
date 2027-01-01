@@ -113,7 +113,7 @@ CONFIG_QCOM_ICC_BWMON=y
 # Boot 4: touchscreens on SPI2 (patches 0026+, docs/mainline/BOOT4.md) and
 # the panel/touch variant selector. Built in: our init loads no modules.
 # The SPI controller and GPI DMA are modules in arm64 defconfig. The touch
-# firmware must be in the initramfs (/lib/firmware/qcom/sm6125/motorola/doha/).
+# firmware must be in the initramfs (/lib/firmware/).
 CONFIG_SPI_QCOM_GENI=y
 CONFIG_QCOM_GPI_DMA=y
 CONFIG_TOUCHSCREEN_FOCALTECH_FT8719=y
@@ -300,9 +300,11 @@ CONFIG_V4L2_CCI=m
 CONFIG_V4L2_CCI_I2C=m
 CONFIG_I2C_QCOM_CCI=m
 CONFIG_VIDEO_QCOM_CAMSS=m
-# CONFIG_VIDEO_S5K2X5 and CONFIG_VIDEO_S5KGM1 are left out of this public copy:
-# the drivers (patches 0159, 0197) need s5k2x5-regs.h (patch 0158) and
-# s5kgm1-regs.h (patches 0196 and 0204), which are not published.
+CONFIG_VIDEO_S5K2X5=m
+# Rear main camera (#347), enabled by motorola-doha-camera.ko rear=1
+CONFIG_VIDEO_S5KGM1=m
+# Its focus motor, a DW9767 (#347), enabled by lens=1 on top of that
+CONFIG_VIDEO_DW9768=m
 CONFIG_QCOM_MOTOROLA_DOHA_CAMERA=m
 
 # Rear flash LED (#253): built in, so the torch works without a module load
@@ -332,11 +334,15 @@ CONFIG_LEDS_TRIGGER_PATTERN=y
 CONFIG_HW_RANDOM_QCOM=y
 
 # SAR proximity sensor SX9331 (#226) and the FPC fingerprint sensor's IRQ and
-# reset lines (#130), draft patches 0251 and 0252. Until here they were set by
+# reset lines (#130), patches 0251 and 0252. Until here they were set by
 # hand in an out dir and copied from there, so a new out dir lost them. A
-# kernel tree without the drafts only warns that the symbols are unknown.
+# kernel tree without them only warns that the symbols are unknown.
 # SX933X checks the chip id and gives up if it differs. FPC1020_TEE can't tell
-# FPC from Egis: on a phone with the Egis sensor it only holds the sensor's
-# supplies, reset and IRQ, and nothing uses it (as in every image since p1233).
+# FPC from Egis, so it is a module that init may load only where
+# ro.vendor.hw.fps_id is fpc (it was built in from p1233 to p1255).
 CONFIG_SX933X=y
-CONFIG_FPC1020_TEE=y
+CONFIG_FPC1020_TEE=m
+# /dev/qseecom_app, the way to the fingerprint and keymaster TAs (#130, patches
+# 0302-0304). A module too, loaded under the same condition: nothing else uses
+# it yet.
+CONFIG_QCOM_QSEECOM_APP=m

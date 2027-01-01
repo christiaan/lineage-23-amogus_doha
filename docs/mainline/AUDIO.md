@@ -856,7 +856,8 @@ same on all of them as far as the stock DT shows (section 2).
   stays offline. The ADSP image (`adsp.mdt` + `.bNN`) comes from the
   modem partition image like the zap shader (`build.sh sync`,
   `FW_DSP=1 FW_SENSORS=0`) and goes to
-  `/vendor/firmware/qcom/sm6125/motorola/doha/`. (2) Waits for the card
+  `/vendor/firmware/qcom/sm6125/motorola/doha/` (since #1091 a link to the
+  phone's own, mounted modem partition). (2) Waits for the card
   `Motorola-doha`, found by its ALSA id (`/proc/asound/Motoroladoha` ->
   `cardN`: ALSA drops the `-` from the name; #194; ~3 s after the ADSP in practice). (3) Speaker gain
   cap first (#194): turns the gate `PRI_MI2S_RX Audio Mixer
@@ -2833,7 +2834,7 @@ follow-up above.
    On. debugfs (`mount -t debugfs debugfs /sys/kernel/debug` if needed):
    `find /sys/kernel/debug -path '*cs35l41*/DSP1/*' -name booted -o -path '*cs35l41*/DSP1/*' -name running | xargs grep .`
    shows booted Y, running N for both amps (nothing played yet).
-2. Tone: `spkprot-play-check.sh go` (owner writes the token). Expected:
+2. Tone: `spkprot-play-check.sh go`. Expected:
    SPK `DSP1/running` = Y during the tone, `CSPL_ERRORNO` readable and 0,
    `CSPL_STATE` and `CSPL_TEMPERATURE` readable (record the raw bytes); RCV
    stays N (not in the path); dmesg after the tone has no `Firmware status is
@@ -3301,12 +3302,9 @@ Selftest (fake adb, no phone): `voice-route-check.sh selftest`
 is the first DSP playback test with speaker protection active. The owner
 rule (2026-12-15) is no loud sounds, speaker tests only at a few % volume,
 short; the script enforces that itself and does not need the owner present.
-The owner does not write in the mainline tickets, so the `go` decision is
-the orchestrator's (skill "Stop and ask the owner"). `go` refuses unless a
-one-shot token exists: after writing the reason, the protection state and
-the build under test in a #366 comment, the orchestrator runs
-`date +%F > ~/doha/mainline/spkprot-go-token`. `go` deletes it once the
-preflight has passed, so each tone needs a fresh decision.
+Before each tone, write the reason, the protection state and the build under
+test in a #366 comment. (The one-shot token file that `go` used to need was
+dropped 2026-12-27 at the owner's request.)
 
 - `check`: read-only preflight. Serial must be the test unit
   `<test-unit>` (`<himax-unit>`, the borrowed phone, is refused), adb root,

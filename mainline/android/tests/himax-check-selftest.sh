@@ -28,6 +28,7 @@ getvar) case $2 in
 	securestate) echo "securestate: $(cat "$t/securestate" 2>/dev/null || echo flashing_unlocked)" >&2 ;;
 	current-slot) echo "current-slot: a" >&2 ;;
 	product) echo "product: doha" >&2 ;;
+	serialno) echo "serialno: $(cat "$t/fbserial" 2>/dev/null || cat "$t/serial")" >&2 ;;
 	esac; echo "Finished. Total time: 0.001s" >&2; exit 0 ;;
 boot) if [ -e "$t/bootfail" ]; then echo "FAILED (remote: 'unknown command')" >&2; exit 1; fi
 	touch "$t/booted"; printf "Sending 'boot.img' (1 KB) OKAY\nBooting OKAY\nFinished. Total time: 0.5s\n" >&2; exit 0 ;;
@@ -54,6 +55,38 @@ f=$(cat "$t/fixture")
 [ "$f" = none ] && { echo "no /dev/ttyACM0 after 120 s" > "$1"; exit 1; }
 : > "$1"
 while IFS= read -r l; do printf '%s\n' "$l" >> "$1"; sleep 0.03; done < "$f"
+FAKE
+# link OUT CMDS SECS: the session image. $t/session holds "step:result" lines
+# that replace the good answers; "none" there means that it never shows up.
+cat > "$T/bin/link" <<'FAKE'
+#!/bin/bash
+t=$(dirname "$(dirname "$0")") out=$1 seq=100
+for i in $(seq 1 100); do [ -e "$t/booted" ] && break; sleep 0.1; done
+grep -q '^none' "$t/session" && exec sleep 20
+o() { seq=$((seq + 1)); printf '6,%s,1000,-;%s\n' "$seq" "$*" >> "$out"; }
+v=$(sed -n 's/^variant://p' "$t/session")
+o "doha-variant: ${v:-DS HX83112A} panel and touchscreen, from /chosen/mmi,panel_name \"x\""
+o "doha5: hx6: ready"
+done=0
+while :; do
+	while read -r _ n cmd arg; do
+		[ "$n" -gt "$done" ] || continue
+		done=$n
+		[ "$cmd" = bye ] && { o "doha5: hx6: ack $n bye"; o "doha5: hx6: bye: init: rebooting"; touch "$t/adb_present"; sleep 20; exit; }
+		o "doha5: hx6: ack $n $cmd"
+		r=$(sed -n "s/^$cmd://p" "$t/session")
+		[ "$r" = hang ] && exec sleep 20
+		case $cmd in
+		facts) o "doha5: hx6: block devices:$(sed -n 's/^block://p' "$t/session") loop0"; o "doha5: hx6: cmdline androidboot.serialno=(not shown)" ;;
+		camera) o "s5k2x5 11-0010: chip ID 0x2185"; o "s5kgm1 10-0010: $(sed -n 's/^gm1://p' "$t/session" | grep . || echo 'chip ID 0x08d1')" ;;
+		audio) o "doha5: hx6: sound: microphone: rms 90, peak 700, best 1 kHz share of a 100 ms block 88%" ;;
+		suspend) for i in 1 2 3; do o "doha5: hx6: suspend: round $i: slept, 10 s on the RTC"; done; seq=100
+			for i in 1 2 3; do o "doha5: hx6: replayed"; done; seq=200 ;;
+		esac
+		o "doha5: hx6: done $n $cmd ${r:-ok}"
+	done < "$2"
+	sleep 0.1
+done
 FAKE
 chmod +x "$T/bin/"*
 
@@ -108,6 +141,9 @@ img() { # name cmdline files-json-fragment [extra json keys]
 img good "$BASE_CMD" "$INIT,$FW,$BIN"
 img ds "$BASE_CMD doha.panel=ds doha.blanktest" "$INIT,$FW,$BIN"
 img gz "$BASE_CMD" "$INIT,$FW" '"comp": "gz"'
+SES_CMD="$BASE_CMD initcall_blacklist=sdhci_msm_driver_init doha.himax6=1500"
+KO='["lib/modules","dir",""],["lib/modules/qcom_pmi632_charger.ko","elf","ko"],["lib/modules/s5kgm1.ko","elf","ko"]'
+img ses "$SES_CMD" "$INIT,$FW,$BIN,$KO"
 
 # refused images: name, cmdline, files, extra keys, the expected REFUSE text
 REFUSED=(
@@ -133,6 +169,17 @@ REFUSED=(
 	"returnprop|$BASE_CMD debug.doha.return=1|$INIT,$FW||debug.doha.return"
 	"scriptdev|$BASE_CMD|$INIT,$FW,[\"etc/x.sh\",\"file\",\"#!/bin/sh\\ndd of=/dev/sda\"]||contains '/dev/sd'"
 	"lz4|$BASE_CMD|$INIT,$FW|\"comp\": \"lz4\"|not readable here"
+	"pmicwdt|$BASE_CMD pm8916_wdt.keep_in_suspend=60|$INIT,$FW||pm8916_wdt.keep_in_suspend"
+	"pmicwdt-init|$BASE_CMD|[\"init\",\"elf\",\"/sys/module/pm8916_wdt/parameters/keep_in_suspend\"],$FW||contains 'keep_in_suspend'"
+	"wdtdev|$BASE_CMD|[\"init\",\"elf\",\"/dev/watchdog1\"],$FW||contains '/dev/watchdog'"
+	"chgctl|$BASE_CMD qcom_pmi632_charger.allow_control=1|$INIT,$FW||allow_control"
+	"wallchg|$BASE_CMD qcom_pmi632_charger.wall_charge=1|$INIT,$FW||wall_charge"
+	"modemfw|$BASE_CMD|$INIT,$FW,[\"lib/firmware/modem.mdt\",\"file\",\"m\"]||modem.mdt"
+	"efs|$BASE_CMD|$INIT,$FW,[\"efs\",\"dir\",\"\"]||ramdisk has efs"
+	"module|$BASE_CMD|$INIT,$FW,[\"lib/modules/sdhci-msm.ko\",\"elf\",\"k\"]||not in the allowed set"
+	"ses-emmc|$BASE_CMD doha.himax6=1500|$INIT,$FW||the eMMC driver would run"
+	"ses-long|$SES_CMD doha.himax6=7200|$INIT,$FW||restarts within"
+	"ses-never|$BASE_CMD initcall_blacklist=sdhci_msm_driver_init doha.himax6=0|$INIT,$FW||restarts within"
 	"raw|$BASE_CMD|$INIT,$FW|\"raw\": 1|no ANDROID! boot image magic"
 )
 for r in "${REFUSED[@]}"; do
@@ -150,7 +197,7 @@ hc() {
 	echo "$fx" > "$T/fixture"; rm -f "$T/booted"
 	printf '%b' "$ans" > "$T/answers"
 	env -u ANDROID_SERIAL -u DOHA_SERIAL -u S -u SERIAL ${HC_ENV:-} \
-		PATH="$T/bin:$PATH" DOHA_LOGS="$T/logs" HC_CAPTURE="$T/bin/capture" HC_ACM_DEV="${ACMDEV:-$T/no-acm}" \
+		PATH="$T/bin:$PATH" DOHA_LOGS="$T/logs" HC_CAPTURE="$T/bin/capture" HC_SESSION_LINK="$T/bin/link" HC_SESSION_GLOB="${SESGLOB:-$T/no-session*}" HC_ACK_WAIT=2 HC_BACK_WAIT=3 HC_ACM_DEV="${ACMDEV:-$T/no-acm}" \
 		HC_CAPTURE_SECS=10 HC_FB_WAIT=3 HC_ACM_WAIT=5 HC_LOG_WAIT=3 HC_TOUCH_WAIT=3 HC_ASK_WAIT=3 HC_POLL=0.2 \
 		timeout 120 bash "$SCRIPT" "$@" < "$T/answers" > "$T/out" 2>&1
 	RC=$?
@@ -189,14 +236,14 @@ for r in "${REFUSED[@]}"; do
 	HC_ENV="DOHA_SERIAL=$S" hc 'boot\ny\n' good --i-have-the-owners-ok "$T/img/r-$n.img"
 	check "image $n refused ($w), no phone call" "$([ $RC = 3 ] && [ ! -s "$T/log.fastboot" ] && [ ! -s "$T/log.adb" ] && has "$OUT" "REFUSE: .*$w"; echo $?)"
 done
-for n in good ds gz; do
+for n in good ds gz ses; do
 	bash "$SCRIPT" --inspect "$T/img/$n.img" > "$T/insp" 2>&1
 	check "image $n accepted by --inspect" "$([ $? = 0 ] && grep -q 'image OK' "$T/insp"; echo $?)"
 done
 
 # ---- phone runs ------------------------------------------------------------------------
 allowed_calls() { # every fake call is one of the allowed shapes
-	! grep -v -E "^(devices|-s $S getvar (unlocked|securestate|current-slot|product)|-s $S boot $T/img/[a-z0-9-]+\.img)$" "$T/log.fastboot" | grep -q . &&
+	! grep -v -E "^(devices|-s $S getvar (unlocked|securestate|current-slot|product|serialno)|-s $S boot $T/img/[a-z0-9-]+\.img)$" "$T/log.fastboot" | grep -q . &&
 	! grep -v -E "^(devices|-s $S reboot bootloader)$" "$T/log.adb" | grep -q .
 }
 reset_phone
@@ -261,6 +308,49 @@ check "boot not accepted: exit 4 with the way back" "$([ $RC = 4 ] && has "$OUT"
 reset_phone
 HC_ENV="DOHA_SERIAL=$S" hc 'boot\nn\n' none --i-have-the-owners-ok --run r$((RUNN + 1)) "$T/img/good.img"
 check "no ACM log: FAIL acm_log, exit 1" "$([ $RC = 1 ] && has "$TXT" "^FAIL acm_log:"; echo $?)"
+
+# ---- the step-by-step session --------------------------------------------------------
+TU=TESTUNIT01
+ses() { # serial session-lines answers args...
+	local ser=$1 lines=$2 ans=$3; shift 3
+	reset_phone; echo "$ser" > "$T/serial"; printf '%b' "$lines" > "$T/session"
+	HC_ENV="DOHA_SERIAL=${ENVSER:-$ser}" hc "$ans" - --session --run r$((RUNN + 1)) "$@"
+}
+ALLYES='boot\ny\n\ny\n\ny\n\n\ny\n\ny\n'
+OK=--i-have-the-owners-ok
+ses $S '' "$ALLYES" $OK "$T/img/ses.img"
+check "session: all steps pass, exit 0" "$([ $RC = 0 ] && ! has "$TXT" '^\(FAIL\|SKIP\)' && has "$TXT" '^PASS suspend' && has "$TXT" '^PASS camera_s5kgm1' && has "$TXT" '^PASS no_storage' && has "$TXT" '^PASS returned'; echo $?)"
+check "session: allowed calls only" "$(allowed_calls; echo $?)"
+check "session: every record once in log-once.txt" "$([ "$(cut -d, -f2 "$T/logs/r$RUNN/log-once.txt" | sort | uniq -d | wc -l)" = 0 ] && [ -s "$T/logs/r$RUNN/log-once.txt" ]; echo $?)"
+check "session: steps sent in order, sleep last" "$([ "$(awk '{ print $3 }' "$T/logs/r$RUNN/commands.txt" | uniq | tr '\n' ' ')" = 'facts bright blank touch camera audio suspend bye ' ]; echo $?)"
+ses $S 'touch:FAIL max=3 contacts=3 outside=0\ngm1:chip ID 0x0000, expected 0x08d1\n' "$ALLYES" $OK "$T/img/ses.img"
+check "session: three fingers and a wrong sensor fail, the rest goes on" "$([ $RC = 1 ] && has "$TXT" '^FAIL multitouch.*max=3' && has "$TXT" '^FAIL camera_s5kgm1' && has "$TXT" '^PASS suspend'; echo $?)"
+ses $S 'block: mmcblk0\n' "$ALLYES" $OK "$T/img/ses.img"
+check "session: a visible eMMC stops it at once" "$([ $RC = 1 ] && has "$TXT" '^FAIL no_storage' && ! grep -q bright "$T/logs/r$RUNN/commands.txt" && grep -q bye "$T/logs/r$RUNN/commands.txt"; echo $?)"
+ses $S '' 'boot\ny\ns\nq\n' $OK "$T/img/ses.img"
+check "session: s skips one step, q goes to bye" "$(has "$TXT" '^SKIP bright' && has "$TXT" '^SKIP suspend' && [ "$(awk '{ print $3 }' "$T/logs/r$RUNN/commands.txt" | uniq | tr '\n' ' ')" = 'facts bye ' ]; echo $?)"
+ses $S none 'boot\ny\n' $OK "$T/img/ses.img"
+check "session: no link gives FAIL link and the way back" "$([ $RC = 1 ] && has "$TXT" '^FAIL link' && has "$OUT" 'about 4 minutes'; echo $?)"
+ses $TU 'variant:Tianma FT8719\n' "$ALLYES" --rehearse "$T/img/ses.img"
+check "rehearsal on the test unit passes and calls only that serial" "$([ $RC = 0 ] && ! grep -q "$S" "$T/log.fastboot" "$T/log.adb" && grep -q "^-s $TU boot" "$T/log.fastboot"; echo $?)"
+ses $S '' "$ALLYES" --rehearse "$T/img/ses.img"
+check "rehearsal with the borrowed phone's serial refused, no call" "$([ $RC = 2 ] && [ ! -s "$T/log.fastboot" ]; echo $?)"
+ses $TU '' "$ALLYES" $OK "$T/img/ses.img"
+check "the real run with the test unit's serial refused, no call" "$([ $RC = 2 ] && [ ! -s "$T/log.fastboot" ]; echo $?)"
+ses $TU '' "$ALLYES" --rehearse $OK "$T/img/ses.img"
+check "--rehearse together with the owner's ok refused" "$([ $RC = 2 ] && [ ! -s "$T/log.fastboot" ]; echo $?)"
+ses $S '' "$ALLYES" $OK "$T/img/good.img"
+check "--session with another image refused" "$([ $RC = 3 ] && [ ! -s "$T/log.fastboot" ]; echo $?)"
+reset_phone
+HC_ENV="DOHA_SERIAL=$S" hc "$ALLYES" - $OK "$T/img/ses.img"
+check "a session image without --session refused" "$([ $RC = 3 ] && [ ! -s "$T/log.fastboot" ]; echo $?)"
+echo OTHERPHONE > "$T/fbserial"; ses $S '' "$ALLYES" $OK "$T/img/ses.img"
+check "fastboot reports another serial: refused, no boot" "$([ $RC = 4 ] && ! grep -q ' boot ' "$T/log.fastboot"; echo $?)"
+rm -f "$T/fbserial"
+ENVSER=$S; ses $TU '' "$ALLYES" $OK "$T/img/ses.img"; ENVSER=
+check "only the other phone is connected: refused, no boot" "$([ $RC = 4 ] && ! grep -q ' boot ' "$T/log.fastboot"; echo $?)"
+touch "$T/ses-port"; SESGLOB="$T/ses-port*" ses $S '' "$ALLYES" $OK "$T/img/ses.img"
+check "a session port already there: refused, no boot" "$([ $RC = 4 ] && ! grep -q ' boot ' "$T/log.fastboot"; echo $?)"
 
 # ---- wrappers refuse other verbs at run time -------------------------------------------
 reset_phone

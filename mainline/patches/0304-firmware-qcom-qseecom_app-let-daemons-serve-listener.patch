@@ -1,0 +1,584 @@
+From a943011055071183ffa0ebf1c12db59e7c65caea Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 31 Dec 2026 06:24:28 +0000
+Subject: [PATCH 304/304] firmware: qcom: qseecom_app: let daemons serve
+ listeners
+
+keymaster64 checks the PIN against data in the eMMC's RPMB partition,
+which it can only reach through a listener in the normal world. The code
+for that belongs in a daemon: it has to know the RPMB frames, and it has
+to refuse some of them, first of all the one that programs the key.
+
+Let a file on /dev/qseecom_app register one listener, wait for requests
+and reply to them. The driver only passes the buffer on.
+
+linux-perpetua's version, on which this is based, was changed where the
+review found problems:
+ - A reply was checked first and then copied from userspace straight
+   into the shared buffer. If the request timed out during that copy,
+   the reply ended up in the buffer of the next request, and was taken
+   as the answer to it. Now the copy is made first, and requests have a
+   number that the reply has to repeat.
+ - A daemon that hangs cost the full timeout for each request that the
+   app made. Now only the first one, until the daemon waits again.
+ - The listener's lifetime took a reference count and two locks. All
+   commands hold the driver's lock, which registering and releasing take
+   too, so a listener can't go away while a command uses it.
+
+If a daemon dies, its file is released and a command waiting for it gets
+a failure at once. If QSEE refuses to unregister the listener, the buffer
+is kept, as QSEE may still write to it.
+
+The wait for a daemon can't be interrupted by killing the task that sent
+the command. The app must get an answer in any case, and a false failure
+for an RPMB write that does happen is worse than a wait of at most 10
+seconds.
+
+Based on qcom_qseecom_app.c in linux-perpetua
+(https://github.com/denialwm/linux-perpetua, branch perpetua/v7.4,
+GPL-2.0-only) by Doctor Logix.
+
+Not tested on hardware yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/firmware/qcom/qcom_qseecom_app.c | 338 ++++++++++++++++++++++-
+ include/uapi/linux/qcom_qseecom.h        |  53 ++++
+ 2 files changed, 380 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/firmware/qcom/qcom_qseecom_app.c b/drivers/firmware/qcom/qcom_qseecom_app.c
+index 9140766ae..664659787 100644
+--- a/drivers/firmware/qcom/qcom_qseecom_app.c
++++ b/drivers/firmware/qcom/qcom_qseecom_app.c
+@@ -1,17 +1,18 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+  * Userspace bridge to trusted applications (TAs) behind Qualcomm's legacy
+- * QSEECOM interface.
++ * QSEECOM interface, and to the listeners those TAs call back.
+  *
+  * Based on the driver of the same name in linux-perpetua
+  * (https://github.com/denialwm/linux-perpetua, branch perpetua/v7.4) by
+- * Doctor Logix (bridge) and CJNG20u (image load, side buffer). The
++ * Doctor Logix (bridge, listeners) and CJNG20u (image load, side buffer). The
+  * suspend handling follows fpc-qsee.c in the same tree.
+  *
+  * What is different here: only TAs in qseecom_apps[] can be reached, and only
+  * by the file that looked them up or loaded them; the 32-bit common library
+- * can be loaded; buffers come from the board's QSEECOM carveout; one lock
+- * covers all TA commands and keeps them out of suspend.
++ * can be loaded; buffers come from the board's QSEECOM carveout; replies to
++ * listener requests are numbered, so that a late one can't answer the next
++ * request; one lock covers all TA commands and keeps them out of suspend.
+  *
+  * Access control: the node is for one or two vendor daemons that need no
+  * capability for it. Mode 0600 until userspace hands it to their user, and
+@@ -31,6 +32,7 @@
+ #include <linux/genalloc.h>
+ #include <linux/io.h>
+ #include <linux/jiffies.h>
++#include <linux/list.h>
+ #include <linux/miscdevice.h>
+ #include <linux/mm.h>
+ #include <linux/module.h>
+@@ -59,6 +61,9 @@
+ #define QSEECOM_TABLE_SIZE	32
+ #define QSEECOM_TABLE_CONTIG	BIT(31)
+ 
++/* How long a daemon may take over one listener request */
++#define QSEECOM_LISTENER_TIMEOUT	(10 * HZ)
++
+ static bool carveout = true;
+ module_param(carveout, bool, 0444);
+ MODULE_PARM_DESC(carveout, "Use the board's QSEECOM carveout (default), not normal memory");
+@@ -98,8 +103,36 @@ static struct qseecom_app qseecom_apps[] = {
+ 
+ #define QSEECOM_LIB_NAME	"cmnlib"
+ 
++enum qseecom_req_state {
++	QSEECOM_REQ_NONE,
++	QSEECOM_REQ_PENDING,	/* for the daemon to pick up */
++	QSEECOM_REQ_TAKEN,	/* the daemon is working on it */
++	QSEECOM_REQ_DONE,	/* answered */
++};
++
++struct qseecom_listener {
++	struct list_head node;
++	u32 id;
++	size_t size;		/* as registered; buf is whole pages */
++	struct qseecom_buf buf;
++
++	/*
++	 * Protects what is below, and buf between the daemon's ioctls and the
++	 * dispatcher. Never held while waiting for either side.
++	 */
++	struct mutex lock;
++	wait_queue_head_t req_wq;
++	wait_queue_head_t rsp_wq;
++	enum qseecom_req_state state;
++	u64 seq;
++	int status;
++	bool stalled;		/* didn't answer in time, and hasn't been back */
++	bool closing;
++};
++
+ struct qseecom_file {
+ 	unsigned long apps;	/* bitmap of qseecom_apps[], under qseecom_lock */
++	struct qseecom_listener *listener;	/* set once */
+ };
+ 
+ /*
+@@ -110,6 +143,7 @@ static DEFINE_MUTEX(qseecom_lock);
+ static DECLARE_WAIT_QUEUE_HEAD(qseecom_pm_wq);
+ static bool qseecom_suspending;
+ static bool qseecom_lib_loaded;
++static LIST_HEAD(qseecom_listeners);
+ 
+ static void *qseecom_carveout_va;
+ static phys_addr_t qseecom_carveout_pa;
+@@ -246,6 +280,67 @@ static struct notifier_block qseecom_pm_nb = {
+ 	.notifier_call = qseecom_pm_notify,
+ };
+ 
++/*
++ * Called by qcom_scm in the middle of a TA command, when the TA asks for a
++ * listener. That is always one of our own commands, so qseecom_lock is held:
++ * the list can't change, and no listener in it can go away.
++ *
++ * The wait can't be interrupted. If the task that sent the command is killed,
++ * the TA still has to get its answer, and telling it that an RPMB write failed
++ * when the daemon is doing it would leave the two with different ideas of the
++ * store. The timeout bounds the wait, and only the first request that times
++ * out costs that long: until the daemon comes back, the rest fail at once.
++ */
++static int qseecom_dispatch_listener(u32 listener_id, void *ctx)
++{
++	struct qseecom_listener *l;
++	int ret;
++
++	lockdep_assert_held(&qseecom_lock);
++
++	list_for_each_entry(l, &qseecom_listeners, node)
++		if (l->id == listener_id)
++			break;
++	if (list_entry_is_head(l, &qseecom_listeners, node))
++		return -ENOENT;
++
++	/* See all that QSEE wrote to the buffer before the SCM call returned */
++	rmb();
++
++	mutex_lock(&l->lock);
++	if (l->closing || l->stalled) {
++		ret = l->closing ? -ENODEV : -ETIMEDOUT;
++		mutex_unlock(&l->lock);
++		return ret;
++	}
++	l->seq++;
++	WRITE_ONCE(l->state, QSEECOM_REQ_PENDING);
++	mutex_unlock(&l->lock);
++
++	wake_up(&l->req_wq);
++	wait_event_idle_timeout(l->rsp_wq,
++				READ_ONCE(l->state) == QSEECOM_REQ_DONE ||
++				READ_ONCE(l->closing),
++				QSEECOM_LISTENER_TIMEOUT);
++
++	mutex_lock(&l->lock);
++	if (l->state == QSEECOM_REQ_DONE) {
++		ret = l->status;
++	} else if (l->closing) {
++		ret = -ENODEV;
++	} else {
++		ret = -ETIMEDOUT;
++		l->stalled = true;
++	}
++	WRITE_ONCE(l->state, QSEECOM_REQ_NONE);
++	mutex_unlock(&l->lock);
++
++	/* The daemon's answer has to be in the buffer before the next SCM call */
++	wmb();
++
++	return ret;
++}
++
+ static struct qseecom_app *qseecom_find_app(const char *name)
+ {
+ 	unsigned int i;
+@@ -285,7 +380,8 @@ static void qseecom_app_put(struct qseecom_app *app)
+ 	if (--app->users || !app->ours || app->keep)
+ 		return;
+ 
+-	ret = qcom_scm_qseecom_app_unload(app->id, NULL, NULL);
++	ret = qcom_scm_qseecom_app_unload(app->id, qseecom_dispatch_listener,
++					  NULL);
+ 	if (ret) {
+ 		/* The next file finds it with a lookup, and tries again */
+ 		pr_err("%s (id %u) not unloaded: %d\n", app->name, app->id, ret);
+@@ -393,7 +489,8 @@ static int qseecom_load_lib(const void *img, size_t img_len, size_t mdt_len)
+ 	ret = qseecom_image_alloc(&buf, img, img_len, mdt_len);
+ 	if (ret)
+ 		return ret;
+-	ret = qcom_scm_qseecom_lib_load(mdt_len, img_len, buf.pa, NULL, NULL);
++	ret = qcom_scm_qseecom_lib_load(mdt_len, img_len, buf.pa,
++					qseecom_dispatch_listener, NULL);
+ 	qseecom_image_free(&buf);
+ 	if (ret)
+ 		return ret;
+@@ -425,7 +522,8 @@ static int qseecom_load_app(struct qseecom_file *priv, struct qseecom_app *app,
+ 	ret = qseecom_image_alloc(&buf, img, img_len, mdt_len);
+ 	if (ret)
+ 		return ret;
+-	ret = qcom_scm_qseecom_app_load(mdt_len, img_len, buf.pa, &id, NULL, NULL);
++	ret = qcom_scm_qseecom_app_load(mdt_len, img_len, buf.pa, &id,
++					qseecom_dispatch_listener, NULL);
+ 	qseecom_image_free(&buf);
+ 	if (ret)
+ 		return ret;
+@@ -438,7 +536,8 @@ static int qseecom_load_app(struct qseecom_file *priv, struct qseecom_app *app,
+ 	if (ret || named_id != id) {
+ 		pr_err("image loaded as id %u is not %s, unloading it\n", id,
+ 		       app->name);
+-		ret = qcom_scm_qseecom_app_unload(id, NULL, NULL);
++		ret = qcom_scm_qseecom_app_unload(id, qseecom_dispatch_listener,
++						  NULL);
+ 		if (ret)
+ 			pr_err("id %u not unloaded: %d\n", id, ret);
+ 		return -EPERM;
+@@ -567,12 +666,15 @@ static long qseecom_send(struct qseecom_file *priv,
+ 							  send->rsp_len,
+ 							  buf.pa + table_off,
+ 							  QSEECOM_TABLE_SIZE,
+-							  NULL, NULL);
++							  qseecom_dispatch_listener,
++							  NULL);
+ 	else
+ 		ret = qcom_scm_qseecom_app_send_phys(send->app_id, buf.pa,
+ 						     send->req_len,
+ 						     buf.pa + rsp_off,
+-						     send->rsp_len, NULL, NULL);
++						     send->rsp_len,
++						     qseecom_dispatch_listener,
++						     NULL);
+ 	/* See all that the TA wrote before the SCM call returned */
+ 	rmb();
+ 	qseecom_end();
+@@ -615,6 +717,208 @@ static long qseecom_ioc_send_data(struct qseecom_file *priv, void __user *argp)
+ 	return qseecom_send(priv, &sd);
+ }
+ 
++static long qseecom_ioc_register_listener(struct qseecom_file *priv,
++					  void __user *argp)
++{
++	struct qcom_qseecom_listener_reg reg;
++	struct qseecom_listener *l, *other;
++	int ret;
++
++	if (copy_from_user(&reg, argp, sizeof(reg)))
++		return -EFAULT;
++	if (!reg.listener_id || !reg.buf_size ||
++	    reg.buf_size > QCOM_QSEECOM_MAX_LISTENER_BUF)
++		return -EINVAL;
++
++	l = kzalloc_obj(*l);
++	if (!l)
++		return -ENOMEM;
++	l->id = reg.listener_id;
++	l->size = reg.buf_size;
++	mutex_init(&l->lock);
++	init_waitqueue_head(&l->req_wq);
++	init_waitqueue_head(&l->rsp_wq);
++
++	ret = qseecom_buf_alloc(&l->buf, l->size);
++	if (ret)
++		goto free;
++
++	ret = qseecom_begin();
++	if (ret)
++		goto free_buf;
++
++	if (priv->listener) {
++		ret = -EBUSY;
++		goto end;
++	}
++	list_for_each_entry(other, &qseecom_listeners, node) {
++		if (other->id == l->id) {
++			ret = -EEXIST;
++			goto end;
++		}
++	}
++
++	/* The zeroed buffer has to be in memory before QSEE gets it */
++	wmb();
++	ret = qcom_scm_qseecom_listener_register(l->id, l->buf.pa, l->buf.size);
++	if (ret)
++		goto end;
++
++	/* No TA can ask for it before qseecom_lock is released */
++	list_add_tail(&l->node, &qseecom_listeners);
++	/* Paired with the acquire in qseecom_file_listener() */
++	smp_store_release(&priv->listener, l);
++	qseecom_end();
++
++	return 0;
++
++end:
++	qseecom_end();
++free_buf:
++	qseecom_buf_free(&l->buf);
++free:
++	kfree(l);
++	return ret;
++}
++
++/*
++ * The listener of the file an ioctl was called on. It stays until the file is
++ * released, which can't happen during the ioctl, so qseecom_lock isn't needed.
++ * It mustn't be taken either: the command that waits for this listener has it.
++ */
++static struct qseecom_listener *
++qseecom_file_listener(struct qseecom_file *priv,
++		      const struct qcom_qseecom_listener_buf *io)
++{
++	/* Paired with the release in qseecom_ioc_register_listener() */
++	struct qseecom_listener *l = smp_load_acquire(&priv->listener);
++
++	return l && io->buf_size == l->size ? l : NULL;
++}
++
++static long qseecom_ioc_listener_wait(struct qseecom_file *priv,
++				      void __user *argp)
++{
++	struct qcom_qseecom_listener_buf io;
++	struct qseecom_listener *l;
++	void *copy;
++	int ret;
++
++	if (copy_from_user(&io, argp, sizeof(io)))
++		return -EFAULT;
++	l = qseecom_file_listener(priv, &io);
++	if (!l)
++		return -EINVAL;
++
++	copy = kvmalloc(l->size, GFP_KERNEL);
++	if (!copy)
++		return -ENOMEM;
++
++	mutex_lock(&l->lock);
++	l->stalled = false;
++	while (l->state != QSEECOM_REQ_PENDING) {
++		mutex_unlock(&l->lock);
++		ret = wait_event_freezable(l->req_wq, READ_ONCE(l->state) ==
++						      QSEECOM_REQ_PENDING);
++		if (ret)
++			goto free;
++		mutex_lock(&l->lock);
++	}
++	WRITE_ONCE(l->state, QSEECOM_REQ_TAKEN);
++	io.seq = l->seq;
++	memcpy(copy, l->buf.va, l->size);
++	mutex_unlock(&l->lock);
++
++	ret = 0;
++	if (copy_to_user(u64_to_user_ptr(io.buf_ptr), copy, l->size) ||
++	    copy_to_user(argp, &io, sizeof(io))) {
++		ret = -EFAULT;
++		/* The daemon doesn't know about this request: fail it now */
++		mutex_lock(&l->lock);
++		if (l->state == QSEECOM_REQ_TAKEN && l->seq == io.seq) {
++			l->status = -EFAULT;
++			WRITE_ONCE(l->state, QSEECOM_REQ_DONE);
++			wake_up(&l->rsp_wq);
++		}
++		mutex_unlock(&l->lock);
++	}
++free:
++	kvfree_sensitive(copy, l->size);
++	return ret;
++}
++
++static long qseecom_ioc_listener_reply(struct qseecom_file *priv,
++				       void __user *argp)
++{
++	struct qcom_qseecom_listener_buf io;
++	struct qseecom_listener *l;
++	void *copy;
++	int ret = 0;
++
++	if (copy_from_user(&io, argp, sizeof(io)))
++		return -EFAULT;
++	l = qseecom_file_listener(priv, &io);
++	if (!l)
++		return -EINVAL;
++
++	/*
++	 * Not straight into the shared buffer: if a page fault makes this
++	 * reply late, the buffer may already hold the next request.
++	 */
++	copy = vmemdup_user(u64_to_user_ptr(io.buf_ptr), l->size);
++	if (IS_ERR(copy))
++		return PTR_ERR(copy);
++
++	mutex_lock(&l->lock);
++	if (l->state == QSEECOM_REQ_TAKEN && l->seq == io.seq) {
++		memcpy(l->buf.va, copy, l->size);
++		/* On this CPU; the dispatcher makes its SCM call on another */
++		wmb();
++		l->status = io.status ? -EIO : 0;
++		WRITE_ONCE(l->state, QSEECOM_REQ_DONE);
++		wake_up(&l->rsp_wq);
++	} else {
++		ret = -ESTALE;
++	}
++	mutex_unlock(&l->lock);
++
++	kvfree_sensitive(copy, l->size);
++	return ret;
++}
++
++/* A command that waits for this listener gets a failure right away. */
++static void qseecom_listener_close(struct qseecom_listener *l)
++{
++	mutex_lock(&l->lock);
++	WRITE_ONCE(l->closing, true);
++	mutex_unlock(&l->lock);
++	wake_up(&l->rsp_wq);
++}
++
++static void qseecom_listener_free(struct qseecom_listener *l)
++{
++	int ret;
++
++	lockdep_assert_held(&qseecom_lock);
++
++	ret = qcom_scm_qseecom_listener_unregister(l->id);
++	if (ret) {
++		/*
++		 * QSEE may still write to the buffer. Keep it, and the listener
++		 * in the list, closing, so that its requests keep failing; and
++		 * keep the module, which has the list.
++		 */
++		pr_err("listener %#x not unregistered: %d, keeping its buffer\n",
++		       l->id, ret);
++		__module_get(THIS_MODULE);
++		return;
++	}
++
++	list_del(&l->node);
++	qseecom_buf_free(&l->buf);
++	kfree(l);
++}
++
+ static int qseecom_app_open(struct inode *inode, struct file *file)
+ {
+ 	struct qseecom_file *priv;
+@@ -633,12 +937,18 @@ static int qseecom_app_release(struct inode *inode, struct file *file)
+ 	struct qseecom_file *priv = file->private_data;
+ 	unsigned int nr;
+ 
+-	if (!priv->apps)
++	/* Before the lock, which a command waiting for this listener has */
++	if (priv->listener)
++		qseecom_listener_close(priv->listener);
++
++	if (!priv->apps && !priv->listener)
+ 		goto free;
+ 
+ 	qseecom_begin_release();
+ 	for_each_set_bit(nr, &priv->apps, ARRAY_SIZE(qseecom_apps))
+ 		qseecom_app_put(&qseecom_apps[nr]);
++	if (priv->listener)
++		qseecom_listener_free(priv->listener);
+ 	qseecom_end();
+ free:
+ 	kfree(priv);
+@@ -661,6 +971,12 @@ static long qseecom_app_ioctl(struct file *file, unsigned int cmd,
+ 		return qseecom_ioc_send(priv, argp);
+ 	case QCOM_QSEECOM_IOC_SEND_DATA:
+ 		return qseecom_ioc_send_data(priv, argp);
++	case QCOM_QSEECOM_IOC_REGISTER_LISTENER:
++		return qseecom_ioc_register_listener(priv, argp);
++	case QCOM_QSEECOM_IOC_LISTENER_WAIT:
++		return qseecom_ioc_listener_wait(priv, argp);
++	case QCOM_QSEECOM_IOC_LISTENER_REPLY:
++		return qseecom_ioc_listener_reply(priv, argp);
+ 	default:
+ 		return -ENOTTY;
+ 	}
+diff --git a/include/uapi/linux/qcom_qseecom.h b/include/uapi/linux/qcom_qseecom.h
+index 2a9421c25..85cdd7893 100644
+--- a/include/uapi/linux/qcom_qseecom.h
++++ b/include/uapi/linux/qcom_qseecom.h
+@@ -21,6 +21,7 @@
+ #define QCOM_QSEECOM_APP_NAME_MAX	64
+ #define QCOM_QSEECOM_MAX_IMAGE		(12 * 1024 * 1024)
+ #define QCOM_QSEECOM_MAX_SEND_BUF	(1024 * 1024)
++#define QCOM_QSEECOM_MAX_LISTENER_BUF	(1024 * 1024)
+ 
+ /**
+  * struct qcom_qseecom_lookup - get access to a TA that is already loaded
+@@ -111,10 +112,62 @@ struct qcom_qseecom_load {
+ 	__u32 app_id;
+ };
+ 
++/**
++ * struct qcom_qseecom_listener_reg - serve a listener
++ * @listener_id: id that TAs know the service by, e.g. 0x2000 for RPMB
++ * @buf_size:	size of the buffer shared with the TrustZone, at most
++ *		%QCOM_QSEECOM_MAX_LISTENER_BUF
++ *
++ * A TA can ask for a listener in the middle of a command, load or unload. A
++ * listener is a file on this device: register it once, then wait and reply
++ * in turns. Closing the file unregisters it.
++ *
++ * Register before the first command that may need the listener: registering
++ * waits for a running command. For the same reason the thread that serves a
++ * listener must not send commands itself.
++ *
++ * A request that isn't answered within 10 seconds, or that no file serves, is
++ * reported to the TA as failed.
++ *
++ * The driver passes the buffers on without looking at them. That goes for RPMB
++ * too: a daemon serving 0x2000 has to know what the frames mean, and it alone
++ * can refuse those that would do lasting damage. Above all it must never pass
++ * on a request to program the RPMB authentication key, which works once in the
++ * life of the eMMC.
++ */
++struct qcom_qseecom_listener_reg {
++	__u32 listener_id;
++	__u32 buf_size;
++};
++
++/**
++ * struct qcom_qseecom_listener_buf - a listener's request or reply
++ * @buf_ptr:	user pointer to a copy of the shared buffer
++ * @buf_size:	the size it was registered with
++ * @status:	reply: 0 if the request was served, anything else to report a
++ *		failure to the TA; not used by the wait
++ * @seq:	wait: out, number of this request; reply: the number of the
++ *		request that this answers
++ *
++ * A reply fails with ESTALE if its request is no longer waiting for one.
++ */
++struct qcom_qseecom_listener_buf {
++	__u64 buf_ptr;
++	__u32 buf_size;
++	__s32 status;
++	__u64 seq;
++};
++
+ #define QCOM_QSEECOM_IOC_LOOKUP \
+ 	_IOWR(QCOM_QSEECOM_IOC_MAGIC, 1, struct qcom_qseecom_lookup)
+ #define QCOM_QSEECOM_IOC_SEND \
+ 	_IOW(QCOM_QSEECOM_IOC_MAGIC, 2, struct qcom_qseecom_send)
++#define QCOM_QSEECOM_IOC_REGISTER_LISTENER \
++	_IOW(QCOM_QSEECOM_IOC_MAGIC, 3, struct qcom_qseecom_listener_reg)
++#define QCOM_QSEECOM_IOC_LISTENER_WAIT \
++	_IOWR(QCOM_QSEECOM_IOC_MAGIC, 4, struct qcom_qseecom_listener_buf)
++#define QCOM_QSEECOM_IOC_LISTENER_REPLY \
++	_IOW(QCOM_QSEECOM_IOC_MAGIC, 5, struct qcom_qseecom_listener_buf)
+ #define QCOM_QSEECOM_IOC_LOAD \
+ 	_IOWR(QCOM_QSEECOM_IOC_MAGIC, 6, struct qcom_qseecom_load)
+ #define QCOM_QSEECOM_IOC_SEND_DATA \
+-- 
+2.53.0
+

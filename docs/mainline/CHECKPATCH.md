@@ -12,7 +12,8 @@ checkout inside a tree whose path looks like a patch, which gives false
     perl ~/android/doha-kernel/scripts/checkpatch.pl --strict --no-tree <patch>
 
 Scope: the 24 newest patches of `mainline/patches/` (0221-0243 and 0250) and
-the drafts in `mainline/patches-draft/` (0244-0249 and 0251-0253). Rows
+the drafts in `mainline/patches-draft/` (0244-0249 and 0251-0253; 0251 and 0252 are in
+`mainline/patches/` now). Rows
 0248-0253 were added 2026-12-24 (backlog 1060) from a `git archive` of
 `origin/master` (5c25747b), with the script of
 `~/android/doha-mainline-kernel-p1227k`. 0226 (PR 672), 0238 (PR 675) and 0243 (PR 902) merged 2026-12-24 and are on
@@ -56,8 +57,8 @@ changed, so their rows stand. State of 2026-12-24. Counts are checkpatch message
 | 0248 | draft | 1 | 0 | 0 | 0 | 0 | 0 |
 | 0249 | draft | 1 | 0 | 0 | 0 | 0 | 0 |
 | 0250 | patches | 1 | 0 | 0 | 0 | 0 | 0 |
-| 0251 | draft | 1 | 0 | 0 | 0 | 0 | 2 |
-| 0252 | draft | 1 | 2 | 0 | 0 | 0 | 2 |
+| 0251 | patches | 1 | 0 | 0 | 0 | 0 | 2 |
+| 0252 | patches | 1 | 2 | 0 | 0 | 0 | 2 |
 | 0253 | draft | 1 | 0 | 1 | 0 | 0 | 0 |
 
 Other: 0243 four times "networking block comments don't use an empty /*

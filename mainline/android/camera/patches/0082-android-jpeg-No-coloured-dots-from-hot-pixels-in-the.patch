@@ -1,0 +1,221 @@
+From 1ad4220533c3a5a84fe1670114f642985aacd1b3 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 31 Dec 2026 17:41:33 +0000
+Subject: [PATCH] android: jpeg: No coloured dots from hot pixels in the dark
+
+The filter for the colour noise leaves a sample alone if its neighbours differ
+more than the noise can explain. That keeps edges, but also the dot that a hot
+pixel becomes after the interpolation. So take those away first.
+
+A far lamp can be as small and must keep its colour. A hot pixel is exactly 3x3
+pixels after the interpolation with nothing beside it, while the lens spreads
+the light of a lamp. So look for luma and colour right beside those 3x3 pixels,
+and leave the dot if there is any beyond the noise.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/android/jpeg/chroma_noise.h          | 138 +++++++++++++++++++++++
+ src/android/jpeg/post_processor_jpeg.cpp |  11 +-
+ src/android/jpeg/post_processor_jpeg.h   |   1 +
+ 3 files changed, 146 insertions(+), 4 deletions(-)
+
+diff --git a/src/android/jpeg/chroma_noise.h b/src/android/jpeg/chroma_noise.h
+index ea45559..3514d34 100644
+--- a/src/android/jpeg/chroma_noise.h
++++ b/src/android/jpeg/chroma_noise.h
+@@ -11,6 +11,9 @@
+  * noise can explain has another colour and doesn't count, so the edges stay.
+  * The noise is measured in the picture itself, so it holds for each sensor, gain
+  * and tuning.
++ *
++ * A hot pixel of the sensor becomes a dot of colour without neighbours alike,
++ * which would stay, so removeDots() takes those away first.
+  */
+ 
+ #pragma once
+@@ -21,6 +24,7 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <vector>
+ 
+ /*
+@@ -54,6 +58,140 @@ inline double chromaNoise(const uint8_t *uv, unsigned int stride,
+ 	return median / 0.954;
+ }
+ 
++/*
++ * Copy U and V from \a uv to \a out without the dots of hot pixels, and return
++ * how many there were. \a width and \a height are in samples of U and V, which
++ * all have \a stride, as the luma \a y.
++ *
++ * After the interpolation one hot pixel is 3x3 pixels large, so 2x2 samples of U
++ * and V, and right beside that there is nothing. A small lamp can be as small,
++ * but the lens spreads its light, so there is more luma or colour beside it. It
++ * must keep its colour, so in doubt a dot stays.
++ */
++inline unsigned int removeDots(const uint8_t *y, const uint8_t *uv, uint8_t *out,
++			       unsigned int stride, unsigned int width,
++			       unsigned int height, double noise)
++{
++	/* How far the test looks, in samples of U and V */
++	constexpr int kBorder = 5;
++	/*
++	 * Standard deviations that a dot has to stand out from what is around
++	 * it, and how much light beside it is still noise. Chosen in a
++	 * simulation (doha_android#347): of coloured lamps of 1 to 6 pixels 96%
++	 * and more keep their colour, and about half of the dots go.
++	 */
++	constexpr double kDotNoise = 4, kLight = 3;
++	const ptrdiff_t line = stride;
++	const int limit = std::max<long>(lround(3 * noise), 8);
++	unsigned int dots = 0;
++
++	std::copy(uv, uv + static_cast<size_t>(stride) * height, out);
++	if (width <= 2 * kBorder || height <= 2 * kBorder)
++		return 0;
++
++	/* Mean and standard deviation of value(dx, dy) in a square without the inner one */
++	struct Around {
++		double mean, deviation;
++	};
++	auto around = [](int outer, int inner, auto value) {
++		double sum = 0, squares = 0;
++		int n = 0;
++		for (int dy = -outer; dy <= outer; dy++) {
++			for (int dx = -outer; dx <= outer; dx++) {
++				if (abs(dx) <= inner && abs(dy) <= inner)
++					continue;
++				const double v = value(dx, dy);
++				sum += v;
++				squares += v * v;
++				n++;
++			}
++		}
++		const double mean = sum / n;
++		return Around{ mean, sqrt(std::max(squares / n - mean * mean, 1.0)) };
++	};
++
++	auto isDot = [&](unsigned int column, unsigned int row, int meanU, int meanV) {
++		const uint8_t *c = uv + row * line + 2 * column;
++		const int du = c[0] - meanU, dv = c[1] - meanV;
++		const double size = sqrt(du * du + dv * dv);
++		/* How much of the colour of the dot a sample has */
++		auto colour = [&](int dx, int dy) {
++			const uint8_t *p = c + dy * line + 2 * dx;
++			return ((p[0] - meanU) * du + (p[1] - meanV) * dv) / size;
++		};
++
++		/* The sample that stands out most speaks for the dot */
++		for (int dy = -1; dy <= 1; dy++)
++			for (int dx = -1; dx <= 1; dx++)
++				if ((dx || dy) && colour(dx, dy) >= size)
++					return false;
++
++		const Around colours = around(4, 2, colour);
++		if (size < kDotNoise * colours.deviation + colours.mean)
++			return false;
++
++		/* On which sides of the sample the rest of the dot is */
++		const int right = colour(1, -1) + colour(1, 0) + colour(1, 1) >
++				  colour(-1, -1) + colour(-1, 0) + colour(-1, 1) ? 1 : -1;
++		const int below = colour(-1, 1) + colour(0, 1) + colour(1, 1) >
++				  colour(-1, -1) + colour(0, -1) + colour(1, -1) ? 1 : -1;
++		const double beside = (colour(-right, -1) + colour(-right, 0) + colour(-right, 1) +
++				       colour(0, -below) + colour(right, -below)) / 5;
++
++		/* That tells which of the 4 pixels it is */
++		const uint8_t *pixel = y + (2 * row + (below > 0)) * line +
++				       2 * column + (right > 0);
++		auto luma = [&](int dx, int dy) { return pixel[dy * line + dx]; };
++		const Around near = around(2, 1, luma), far = around(8, 3, luma);
++
++		/*
++		 * In standard deviations of a mean of 5 and of 16. No more than
++		 * the noise of the picture, as a lamp close by adds to them.
++		 */
++		const double light = fabs(beside - colours.mean) * sqrt(5) /
++					     std::min(colours.deviation, noise) +
++				     fabs(near.mean - far.mean) * sqrt(16) /
++					     std::min(far.deviation, noise);
++		return light < kLight;
++	};
++
++	/* Few samples stand out from those 2 away, only they need the test */
++	std::vector<uint8_t> marks(2 * width);
++	const unsigned int begin = 2 * kBorder, end = 2 * (width - kBorder);
++	for (unsigned int row = kBorder; row < height - kBorder; row++) {
++		const uint8_t *in = uv + row * line;
++		const uint8_t *up = in - 2 * line, *down = in + 2 * line;
++		const uint8_t *left = in - 4, *right = in + 4;
++		const int16_t limit4 = 4 * limit;
++		uint8_t *mark = marks.data();
++		for (unsigned int i = begin; i < end; i++) {
++			const int16_t off = 4 * in[i] - up[i] - down[i] - left[i] - right[i];
++			mark[i] = off > limit4 || off < -limit4;
++		}
++
++		const uint8_t *next = mark + begin;
++		while ((next = static_cast<const uint8_t *>(memchr(next, 1, mark + end - next)))) {
++			const unsigned int column = (next - mark) / 2, i = 2 * column;
++			next = mark + i + 2;
++			const int meanU = (up[i] + down[i] + left[i] + right[i] + 2) / 4;
++			const int meanV = (up[i + 1] + down[i + 1] + left[i + 1] + right[i + 1] + 2) / 4;
++			if (!isDot(column, row, meanU, meanV))
++				continue;
++
++			dots++;
++			for (int dy = -1; dy <= 1; dy++) {
++				for (int dx = -1; dx <= 1; dx++) {
++					uint8_t *p = out + (static_cast<int>(row) + dy) * line + i + 2 * dx;
++					p[0] = meanU;
++					p[1] = meanV;
++				}
++			}
++		}
++	}
++
++	return dots;
++}
++
+ /* \a width and \a height are in samples of U and V, strides in bytes */
+ inline void smoothChroma(const uint8_t *src, unsigned int srcStride,
+ 			 uint8_t *dst, unsigned int dstStride,
+diff --git a/src/android/jpeg/post_processor_jpeg.cpp b/src/android/jpeg/post_processor_jpeg.cpp
+index 56e894f..af54f8a 100644
+--- a/src/android/jpeg/post_processor_jpeg.cpp
++++ b/src/android/jpeg/post_processor_jpeg.cpp
+@@ -179,14 +179,17 @@ void PostProcessorJpeg::process(Camera3RequestDescriptor::StreamBuffer *streamBu
+ 		const double noise = chromaNoise(view.uv, view.stride, width, height);
+ 
+ 		/* Not in place: a sample needs the original ones around it */
+-		chroma_.resize(static_cast<size_t>(view.stride) * height);
+-		smoothChroma(view.uv, view.stride, chroma_.data(), view.stride,
+-			     width, height, noise);
++		withoutDots_.resize(static_cast<size_t>(view.stride) * height);
++		chroma_.resize(withoutDots_.size());
++		const unsigned int dots = removeDots(view.y, view.uv, withoutDots_.data(),
++						     view.stride, width, height, noise);
++		smoothChroma(withoutDots_.data(), view.stride, chroma_.data(),
++			     view.stride, width, height, noise);
+ 		view.uv = chroma_.data();
+ 
+ 		LOG(JPEG, Info)
+ 			<< "Gain " << gain << ", colour noise " << noise
+-			<< " smoothed in "
++			<< " and " << dots << " dots smoothed in "
+ 			<< std::chrono::duration_cast<std::chrono::milliseconds>(
+ 				   std::chrono::steady_clock::now() - start).count()
+ 			<< " ms";
+diff --git a/src/android/jpeg/post_processor_jpeg.h b/src/android/jpeg/post_processor_jpeg.h
+index 4e43c64..3eccd95 100644
+--- a/src/android/jpeg/post_processor_jpeg.h
++++ b/src/android/jpeg/post_processor_jpeg.h
+@@ -40,4 +40,5 @@ private:
+ 	std::vector<uint8_t> scaled_;
+ 	/* Its colours without the noise, for a photo in the dark */
+ 	std::vector<uint8_t> chroma_;
++	std::vector<uint8_t> withoutDots_;
+ };

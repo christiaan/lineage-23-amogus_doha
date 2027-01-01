@@ -1,0 +1,23 @@
+# doha-firmware (#1091): checks the phone's own firmware partitions and loads
+# the drivers that ask for a file of them when they start (IPA, Venus,
+# Bluetooth). The firmware itself is read by the kernel (kernel.te).
+type doha_firmware, domain;
+type doha_firmware_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(doha_firmware)
+
+# The modules
+neverallow { domain -doha_firmware } vendor_firmware_module_file:system module_load;
+
+allow doha_firmware vendor_toolbox_exec:file rx_file_perms;
+# stdio_to_kmsg
+allow doha_firmware kmsg_debug_device:chr_file { w_file_perms getattr ioctl };
+allow doha_firmware vendor_firmware_module_file:dir r_dir_perms;
+allow doha_firmware vendor_firmware_module_file:file r_file_perms;
+allow doha_firmware vendor_firmware_module_file:system module_load;
+allow doha_firmware self:capability sys_module;
+allow doha_firmware kernel:key search;
+# Is it the kernel the modules were built with?
+allow doha_firmware sysfs_kernel_notes:file r_file_perms;
+# Are the files there? And Ver_Info.txt's text
+allow doha_firmware { firmware_file bt_firmware_file adsprpcd_file }:dir r_dir_perms;
+allow doha_firmware { firmware_file bt_firmware_file }:file r_file_perms;

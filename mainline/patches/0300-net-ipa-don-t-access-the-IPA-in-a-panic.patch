@@ -1,0 +1,139 @@
+From 04116d5c09b393f82fda45877925a0a4f2c29237 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 19:29:54 +0000
+Subject: [PATCH 300/300] net: ipa: don't access the IPA in a panic
+
+The panic notifier tells the IPA microcontroller that the AP crashed:
+five writes to IPA memory and one to a register. If the panic was caused
+by a dead bus, such an access may never finish. The notifier runs first,
+with interrupts off and the other CPUs stopped, so the phone then hangs
+in the panic: no kmsg_dump(), no restart.
+
+On a Moto G8 Plus (SM6125) two panics ended that way. Both came after one
+CPU had died while the modem was going down, and "SMP: failed to stop
+secondary CPUs" was the last line. This is by elimination: the other
+notifiers that run before the next expected line ("Kernel Offset") only
+use memory. In a third panic with a dead CPU the modem had not been
+stopped; there the notifier returned and the phone restarted.
+
+The microcontroller uses the message to save its state for a RAM dump,
+which mainline doesn't take. Remove it. Telling the modem about the IPA
+power state stays, that is shared memory and an interrupt to the modem.
+
+Compile-tested only.
+
+Forgejo: christiaan/doha_android#998
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/net/ipa/ipa_smp2p.c |  7 +++----
+ drivers/net/ipa/ipa_uc.c    | 37 -------------------------------------
+ drivers/net/ipa/ipa_uc.h    |  9 ---------
+ 3 files changed, 3 insertions(+), 50 deletions(-)
+
+diff --git a/drivers/net/ipa/ipa_smp2p.c b/drivers/net/ipa/ipa_smp2p.c
+index 9e3da0a85..6abf080da 100644
+--- a/drivers/net/ipa/ipa_smp2p.c
++++ b/drivers/net/ipa/ipa_smp2p.c
+@@ -16,7 +16,6 @@
+ #include "ipa.h"
+ #include "ipa_modem.h"
+ #include "ipa_smp2p.h"
+-#include "ipa_uc.h"
+ 
+ /**
+  * DOC: IPA SMP2P communication with the modem
+@@ -125,11 +124,11 @@ static int ipa_smp2p_panic_notifier(struct notifier_block *nb,
+ 
+ 	smp2p = container_of(nb, struct ipa_smp2p, panic_notifier);
+ 
++	/* Shared memory and an IPC interrupt only: with a dead bus, an access
++	 * to the IPA itself may never finish and the panic would hang here.
++	 */
+ 	ipa_smp2p_notify(smp2p);
+ 
+-	if (smp2p->power_on)
+-		ipa_uc_panic_notifier(smp2p->ipa);
+-
+ 	return NOTIFY_DONE;
+ }
+ 
+diff --git a/drivers/net/ipa/ipa_uc.c b/drivers/net/ipa/ipa_uc.c
+index dc7e92f2a..d26ebd0ac 100644
+--- a/drivers/net/ipa/ipa_uc.c
++++ b/drivers/net/ipa/ipa_uc.c
+@@ -4,7 +4,6 @@
+  * Copyright (C) 2018-2024 Linaro Ltd.
+  */
+ 
+-#include <linux/delay.h>
+ #include <linux/io.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/types.h>
+@@ -38,9 +37,6 @@
+  */
+ /* Supports hardware interface version 0x2000 */
+ 
+-/* Delay to allow a the microcontroller to save state when crashing */
+-#define IPA_SEND_DELAY		100	/* microseconds */
+-
+ /**
+  * struct ipa_uc_mem_area - AP/microcontroller shared memory area
+  * @command:		command code (AP->microcontroller)
+@@ -225,36 +221,3 @@ void ipa_uc_power(struct ipa *ipa)
+ 		ipa->uc_powered = true;
+ 	}
+ }
+-
+-/* Send a command to the microcontroller */
+-static void send_uc_command(struct ipa *ipa, u32 command, u32 command_param)
+-{
+-	struct ipa_uc_mem_area *shared = ipa_uc_shared(ipa);
+-	const struct reg *reg;
+-	u32 val;
+-
+-	/* Fill in the command data */
+-	shared->command = command;
+-	shared->command_param = cpu_to_le32(command_param);
+-	shared->command_param_hi = 0;
+-	shared->response = 0;
+-	shared->response_param = 0;
+-
+-	/* Use an interrupt to tell the microcontroller the command is ready */
+-	reg = ipa_reg(ipa, IPA_IRQ_UC);
+-	val = reg_bit(reg, UC_INTR);
+-
+-	iowrite32(val, ipa->reg_virt + reg_offset(reg));
+-}
+-
+-/* Tell the microcontroller the AP is shutting down */
+-void ipa_uc_panic_notifier(struct ipa *ipa)
+-{
+-	if (!ipa->uc_loaded)
+-		return;
+-
+-	send_uc_command(ipa, IPA_UC_COMMAND_ERR_FATAL, 0);
+-
+-	/* give uc enough time to save state */
+-	udelay(IPA_SEND_DELAY);
+-}
+diff --git a/drivers/net/ipa/ipa_uc.h b/drivers/net/ipa/ipa_uc.h
+index 12997ecf5..375594d96 100644
+--- a/drivers/net/ipa/ipa_uc.h
++++ b/drivers/net/ipa/ipa_uc.h
+@@ -41,13 +41,4 @@ void ipa_uc_deconfig(struct ipa *ipa);
+  */
+ void ipa_uc_power(struct ipa *ipa);
+ 
+-/**
+- * ipa_uc_panic_notifier()
+- * @ipa:	IPA pointer
+- *
+- * Notifier function called when the system crashes, to inform the
+- * microcontroller of the event.
+- */
+-void ipa_uc_panic_notifier(struct ipa *ipa);
+-
+ #endif /* _IPA_UC_H_ */
+-- 
+2.53.0
+

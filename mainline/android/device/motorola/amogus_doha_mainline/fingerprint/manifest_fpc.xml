@@ -1,0 +1,15 @@
+<!--
+    Phones with the FPC fingerprint sensor (doha_android#130), read by libvintf
+    when ro.boot.product.hardware.sku=fpc (rootdir/fingerprint/
+    doha-fingerprint.rc). Not a fragment of the HAL's package: that would
+    declare the sensor on every doha, and Android would wait for a HAL that
+    never comes. The version is what daemons/fingerprint-hal in
+    qcom-open-daemons serves.
+-->
+<manifest version="1.0" type="device">
+    <hal format="aidl">
+        <name>android.hardware.biometrics.fingerprint</name>
+        <version>5</version>
+        <fqname>IFingerprint/default</fqname>
+    </hal>
+</manifest>

@@ -1,4 +1,4 @@
 # installd asks every mounted block device whether it has quotas
-# (QuotaUtils.cpp) and skips those that say no. fsg is read-only and has
+# (QuotaUtils.cpp) and skips those that say no. These are read-only and have
 # none, so a refusal is the same answer: silence it, don't allow it.
-dontaudit installd doha_fsg_file:filesystem quotaget;
+dontaudit installd { doha_fsg_file firmware_file bt_firmware_file }:filesystem quotaget;

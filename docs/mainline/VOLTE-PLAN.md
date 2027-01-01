@@ -52,10 +52,10 @@ line"). CS calls already work on mainline (2026-12-16/19, #266/#268).
 | The modem (QRTR node 0) itself serves **IMSA (33)**, **IMS settings (18)** and IMS QMI Priv (77) on mainline, even without a SIM. | *(observed)* `~/doha/mainline/logs/p1222e-a/qrtr-lookup.txt`, p1222d-a, p281-d0 |
 | On LineageOS the AP serves **IMS data service 770** (node 1, `imsdatadaemon`): the modem is the client and asks the AP for the IMS PDN. Nothing serves 770 on mainline. | *(observed)* `logs/m9a-222g-trace1/lineage-qrtr-lookup.txt`; `docs/clean-room/interfaces/imsdatadaemon.md` |
 | The vendor IMS blobs hold no SIP/voice stack on the AP: `lib-siputility`, `lib-rtpcore`, `lib-imsvt*`, `lib-imsrcs*` are for RCS and video. `imsqmidaemon` is an IMSS client of the modem plus DMS/DSD/NAS/Voice/WDS. | *(observed)* `device/motorola/amogus/proprietary-files.txt` in `~/android/doha-24.0`; `docs/clean-room/interfaces/imsqmidaemon.md` |
-| LineageOS 24.0 makes VoLTE calls on the test unit: the other SIM with `VF_NLD`, incoming call `call_type=LTE`, AMR-WB, audio both ways. The audio HAL used the **`voicemmode1-call`** use case, the same front end our mainline q6voice port drives. | *(observed)* #61 comment 7503 (2026-11-26) |
+| LineageOS 24.0 makes VoLTE calls on the test unit: the other SIM with `CARRIER_B`, incoming call `call_type=LTE`, AMR-WB, audio both ways. The audio HAL used the **`voicemmode1-call`** use case, the same front end our mainline q6voice port drives. | *(observed)* #61 comment 7503 (2026-11-26) |
 | The data-plan SIM on LineageOS 24.0: the modem auto-selected **`CARRIER_X`**, IMS registered over LTE. There was no call test (the owner skipped it). | *(observed)* #61 comment 7491 (2026-11-25) |
 | **The data-plan SIM is on operator A's network.** The mainline CS calls fall back LTE to UMTS (seen 2026-12-16). Operator A gives no 3G end date. So CS calls on the data-plan SIM end with that 3G. | *(observed)* `gsm.sim.operator.numeric` in the mainline logs; `docs/mainline/MODEM.md` "SIM session of 2026-12-16"; *(report)* the operator's 3G page |
-| The modem picks the carrier MBN itself, from the IIN/PLMN lists in each MBN's trailer. A SIM no MBN lists (operator B: the other SIM) gets `EMEA_APAC_SUPER`, which has `IMS_enable = 0`. Our LineageOS release fixes that with `mbn_fallback` (PDC Set Selected + Activate of `vf_nld.mbn`, doha-lineage PR #30, merged), so released LineageOS builds already do PDC writes on users' phones. | *(observed)* `device/motorola/amogus_doha/mbn_fallback/mbn_fallback.c`; #61 comments 7082, 7491, 7503 |
+| The modem picks the carrier MBN itself, from the IIN/PLMN lists in each MBN's trailer. A SIM no MBN lists (operator B: the other SIM) gets `EMEA_APAC_SUPER`, which has `IMS_enable = 0`. Our LineageOS release fixes that with `mbn_fallback` (PDC Set Selected + Activate of `carrier_b.mbn`, doha-lineage PR #30, merged), so released LineageOS builds already do PDC writes on users' phones. | *(observed)* `device/motorola/amogus_doha/mbn_fallback/mbn_fallback.c`; #61 comments 7082, 7491, 7503 |
 | The 94 carrier MBNs were loaded into the test unit's EFS by LineageOS (QCRIL's MBN_OTA, 2026-11-14). Mainline serves the same `modemst1/2` and `fsg` (read-only), and tqftpserv serves `/readonly/vendor/fsg`, so the mainline modem should see the same PDC store and the last selection LineageOS made. Which one that is: unknown, and `pdc-list` answers it. | *(observed)* #61 c7081; `mainline/android/modem/doha-modem.rc`; *(guess)* that nothing differs |
 | On mainline, Android shows `VopsSupport = 1` on operator A's LTE: the network offers IMS voice over PS. | *(observed)* logcat `VopsSupportInfo` lines |
 | Mainline EFS safety: `rmtfs -r -P -o /mnt/vendor/rmtfs -s -v`. `-r` writes to a malloc'd shadow buffer, `storage_sync()` is a no-op. `doha-partition-ro` sets `persist modemst1 modemst2 fsc fsg_a fsg_b` read-only before rmtfs starts, persist and fsg are mounted `ro,noload`. The modem's `/readwrite` (tqftpserv) lives in `/data/vendor/tmp/tqftpserv`, the mainline userdata. | *(observed)* `mainline/android/modem/doha-modem.rc`, `docs/mainline/MODEM.md` "EFS safety" |
@@ -131,13 +131,13 @@ and the modem does the work, so the AP can suspend (good for #87 line 2).
 | Step | Where | Writes to the modem? | Needs |
 |---|---|---|---|
 | B0. Read-only `qmi::imsa` + `qmi::ims_settings` and `qmi-probe ims-status`: IMSA Get IMS Registration Status (0x20), Get IMS Services Status (0x21), IMS settings Get IMS Services Enabled Setting (0x90). Encoders and decoders from libqmi's `qmi-service-imsa.json`/`qmi-service-ims.json` (ids in section 8). A send allow-list of those ids only, with host tests like `pdc-list`'s. | desk | no | nothing |
-| B1. Phone, read-only: `qrtr-lookup`, `qmi-probe pdc-list`, `qmi-probe ims-status`, `getprop gsm.sim.operator.numeric`. Expected: CARRIER_X (or VF_NLD) active, VoLTE enabled, IMS not registered. | phone | no | the data-plan SIM in the test unit; mainline image |
+| B1. Phone, read-only: `qrtr-lookup`, `qmi-probe pdc-list`, `qmi-probe ims-status`, `getprop gsm.sim.operator.numeric`. Expected: CARRIER_X (or CARRIER_B) active, VoLTE enabled, IMS not registered. | phone | no | the data-plan SIM in the test unit; mainline image |
 | B2. Desk: IMS data service server (service 770, version 1, instance 0) in `radio-hal-open` behind a property (`persist.vendor.radio.open.ims`, off by default). First mode "log only": publish the service, log the modem's 0x20 request (APN, IP family, profile) and answer with an error, without starting a PDN. | desk | no | nothing |
 | B3. Phone: B2's log-only mode. Shows that the modem asks and what it wants. | phone | no (we only answer) | the data-plan SIM |
 | B4. Desk + phone: answer 0x20 by starting WDS on the requested APN (no profile write), send the connection indication, and stop on 0x21. Watch IMSA registration (indication 0x23). | phone | no persistent write. The modem's own EFS writes go to RAM | the data-plan SIM. The IMS PDN is a mobile network: that SIM only, per CLAUDE.md; check `dumpsys connectivity` that no INTERNET network came up |
 | B5. Calls: outgoing and incoming with the owner's second phone, call mode LTE in the call info, audio both ways on the earpiece, proximity. If VOICE (0) goes CS, add VOICE_IP to the guard (reviewed). | phone | no | owner + call partner (#87 line 4) |
 | B6. SMS send/receive while IMS is registered. Emergency stays guarded. | phone | no | owner |
-| B7. Only for operator B's SIMs: the `mbn_fallback` logic (VF_NLD when the modem picks the super MBN) in the radio service. **PDC Set Selected + Activate: a modem write**, volatile on mainline but parked (section 6). Not needed for the data-plan SIM or for #87. | phone | yes (volatile) | owner's go |
+| B7. Only for operator B's SIMs: the `mbn_fallback` logic (CARRIER_B when the modem picks the super MBN) in the radio service. **PDC Set Selected + Activate: a modem write**, volatile on mainline. Not needed for the data-plan SIM. **Built on 2026-12-30 as a service of its own, see section 11** (#240 c23391). | phone | yes (volatile) | owner's go |
 
 What can run without a SIM: B0, B2 and the host tests. B1 without a SIM
 shows only the PDC store and IMS settings, not the auto-selection. All
@@ -286,7 +286,7 @@ as vendor defaults (a value stored by `setprop` in `/data/property` wins);
 | Property | Test value | Effect |
 |---|---|---|
 | `ims` | `1` | publishes QRTR service 770 (v1, instance 0) and serves it. Unset or anything else: not published, as on images without it |
-| `ims_plmn` | `20499,20497,20498` | the registered network must be in this comma-separated list (operator A, and operator B for the other SIM since p1237). **Must be set**: unset or empty refuses every PDN. Image default since p1236 (this copy: only the placeholder `20499`, put your own network codes in `device.mk`) |
+| `ims_plmn` | `20499,20497,20498` | the registered network must be in this comma-separated list (operator A, and operator B for the other SIM since p1237). **Must be set**: unset or empty refuses every PDN. Image default since p1236 (in this copy all three are placeholders: put your own network codes in `device.mk`) |
 | `ims_profile` | unset | `0` leaves the modem's 3GPP profile index out of Start Network (APN and IP family only); try it if Start Network is refused |
 
 What the server does on the modem's Start Connection: it answers at
@@ -381,7 +381,161 @@ and close the B4/B5 rows), or a refusal whose cause is clear from the log
 Connection with 770 published, the next suspects are in section 9 (IMSA
 Bind, the IMS settings push, service 77).
 
-## 11. Sources
+## 11. `mbn_fallback`: VoLTE with the other SIM (operator B)
+
+Written on 2026-12-30. **Works on the phone with the other SIM (2026-12-31,
+p1256b, results at the end of this section).** Cause: the modem has no profile (MBN) for operator B, falls back
+to `EMEA_APAC_SUPER`, and that one has IMS off (#240 c22342). This is step B7,
+as a service in the image instead of code in the radio service.
+
+**What it does.** `mbn_fallback` (`mainline/android/device/motorola/amogus_doha_mainline/mbn_fallback/`)
+is started by init each time Android has read a SIM. After 15 s it looks at
+the SIM in slot 1. If that is in its table (now only operator B's code; in this copy
+the placeholder `20498`, see the top: put your own operator's code there and in
+`ims_plmn`, or the service does nothing)
+and the active profile is `emea_apac_super.mbn`, it selects and activates
+`carrier_b.mbn` over QMI PDC. In all other cases it changes nothing:
+
+- Another SIM (operator A's too): it doesn't even ask the modem.
+- Another profile active, `carrier_b.mbn` included: nothing.
+- **At most one switch per boot.** `vendor.doha.mbn_fallback` is set before
+  the write (`20498:carrier_b.mbn`), and no write happens when it is set already.
+- The radio service must serve IMS data (service 770). The service waits
+  up to 30 s for it. Without it the modem can't get its IMS connection, so
+  a switch would gain nothing.
+- No call: it waits until the modem has none (at most an hour), then 30 s
+  more. It also stops if the calls can't be read.
+- `setprop persist.vendor.doha.mbn_fallback 0` turns it off (default 1).
+
+It uses no unit's own data: the target is the file `carrier_b.mbn` in the directory
+of the active profile, which the modem itself reports, so another region's
+directory works too. If the modem doesn't know that file, it refuses and the
+service logs that.
+
+**Why not the LineageOS source unchanged.** Its QRTR and QMI code works
+as is: it needs only `AF_QIPCRTR`, and the read-only `qmi-probe pdc-list` got
+the same answers from PDC over QRTR on mainline (2026-12-25), with `carrier_b.mbn`
+in the list. But it allows one switch per SIM and target instead of one per
+boot, switches back for a foreign SIM, matches a whole country's networks except four,
+and doesn't look at calls. Its second trigger
+(`persist.vendor.radio.mcfg_version`) is set by QCRIL, which mainline doesn't have.
+
+**What a switch does to the modem.** The older docs say the modem restarts.
+Our LineageOS logs don't show that: in both switches (2026-11-14 13:15 and
+2026-11-26 10:38) the modem read the new file at once, the kernel logged no
+modem restart, and on 2026-11-14 the phone was still on LTE when IMS
+registered 5.6 s later. (On 2026-11-26 it was in airplane mode.) So service 770
+should stay published, and the modem should find it when it starts its IMS
+client. With the generic profile there is no IMS connection to lose. What a
+switch does to a running call was never tested, hence the wait.
+
+**Modem restart.** Android reads the SIM again, so the service runs again. The
+new profile should still be there: rmtfs keeps its copy of the modem's
+storage while it runs (`storage_open()` hands out the open buffer again; the
+restart logs show the same handles and no close). If the profile is lost
+anyway, the service logs it and leaves it until the reboot. A reboot always
+starts from the phone's own, unchanged storage, so the switch happens again at each boot.
+
+**Limits.**
+- Slot 1 only. PDC's subscription field for Activate isn't known, so a
+  second SIM is left alone (as in LineageOS).
+- A phone whose modem has no profiles loaded gets no VoLTE this way.
+  Stock and our LineageOS load them, mainline doesn't.
+- After a switch, a foreign SIM put in without a reboot may keep `CARRIER_B`
+  until the reboot.
+- If the phone suspends during the 15 s, the rest runs at the next wake-up.
+
+### Phone test with the other SIM (10 minutes)
+
+**Needs the owner's go first:** on an image with this service, the first boot
+with the other SIM in changes the modem's profile by itself (in memory only, see
+section 6). Mobile data stays **off** throughout. IMS is not visible to
+Android, so the data check must print **0 and 0** every time, also while VoLTE works.
+If it doesn't: `adb -s $S shell cmd connectivity airplane-mode enable`, and stop.
+
+**0. Before the swap** (test unit, image with the service, any SIM in):
+```
+cd ~/doha_android; . mainline/android/lib/doha-test.sh; doha_guard && doha_root; S=$DOHA_S
+Q=/data/local/tmp/qmi-probe
+adb -s $S push ~/doha/mainline/qod-bind-ims/qmi-probe $Q
+adb -s $S shell "chmod 755 $Q; svc data disable; settings put global device_provisioning_mobile_data 0"
+adb -s $S shell 'getenforce; getprop persist.vendor.doha.mbn_fallback; getprop persist.vendor.radio.open.ims'
+doha_data_check
+adb -s $S shell reboot -p
+```
+PASS: `Enforcing`, `1`, `1`, and `entries=0, rmnet addresses=0`. The owner
+puts the other SIM in while the phone is off, and starts it.
+
+**1. Data check, as soon as adb is back:**
+```
+doha_guard && doha_root; doha_data_check
+adb -s $S shell getprop gsm.sim.operator.numeric
+```
+PASS: 0 and 0, and `20498`.
+
+**2. The service, two minutes after the boot:**
+```
+adb -s $S shell 'logcat -d -s mbn_fallback; getprop vendor.doha.mbn_fallback; dmesg | grep "avc.*mbn_fallback"'
+adb -s $S shell "$Q -t 8000 pdc-list | grep active"
+doha_data_check
+```
+PASS: `SIM 20498, MBN emea_apac_super.mbn: selecting .../carrier_b.mbn` once,
+then `MBN carrier_b.mbn is active, IMS can register now`; the property is
+`20498:carrier_b.mbn`; `carrier_b.mbn` is active in `pdc-list`; no `avc` line; 0 and 0.
+- `MBN carrier_b.mbn: nothing to do` also passes: it was active already.
+- `MBN carrier_x.mbn: nothing to do`: the generic profile isn't the cause here.
+  Go on with step 3, and save the log.
+- An error line, or no line at all: FAIL. Save the log and stop.
+
+**3. IMS registration:**
+```
+adb -s $S shell "$Q -t 8000 ims-status; logcat -d -s radio-hal-open | grep -E 'Start Connection|IMS PDN|registration voice' | tail -6"
+doha_data_check
+```
+PASS: `registered(2)`, `IMS PDN on "ims" (...) up`, `RegHome/Lte`, 0 and 0. If
+there is no `Start Connection`, publish service 770 again and repeat the
+step (note it in the ticket: then the order needs work):
+`adb -s $S shell 'setprop persist.vendor.radio.open.ims 0; sleep 6; setprop persist.vendor.radio.open.ims 1; sleep 40'`.
+
+**4. Incoming call** from another phone. Answer it, and while it runs:
+```
+adb -s $S shell 'dumpsys telephony.registry | grep -oE "mCallState=[0-9]|getRilVoiceRadioTechnology=[^ ]*" | head -2'
+```
+PASS: `mCallState=2` and `14(LTE)`, and both sides hear each other. `2(EDGE)`
+or a 3G value is a FAIL: the call fell back.
+
+**5. Back to the data-plan SIM:** `doha_data_check` (0 and 0), then `adb -s $S shell reboot -p`,
+swap the SIM, start the phone, wait two minutes, and repeat steps 2 and 3.
+PASS: `SIM 20499: not in the table, nothing to do`, the property empty,
+`carrier_x.mbn` active, `registered(2)`.
+
+The whole test passes if all steps pass. If step 2 passes and 3 or 4
+fails, the profile works but the IMS connection on operator B doesn't: that is
+work for the radio service.
+
+### Result with the other SIM (2026-12-31, p1256b)
+
+Steps 0 to 4 pass.
+
+- The service switched once, by itself, with airplane mode on:
+  `SIM 20498, MBN emea_apac_super.mbn: selecting .../carrier_b.mbn`, active 5.3 s
+  later.
+- Airplane mode off: on LTE after 1.7 s, IMS connection up after 4.3 s,
+  `registered(2)`, voice available, SMS over IMS not.
+- Incoming call: answered, 25 s, LTE throughout. Outgoing call: alerting after
+  0.4 s, LTE throughout, hung up 0.8 s after the answer. The owner: both
+  worked, good sound both ways, quick.
+- Mobile data 0 and 0 in all samples, about 7 minutes including both calls.
+- Not done: step 5 (back to the data-plan SIM), and an outgoing call of more than a second
+  after the answer.
+
+## 12. Sources
+
+- PDC, Set Selected and Activate Config: libqmi, https://www.freedesktop.org/software/libqmi/libqmi-glib/1.18.0/libqmi-glib-PDC-Activate-Config.html .
+  Qualcomm's public modem configuration docs say that activating a software (carrier)
+  profile updates the running settings, and mention no restart or fallback rule:
+  https://docs.qualcomm.com/bundle/publicresource/80-PF458-2/topics/modem_configuration.md .
+  No public source found (2026-12-30) on what it does to a call or registration.
 
 - 81voltd: Debian man page https://manpages.debian.org/trixie/81voltd/81voltd.1.en.html ;
   source and README https://sources.debian.org/src/81voltd/1.2.0-2/ (`imsd.qmi`:

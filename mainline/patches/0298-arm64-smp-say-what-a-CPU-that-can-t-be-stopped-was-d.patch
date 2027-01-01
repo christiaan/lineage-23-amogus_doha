@@ -1,0 +1,206 @@
+From 9d0309c875bafb778ce1c01a4cf6dafa376eef33 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 18:26:06 +0000
+Subject: [PATCH] arm64: smp: say what a CPU that can't be stopped was doing
+
+When a CPU stops dead, e.g. in a load from a device whose clock is off,
+the log names the CPU but not what it was running. On a Moto G8 Plus
+(SM6125) CPU 1 hung like that and took the eMMC with it, and nothing in
+the panic log said which driver was to blame: the backtrace IPI needs a
+CPU that takes interrupts, rcu's stall report prints no task once it has
+sent that IPI, the hung task detector only looks at sleeping tasks, and
+the registers of another CPU can't be read.
+
+What the CPU left in memory can be read. If smp_send_stop() gives up on
+a CPU, print its current task, its preempt_count, the work item if the
+task is a kworker, and the return addresses on its shadow call stack.
+That is one place for every panic with a dead CPU (RCU stall, watchdog
+pretimeout, sysrq) and for a reboot with one, and it costs nothing until
+then. In a panic it runs before the panic notifiers and kmsg_dump(), so
+it ends up in pstore.
+
+The shadow call stack is better suited than the normal stack: it holds
+return addresses only, from the outermost call on, and is zeroed when it
+is allocated. x18 of the stuck CPU isn't known, so where the live part
+ends isn't either. The entries past it are left over from earlier, deeper
+calls; whoever reads the log has to check from the top down which entry
+the one above it can have called. A leaf function doesn't save its return
+address, so the function that hangs can be one call further down than the
+last live entry. In hard or soft interrupt context the CPU's interrupt
+shadow call stack is printed too. Without CONFIG_SHADOW_CALL_STACK only
+the task is printed.
+
+Reading that memory needs the stuck CPU's cache to answer snoops, which
+it did in the hang above. If it doesn't, this CPU hangs as well, and the
+hardware watchdog has to end it.
+
+The CPU may have died with its rq lock held (a cpufreq fast switch is a
+register write under it), or the caller of panic() may hold one. So don't
+use cpu_curr_snapshot(), which takes that lock: smp_send_stop() would never
+return and the machine would not reboot. Add cpu_curr_nolock() for this; RCU
+keeps the task and its shadow call stack from being freed. curr_task() does
+the same but exists only with KGDB_KDB. Everything else that is called here
+was checked for locks as well:
+
+- print_worker_info() copies with copy_from_kernel_nofault(), no locks.
+- %pB and %ps: vmlinux symbols come from a constant table, modules and BPF
+  from latch trees (a writer that died halfway doesn't block the reader),
+  ftrace's module maps from an RCU list. rcu_read_lock() never waits, and
+  with interrupts off, as in every caller, rcu_read_unlock() takes no lock
+  and wakes nothing.
+- printk() stores into a lockless ring buffer. Printing to the consoles only
+  tries console_sem, but does take the semaphore's inner lock, the console
+  driver's own locks (ramoops: buffer_lock) and, if a task waits for the
+  console, that task's rq lock. That risk isn't new: panic() and
+  smp_send_stop() have printed several lines the same way before this.
+
+Compile-tested only.
+
+Forgejo: christiaan/doha_android#998
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/arm64/kernel/smp.c | 68 +++++++++++++++++++++++++++++++++++++++++
+ include/linux/sched.h   |  1 +
+ kernel/sched/core.c     | 16 ++++++++++
+ 3 files changed, 85 insertions(+)
+
+diff --git a/arch/arm64/kernel/smp.c b/arch/arm64/kernel/smp.c
+index 014b163ce..68a38db04 100644
+--- a/arch/arm64/kernel/smp.c
++++ b/arch/arm64/kernel/smp.c
+@@ -36,6 +36,8 @@
+ #include <linux/kprobes.h>
+ #include <linux/kvm_host.h>
+ #include <linux/nmi.h>
++#include <linux/scs.h>
++#include <linux/workqueue.h>
+ 
+ #include <asm/alternative.h>
+ #include <asm/atomic.h>
+@@ -1213,11 +1215,74 @@ static inline unsigned int num_other_online_cpus(void)
+ 	return num_online_cpus() - this_cpu_online;
+ }
+ 
++#ifdef CONFIG_SHADOW_CALL_STACK
++/* Well above any call depth seen in practice */
++#define STUCK_SCS_MAX	64
++
++DECLARE_PER_CPU(unsigned long *, irq_shadow_call_stack_ptr);
++
++static void show_stuck_scs(const char *name, const unsigned long *scs)
++{
++	unsigned long addr;
++	int i;
++
++	if (!scs)
++		return;
++
++	pr_crit("  %s shadow call stack, outermost call first:\n", name);
++	for (i = 0; i < STUCK_SCS_MAX; i++) {
++		addr = READ_ONCE_NOCHECK(scs[i]);
++		if (!addr)
++			break;
++		pr_crit("   %2d %pB\n", i,
++			(void *)ptrauth_strip_kernel_insn_pac(addr));
++	}
++}
++
++static void show_stuck_stacks(int cpu, struct task_struct *p, int count)
++{
++	if (!scs_is_enabled())
++		return;
++
++	show_stuck_scs("task", task_scs(p));
++	if (count & (HARDIRQ_MASK | SOFTIRQ_MASK))
++		show_stuck_scs("irq", per_cpu(irq_shadow_call_stack_ptr, cpu));
++}
++#else
++static void show_stuck_stacks(int cpu, struct task_struct *p, int count) { }
++#endif
++
++/*
++ * Say what a CPU that takes no interrupts was doing, from what it left in
++ * memory. Its registers can't be read, so the live end of its shadow call
++ * stack isn't known: entries past it are left over from earlier calls. The
++ * chain can be trusted from the top down to the first entry that the one
++ * above it can't have called.
++ *
++ * The CPU may have died with any lock held, its rq lock included, and so may
++ * the caller of panic(). Don't take locks here.
++ */
++static void show_stuck_cpu(int cpu)
++{
++	struct task_struct *p;
++	int count;
++
++	guard(rcu)();
++	p = cpu_curr_nolock(cpu);
++	count = READ_ONCE(task_thread_info(p)->preempt.count);
++
++	pr_crit("CPU%d is stuck in %s/%d, preempt_count %x\n",
++		cpu, p->comm, task_pid_nr(p), count);
++	print_worker_info(KERN_CRIT, p);
++	show_stuck_stacks(cpu, p, count);
++}
++
+ void smp_send_stop(void)
+ {
+ 	static unsigned long stop_in_progress;
+ 	static cpumask_t mask;
+ 	unsigned long timeout;
++	int cpu;
+ 
+ 	/*
+ 	 * If this cpu is the only one alive at this point in time, online or
+@@ -1312,6 +1377,9 @@ void smp_send_stop(void)
+ 
+ 		pr_warn("SMP: failed to stop secondary CPUs %*pbl\n",
+ 			cpumask_pr_args(&mask));
++
++		for_each_cpu(cpu, &mask)
++			show_stuck_cpu(cpu);
+ 	}
+ 
+ skip_ipi:
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index adde12445..ce888ad71 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -2289,6 +2289,7 @@ static inline bool task_is_runnable(struct task_struct *p)
+ extern bool sched_task_on_rq(struct task_struct *p);
+ extern unsigned long get_wchan(struct task_struct *p);
+ extern struct task_struct *cpu_curr_snapshot(int cpu);
++extern struct task_struct *cpu_curr_nolock(int cpu);
+ 
+ /*
+  * In order to reduce various lock holder preemption latencies provide an
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 4fa1c4b37..259f2ddc9 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -4629,6 +4629,22 @@ struct task_struct *cpu_curr_snapshot(int cpu)
+ 	return t;
+ }
+ 
++/**
++ * cpu_curr_nolock - Return the task running on a CPU without its rq lock
++ * @cpu: The CPU in question.
++ *
++ * For a CPU that may have died with its rq lock held, or a caller that may
++ * hold it, where cpu_curr_snapshot() would never return. The task may be gone
++ * from the CPU by the time this returns; it stays valid until the end of the
++ * caller's RCU read-side critical section.
++ *
++ * Return: The current task for @cpu.
++ */
++struct task_struct *cpu_curr_nolock(int cpu)
++{
++	return rcu_dereference(cpu_curr(cpu));
++}
++
+ /**
+  * wake_up_process - Wake up a specific process
+  * @p: The process to be woken up.
+-- 
+2.53.0
+

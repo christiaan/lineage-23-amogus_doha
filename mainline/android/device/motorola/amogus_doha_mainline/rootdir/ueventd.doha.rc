@@ -2,7 +2,7 @@
 # /vendor/etc/ueventd.rc. AOSP's ueventd.rc already covers /dev/dri/*
 # and /dev/dma_heap/*, which replace /dev/kgsl-3d0 and /dev/ion of the
 # 4.14 build. Device nodes for later milestones go here (Bluetooth HCI,
-# rpmsg, the fingerprint and qseecom nodes).
+# rpmsg).
 
 # Bluetooth (#182): the generic Bluetooth HAL (user bluetooth) opens
 # /dev/rfkill to unblock hci0 before it binds its HCI user channel; the
@@ -12,6 +12,16 @@
 # NFC (#235): the NXP HAL (user nfc) opens the PN553's raw NCI node from
 # kernel patch 0214. There is no node on a doha without an NFC chip.
 /dev/nq-nci               0660   nfc        nfc
+
+# Fingerprint (#130): the way to the trustlets, for the two HALs and
+# tz-listenerd, all user system; the eMMC's RPMB, for tz-listenerd; the sensor's
+# interrupt (poll on irq) and reset line, for the fingerprint HAL. Which of them
+# may open what is SELinux's part. Only the RPMB is there on every doha.
+/dev/qseecom_app          0660   system     system
+/dev/mmcblk0rpmb          0600   system     system
+/sys/class/fingerprint/fpc1020  irq       0400  system  system
+/sys/class/fingerprint/fpc1020  irq_cnt   0400  system  system
+/sys/class/fingerprint/fpc1020  hw_reset  0200  system  system
 
 # Sensors (#225, S3): hexagonrpcd runs as system and opens the ADSP's
 # FastRPC node (non-secure domain; the -secure one is its fallback).

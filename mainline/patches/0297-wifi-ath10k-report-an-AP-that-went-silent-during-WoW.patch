@@ -1,0 +1,135 @@
+From b43d5f3f073af2d55717fa351ffb4a900892bc33 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 15:21:24 +0000
+Subject: [PATCH 297/297] wifi: ath10k: report an AP that went silent during
+ WoW
+
+When the AP disappears while the host sleeps, the firmware wakes it with
+the reason AP_ASSOC_LOST. qcacld-3.0 takes the beacon miss from inside that
+event and handles it like a roam event. We only logged the reason, and the
+firmware reports a beacon miss once. So mac80211 kept a connection that was
+gone, and userspace didn't look for a network until something was sent.
+
+Handle it as the roam event with reason BEACON_MISS. The event arrives
+before mac80211 has resumed, and work queued then is dropped, so do it from
+a freezable workqueue: that runs once the whole system has resumed. The
+wakeup hold of this wake reason is long enough for it.
+
+If the firmware does send a roam event as well, the second report changes
+nothing: mac80211 is already probing the AP and the connection loss work is
+already queued.
+
+Compile-tested only; from reading qcacld-3.0, not seen on hardware.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/net/wireless/ath/ath10k/core.c |  1 +
+ drivers/net/wireless/ath/ath10k/mac.c  |  2 ++
+ drivers/net/wireless/ath/ath10k/wmi.c  | 10 ++++++++++
+ drivers/net/wireless/ath/ath10k/wow.c  | 11 +++++++++++
+ drivers/net/wireless/ath/ath10k/wow.h  |  8 ++++++++
+ 5 files changed, 32 insertions(+)
+
+diff --git a/drivers/net/wireless/ath/ath10k/core.c b/drivers/net/wireless/ath/ath10k/core.c
+index b549dbc85..4785c31af 100644
+--- a/drivers/net/wireless/ath/ath10k/core.c
++++ b/drivers/net/wireless/ath/ath10k/core.c
+@@ -3719,6 +3719,7 @@ struct ath10k *ath10k_core_create(size_t priv_size, struct device *dev,
+ 	init_completion(&ar->target_suspend);
+ 	init_completion(&ar->driver_recovery);
+ 	init_completion(&ar->wow.wakeup_completed);
++	INIT_WORK(&ar->wow.bmiss_work, ath10k_wow_bmiss_work);
+ 
+ 	init_completion(&ar->install_key_done);
+ 	init_completion(&ar->vdev_setup_done);
+diff --git a/drivers/net/wireless/ath/ath10k/mac.c b/drivers/net/wireless/ath/ath10k/mac.c
+index 0cfcfa6e5..89f253d0e 100644
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -5445,6 +5445,8 @@ static void ath10k_stop(struct ieee80211_hw *hw, bool suspend)
+ 	cancel_delayed_work_sync(&ar->scan.timeout);
+ 	cancel_work_sync(&ar->restart_work);
+ 	cancel_work_sync(&ar->recovery_check_work);
++	cancel_work_sync(&ar->wow.bmiss_work);
++	ar->wow.bmiss_vdevs = 0;
+ }
+ 
+ static int ath10k_config_ps(struct ath10k *ar)
+diff --git a/drivers/net/wireless/ath/ath10k/wmi.c b/drivers/net/wireless/ath/ath10k/wmi.c
+index 2167ccbb5..2aee7318c 100644
+--- a/drivers/net/wireless/ath/ath10k/wmi.c
++++ b/drivers/net/wireless/ath/ath10k/wmi.c
+@@ -4726,6 +4726,16 @@ void ath10k_wmi_event_wow_wakeup_host(struct ath10k *ar, struct sk_buff *skb)
+ 	 */
+ 	switch (ev.wake_reason) {
+ 	case WOW_REASON_AP_ASSOC_LOST:
++		/* The firmware reports a beacon miss once, and here it comes
++		 * inside this event instead of as a roam event. mac80211 drops
++		 * work that is queued before it has resumed, so tell it from a
++		 * freezable workqueue, which runs again after that.
++		 */
++		if (ev.vdev_id < BITS_PER_LONG) {
++			set_bit(ev.vdev_id, &ar->wow.bmiss_vdevs);
++			queue_work(system_freezable_wq, &ar->wow.bmiss_work);
++		}
++		fallthrough;
+ 	case WOW_REASON_DEAUTH_RECVD:
+ 	case WOW_REASON_DISASSOC_RECVD:
+ 	case WOW_REASON_CSA_EVENT:
+diff --git a/drivers/net/wireless/ath/ath10k/wow.c b/drivers/net/wireless/ath/ath10k/wow.c
+index a21f33499..f762b9da9 100644
+--- a/drivers/net/wireless/ath/ath10k/wow.c
++++ b/drivers/net/wireless/ath/ath10k/wow.c
+@@ -779,6 +779,17 @@ void ath10k_wow_op_set_wakeup(struct ieee80211_hw *hw, bool enabled)
+ 	mutex_unlock(&ar->conf_mutex);
+ }
+ 
++/* The firmware reported a lost AP as the wake reason, not as a roam event. */
++void ath10k_wow_bmiss_work(struct work_struct *work)
++{
++	struct ath10k *ar = container_of(work, struct ath10k, wow.bmiss_work);
++	u32 vdev_id;
++
++	for (vdev_id = 0; vdev_id < BITS_PER_LONG; vdev_id++)
++		if (test_and_clear_bit(vdev_id, &ar->wow.bmiss_vdevs))
++			ath10k_mac_handle_beacon_miss(ar, vdev_id);
++}
++
+ int ath10k_wow_op_resume(struct ieee80211_hw *hw)
+ {
+ 	struct ath10k *ar = hw->priv;
+diff --git a/drivers/net/wireless/ath/ath10k/wow.h b/drivers/net/wireless/ath/ath10k/wow.h
+index e78f8a1f2..5201a62f0 100644
+--- a/drivers/net/wireless/ath/ath10k/wow.h
++++ b/drivers/net/wireless/ath/ath10k/wow.h
+@@ -22,12 +22,16 @@ struct ath10k_wow {
+ 	u32 max_num_patterns;
+ 	struct completion wakeup_completed;
+ 	bool suspend_nacked;
++	/* vdevs whose AP went silent while the host was suspended */
++	unsigned long bmiss_vdevs;
++	struct work_struct bmiss_work;
+ 	struct wiphy_wowlan_support wowlan_support;
+ };
+ 
+ #ifdef CONFIG_PM
+ 
+ int ath10k_wow_init(struct ath10k *ar);
++void ath10k_wow_bmiss_work(struct work_struct *work);
+ int ath10k_wow_op_suspend(struct ieee80211_hw *hw,
+ 			  struct cfg80211_wowlan *wowlan);
+ int ath10k_wow_op_resume(struct ieee80211_hw *hw);
+@@ -40,5 +44,9 @@ static inline int ath10k_wow_init(struct ath10k *ar)
+ 	return 0;
+ }
+ 
++static inline void ath10k_wow_bmiss_work(struct work_struct *work)
++{
++}
++
+ #endif /* CONFIG_PM */
+ #endif /* _WOW_H_ */
+-- 
+2.53.0
+

@@ -2,8 +2,180 @@
 
 The mainline kernel boots the Moto G8 Plus's DSPs, modem, GPU, touch, amps
 and radios from the phone's own vendor firmware. None of it is committed to
-this repo and none of it is meant to be published: it is copied at build time
-from the phone (or a LineageOS vendor tree).
+this repo and none of it is meant to be published.
+
+There are two routes:
+
+- **The Android image** (`mainline/android/build.sh`) reads the large firmware at
+  run time from the phone's own partitions, since #1091. A build needs no
+  partition image. Next section.
+- **The kernel-only test images** (`mainline/build.sh`, our own init in RAM, no
+  Android) mount nothing and keep copies in their initramfs: `extract.sh` and
+  `stage-firmware.sh`, further down.
+
+## The Android image: the phone's own partitions (#1091)
+
+**Works on the test unit** (p1262, 2027-01-01, firmware 4-1-7, no SIM): every
+driver loads, modem, ADSP, Wi-Fi, Bluetooth, sensors, video, GPU and both cameras
+work, and the modem came back after 3 of 3 restarts. Not tried: calls and mobile
+data, another firmware version, another phone. Results and logs:
+`~/doha/mainline/logs/p1262-first/RESULTS.md`.
+
+### What was in the image, and where it comes from now
+
+Every file in `/vendor/firmware` of p1261, compared by sha256 (2027-01-01;
+`s5k2x5.bin` came later that day and is not in the counts):
+
+| Files | Count | MB | Same as | Now |
+|---|---|---|---|---|
+| modem (`modem.*`, `mcfg_*`, `mbn_*`, `modem*.jsn`) | 37 | 60.8 | `modem:/image/`, same names | mounted |
+| `adsp.*` | 29 | 15.2 | `modem:/image/` | mounted |
+| `wlanmdsp.mbn` | 1 | 3.7 | `modem:/image/` | mounted |
+| `venus.*`, `ipa_fws.*`, `a610_zap.*` | 16 | 1.0 | `modem:/image/` | mounted |
+| `qca/cm*` | 6 | 0.07 | `bluetooth:/image/` | mounted |
+| `board-2.bin` | 1 | 0.03 | made from `modem:/image/bdwlan_doha_ipa.bin` | mounted, as `board.bin` |
+| touch (2), vibrator, speaker (4), `a630_sqe.fw` | 8 | 0.31 | the vendor trees `amogus_doha` and `amogus` | in the image |
+| front camera (`s5k2x5.bin`) | 1 | 0.01 | made from the camera library in the vendor tree `amogus`, see below | in the image |
+| `firmware-5.bin` | 1 | 0.00006 | linux-firmware | in the image |
+| `regulatory.db`, `.p7s` | 2 | 0.007 | wireless-regdb | in the image |
+
+So 90 of the 101 files (80.7 of 81.0 MB) leave the image, and the copies of
+IPA, Venus and Bluetooth in the boot ramdisk too. Nothing came from `dsp`: it
+holds libraries the DSPs load by themselves in Motorola's system. It is mounted
+because the regular build does.
+
+**What stays in the image:** the last four rows. The touch files and
+`regulatory.db` are in the boot ramdisk as well, because those built-in drivers
+ask at 1 to 2 s. Recovery needs nothing else: it has touch, and no modem, Wi-Fi,
+Bluetooth, GPU or video.
+
+### How it works
+
+As the regular LineageOS build does it, as far as mainline can:
+
+1. `/vendor/etc/fstab.doha` mounts `modem`, `bluetooth` and `dsp` of the running
+   slot, read only, on `/vendor/firmware_mnt`, `/vendor/bt_firmware` and
+   `/vendor/dsp`, with the regular build's options and SELinux types
+   (`firmware_file`, `bt_firmware_file`, `adsprpcd_file`). `mount_all --early` in
+   `on fs` does it, about 9 s after the start.
+2. Three links in `/vendor/firmware` lead the drivers there:
+   `qcom/sm6125/motorola/doha` to `/vendor/firmware_mnt/image`, `qca` to
+   `/vendor/bt_firmware/image`, and `ath10k/WCN3990/hw1.0/board.bin` to
+   `/vendor/firmware_mnt/image/bdwlan_doha_ipa.bin`. The kernel opens firmware
+   from init's root, where the mounts are (`kernel_read_file_from_path_initns`),
+   and follows links. ath10k takes `board.bin` when there is no `board-2.bin`.
+   `tqftpserv` opens the same paths.
+3. IPA, Venus and Bluetooth (`hci_uart`) ask for their files when they start.
+   They are modules in the Android kernel, and `vendor.doha_firmware`
+   (`/vendor/bin/doha-firmware`) loads them right after the mounts: IPA first,
+   then Venus and Bluetooth in a second service, `vendor.doha_fw_late`. The
+   modem waits for IPA only, so a video or Bluetooth driver that hangs can't
+   take the modem along. All other drivers ask later:
+
+   | Driver | Asks (p1261) |
+   |---|---|
+   | IPA, Venus, Bluetooth | 1.2, 2.6 and 3.6 s: too early, so modules now |
+   | mounts | 8.8 s |
+   | ADSP | 9.1 s, started by `doha-audio-init` on `post-fs` |
+   | GPU | 16.0 s |
+   | modem | 16.5 s, started by `rmtfs` |
+   | Wi-Fi | 19.0 s, once the modem runs |
+
+Why modules, and not one of these:
+
+- *Let them fail and bind them again later:* a failed IPA or Venus probe leaves
+  clocks on, which costs deep sleep.
+- *Copies in the ramdisk, as before:* then the image keeps Motorola's files, of
+  one version, next to the partition's.
+- *Firmware fallback through ueventd:* holds up the boot for each built-in
+  driver that asks early (60 s each), and changes what the others do.
+
+### Differences from the regular build
+
+| Regular build | Mainline | Why |
+|---|---|---|
+| `/dev/block/bootdevice/by-name/` in the fstab | `/dev/block/by-name/` | `bootdevice` is a link that doesn't last on a mainline kernel |
+| drivers ask for bare names, `ueventd` and `firmware_class` look in both places | links | the mainline drivers ask for upstream's names, and the kernel has one extra search path |
+| IPA started by `ipastart` after the mounts; Bluetooth and video by user space | modules | the mainline drivers ask when they start |
+| touch and `regulatory.db` only in `/vendor` | also in the boot ramdisk | those drivers are built in and ask before `/vendor` is there |
+| `cs35l41-dsp1-*` in `/vendor/firmware` | `cirrus/cs35l41-dsp1-spk-prot-doha-*` | the names the mainline driver asks for, and the plain ones are avoided on purpose (`AUDIO.md`) |
+| no `firmware-5.bin`, `regulatory.db` | in the image | ath10k and cfg80211 need them; open data |
+| `/vendor/fsg` in the fstab | `/mnt/vendor/fsg`, by `doha-modem.rc` | older choice: only after `doha-partition-ro` has made the EFS partitions read only |
+| mount points from `firmware_folders` | `doha_firmware_folders` | that module needs `PRODUCT_PLATFORM_MOT`, which brings the closed drivers' makefiles |
+
+`a630_sqe.fw`, the touch files and the vibrator's are where the regular build
+has them. The touch drivers' `firmware-name` lost its directory for that (kernel
+patch 0306).
+
+### The front camera's file: `s5k2x5.bin`
+
+The front sensor (Samsung S5K2X5) gives no picture without 10752 bytes of
+Samsung's code, which the driver sends to the sensor's memory at each start
+(`CAMERA.md` 3.9). The owner wants that code out of our sources (2027-01-01),
+so it is a firmware file, the ninth from the vendor trees. It differs from the
+other eight in one way: there is no such file in Motorola's system.
+
+- **Where it comes from:** the regular build's camera library for this sensor,
+  `vendor/motorola/amogus/proprietary/vendor/lib/libmmcamera_mot_s5k2x5sp.so`,
+  which has the code inside its list of register writes. `build.sh sync` runs
+  `mainline/android/camera/s5k2x5-fw.py` on it and puts the result in
+  `$TREE/device/motorola/amogus_doha_mainline-firmware/camera/`; `device.mk`
+  installs it as `/vendor/firmware/s5k2x5.bin`, with the same label and mode as
+  the others. Nothing new is downloaded and no source was added.
+- **The four blocks** are found by the writes that set their address, and each
+  must have the sha256 in the script. Those are the checksums of the code that
+  was seen on the phone's I2C bus, so the file holds exactly what the driver had
+  in its table before. Another version of the library stops the build.
+- **The third block** (1144 bytes) didn't show up in a first search, because the
+  library cuts its list into arrays: 154 bytes are at the end of one, the other
+  990 at the start of the next. Together they are the recorded block, bit for bit.
+- **Format** (ours): `S5K2X5FW`, the size and the CRC-32 of the code (big
+  endian, 4 bytes each), then the code in the order of sending. 10768 bytes.
+- **The driver** asks for it at the first stream after it loads, checks size and
+  checksum, and keeps it in memory. Not when it loads: a front sensor that
+  doesn't probe would keep CAMSS from making its media graph, and the rear camera
+  would be gone too.
+
+The rear sensor's code (1260 bytes) isn't needed, so it has no file.
+
+### When something is missing
+
+`doha-firmware` checks the mounts and the files and writes one line to the
+kernel log for each problem. It never stops the boot, and only what needs the
+file is lost:
+
+    adb shell dmesg | grep doha-firmware
+
+- `FAILED: modem_b is not mounted on /vendor/firmware_mnt: ...`
+- `FAILED: no video codec: venus.b03 not in /vendor/firmware_mnt/image`. IPA and
+  Venus are then not loaded at all (see above).
+- `WARNING: modem_b has firmware '...', this image was tested with '...'`, from the
+  partition's `Ver_Info.txt`. It goes on.
+
+Without a good `s5k2x5.bin` only the front camera is lost: starting it gives an
+error, before the sensor gets power, and the next start looks for the file again.
+In `dmesg`: `no s5k2x5.bin, the sensor can't stream: -2`, or `s5k2x5.bin is not
+valid, ...`. Seen on the phone with an empty file (p1263, 2027-01-01): the camera app shows
+a black preview and no message. A file with wrong contents was only tried on the PC.
+
+A partition that can't be mounted is skipped by `mount_all --early`, with a line
+of its own; that never asks for recovery or a wipe. The partitions stay mounted,
+so the files are there after a modem restart and a suspend. The sideload package
+refuses a phone whose `modem`, `bluetooth` or `dsp` is not the tested version
+(`PACKAGING.md` 8.6).
+
+### Sources
+
+Kernel 7.4 (`drivers/base/firmware_loader/main.c`, `fs/kernel_read_file.c`, the
+drivers), `system/fs/fs_mgr`, `device/motorola/amogus/rootdir/fstab.qcom`,
+`device/qcom/sepolicy-legacy-um`. Web:
+[kernel: firmware search paths](https://docs.kernel.org/driver-api/firmware/fw_search_path.html),
+[postmarketOS: msm-firmware-loader](https://gitlab.com/postmarketOS/pmaports/-/merge_requests/2431)
+(the same idea: mount the phone's partitions read only and link to them),
+[IPA: no ramdisk support for its firmware](https://lore.kernel.org/netdev/20210926065529.25956-1-shawn.guo@linaro.org/),
+[ath10k: WCN3990 and board.bin](https://lore.kernel.org/ath10k/20240130-wcn3990-board-fw-v1-0-738f7c19a8c8@linaro.org/)
+(older kernels ignored `board.bin` on this chip; 7.4 has the sizes and takes it).
+Nothing was found about Android on a mainline kernel doing this.
 
 ## Extracting it: `mainline/firmware/extract.sh`
 
@@ -75,12 +247,13 @@ units.
 
 | File(s) | Use (ticket) | Source | Licence / redistribution | Variants |
 |---|---|---|---|---|
-| `qcom/sm6125/motorola/doha/focaltech-ft8719-a0-0000-doha.bin` | touch, FocalTech (TOUCH.md, #13) | V | Motorola proprietary, no | Tianma panel units only; both touch files are staged for every unit |
-| `.../ds_Himax_firmware.bin` | touch, Himax (TOUCH.md) | V | Motorola proprietary, no | Himax panel units only |
+| `focaltech-ft8719-a0-0000-doha.bin` | touch, FocalTech (TOUCH.md, #13) | V | Motorola proprietary, no | Tianma panel units only; both touch files are staged for every unit |
+| `ds_Himax_firmware.bin` | touch, Himax (TOUCH.md) | V | Motorola proprietary, no | Himax panel units only |
 | `aw8695_haptic_doha.bin` | haptics (#234) | V | Awinic/Motorola proprietary, no | none known |
 | `cs35l41-dsp1-prot.wmfw` (32876 B, sha256 `d9e3deee...013446`) | amp DSP firmware, stock name. Loader asks for it as `cirrus/cs35l41-dsp1-spk-prot-doha-{spk,rcv}.wmfw`, then `...-doha.wmfw`, then `cirrus/cs35l41-dsp1-spk-prot.wmfw`, then `cs35l41-dsp1-spk-prot.wmfw` (#155, #366; wm_adsp naming, checked 2026-12-22 in rebase-74-all). The product installs none of them (no cs35l41 line in device.mk); `doha_spk_prot.sh` expects `/vendor/firmware/cirrus/cs35l41-dsp1-spk-prot-doha{,-spk,-rcv}.wmfw` | V | Cirrus Logic tuning for this phone, no. linux-firmware has `cirrus/cs35l41-dsp1-spk-prot-*` for other laptops, not doha's | none known |
 | `cs35l41-dsp1-spk-prot.bin` (4260 B, `cef453bb...1d09a`), `cs35l41-dsp1-rcv-prot.bin` (4260 B, `a45986f8...6acd6`) | tuning, to be installed as `cirrus/cs35l41-dsp1-spk-prot-doha-{spk,rcv}.bin` (not the stock names: a suffixed wmfw takes only the suffixed bin). Not installed by the product yet | V | same, no | none known |
 | `cs35l41-dsp1-diag.wmfw` (31360 B, `71dbf0c1...fee5e3`), `cs35l41-dsp1-{spk,rcv}-cali.bin` (1020 B each, `e4512064...48de`, `905a1cfc...3216`) | diagnostic and calibration firmware; the kernel never requests these names, so nothing loads them | V | same, no | none known |
+| `s5k2x5.bin` (10768 B, sha256 `0b9733c2...65768c`) | front camera, code for the sensor's own processor (#87) | made by `mainline/android/camera/s5k2x5-fw.py` from `/vendor/lib/libmmcamera_mot_s5k2x5sp.so` (V's tree). Android image only: `extract.sh` doesn't make it, as the kernel-only images read the sensor's ID and never stream | Samsung, no | front sensor checked on XT2019-1 only |
 | `cs48l32-dsp1-aox.wmfw` | codec always-on DSP (#155) | V | Cirrus proprietary, no | none known |
 | `qcom/a630_sqe.fw` | A610 GPU command-processor microcode (#180) | V | Qualcomm. linux-firmware 20260319 (`linux-firmware-qualcomm-graphics` copyright, `qcom/*`) carries it under Redistributable-qcom (LICENSE.qcom): binary-only redistribution, only with Qualcomm chipsets, the agreement's `.txt` must travel with it, and the name and marks may not be used. Its sha256 differs from Motorola's; untested on doha. A candidate only | none |
 | `qcom/sm6125/motorola/doha/a610_zap.{mdt,b00-b02}` | GPU zap shader, secure GPU start (#180) | M | Qualcomm/Motorola, signed for this phone, no. linux-firmware has zaps for other SoCs only | none known |
@@ -127,6 +300,13 @@ Nothing is bundled: every firmware file, including the ones that could be
 redistributed, comes out of the phone's own partitions (and the host's
 linux-firmware for the open files) at build time. No firmware is committed
 or published.
+
+Since #1091 the Android image reads the modem, bluetooth and dsp files from the
+phone it runs on, at run time. It still holds Motorola's small files from the vendor
+tree (touch, vibrator, speaker, GPU microcode) and Samsung's code for the front
+camera, so this rule and "never publish
+an image" still apply. Whether such an image may be published is the owner's
+decision and not part of #1091.
 
 ## Open questions (settled)
 

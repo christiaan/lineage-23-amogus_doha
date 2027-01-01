@@ -57,9 +57,10 @@ supply), Marcel Holtmann / Luiz von Dentz (Bluetooth).
   0055). Upstream wants each new driver in its final form, so these are
   squashed before sending.
 - **Firmware.** The touch drivers (0027, 0029) need firmware that must be in
-  linux-firmware; that needs the vendor's permission. Camera sensor tables
-  (0158) come from private clean-room captures and never leave the private
-  repo, so the S5K2X5 driver (0157-0168) is blocked.
+  linux-firmware; that needs the vendor's permission. The same goes for the
+  S5K2X5 driver (0157-0168): the sensor needs Samsung's code from a file. The
+  camera sensors' tables (0158, 0196, 0204) come from clean-room captures; they
+  are public since 2027-01-01 (settings only).
 - **Not our code** (by the `From:` line of each patch; see the Author column).
   0094-0099 are Stephan Gerhold's, 0100-0101 Vincent Knecht's (reworked by
   Gerhold) and 0102 Otto Pflüger's, all via Richard Acayan's tree; 0103-0108
@@ -349,7 +350,7 @@ address (208 of 226 patches already carry his name and address as author, counte
 | 0155 | dt-bindings: i2c: qcom-cci: add SM6125 | Christiaan | DT binding | i2c qcom-cci | yes | SM6125 compatible |
 | 0156 | arm64: dts: qcom: sm6125: add CAMSS and CCI | Christiaan | DT | arm64 qcom DT (sm6125.dtsi) | yes | Needs 153-155 |
 | 0157 | dt-bindings: media: add the Samsung S5K2X5 image sensor | Christiaan | new driver/feature | media i2c (s5k2x5) | after cleanup | Sensor driver. Blocked by 158: see that line |
-| 0158 | media: i2c: s5k2x5: add the register settings (PRIVATE, do not publish) | Christiaan | hack / not upstreamable | media i2c (s5k2x5) | no | Register tables observed on the I2C bus from the vendor driver (clean-room, private); never publish or send |
+| 0158 | media: i2c: s5k2x5: add the register settings | Christiaan | hack / not upstreamable | media i2c (s5k2x5) | no | Register tables observed on the I2C bus from the vendor driver (clean-room; the recordings stay private). Public since 2027-01-01, not for upstream |
 | 0159 | media: i2c: add a driver for the Samsung S5K2X5 | Christiaan | new driver/feature | media i2c (s5k2x5) | after cleanup | Sensor driver. Blocked by 158: see that line |
 | 0160 | soc: qcom: add a switch for the Moto G8 Plus's camera nodes | Christiaan | hack / not upstreamable | soc/qcom | no | Camera switch specific to this board |
 | 0161 | arm64: dts: qcom: sm6125-motorola-doha: describe the front camera | Christiaan | DT | arm64 qcom DT (doha board) | after cleanup | Board DT; send once, in one series, after the drivers it needs have a maintainer ack |

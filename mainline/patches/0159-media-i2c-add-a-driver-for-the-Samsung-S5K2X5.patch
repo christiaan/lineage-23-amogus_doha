@@ -1,13 +1,13 @@
-From 426516a2cc2ec081b738c0c0ca6af37d49d59b39 Mon Sep 17 00:00:00 2001
+From 0e519f32b551b5ba73af54e67cdced06850c384b Mon Sep 17 00:00:00 2001
 From: Christiaan <christiaan@baartse.nl>
 Date: Thu, 17 Dec 2026 18:24:40 +0000
 Subject: [PATCH 159/161] media: i2c: add a driver for the Samsung S5K2X5
 
-The front camera of the Motorola Moto G8 Plus. One mode, the one that was
-seen to work without vendor code (doha_android#127): 2880x2160 RAW10,
-GRBG, 4 lanes, 30 fps. Exposure, analogue gain and vertical blanking are
-limited to what the stock software used, except that the frame length may
-grow to the register's 16 bits.
+The front camera of the Motorola Moto G8 Plus. One mode, the one that
+was seen to work without the stock camera software (doha_android#127):
+2880x2160 RAW10, GRBG, 4 lanes, 30 fps. Exposure, analogue gain and
+vertical blanking are limited to what the stock software used, except
+that the frame length may grow to the register's 16 bits.
 
 Two values are derived rather than known: the link frequency, from the
 PLL registers, and the test pattern register, which is the one of MIPI
@@ -15,33 +15,46 @@ CCS and of the related S5KJN1.
 
 The structure follows s5kjn1.c by Linaro (GPL-2.0).
 
-The register settings are in s5k2x5-regs.h, which is not published, so
-this driver does not build without it.
+The register settings are in s5k2x5-regs.h; this commit contains none of
+them.
+
+The sensor gives no frame without four blocks of the vendor's code in its
+memory (tried on the phone, 2027-01-01). That code stays out of the
+sources, as s5k5baf.c does it: the driver loads it from a firmware file,
+s5k2x5.bin, in a small format of our own with a length and a checksum.
+It does so at the first stream, because a sensor that doesn't probe would
+keep CAMSS from making its media graph and take the rear camera along.
+Without the file a stream ends with an error before the sensor is
+powered. The writes to the sensor are the same, in the same order, as
+with the code in the table.
 
 Not tested on hardware yet (doha_android#239).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- drivers/media/i2c/Kconfig  |  10 +
+ drivers/media/i2c/Kconfig  |  12 +
  drivers/media/i2c/Makefile |   1 +
- drivers/media/i2c/s5k2x5.c | 643 +++++++++++++++++++++++++++++++++++++
- 3 files changed, 654 insertions(+)
+ drivers/media/i2c/s5k2x5.c | 727 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 740 insertions(+)
  create mode 100644 drivers/media/i2c/s5k2x5.c
 
 diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
-index 11c302525..ec4e291c8 100644
+index 11c302525..ae82b59b9 100644
 --- a/drivers/media/i2c/Kconfig
 +++ b/drivers/media/i2c/Kconfig
-@@ -858,6 +858,16 @@ config VIDEO_S5K6A3
+@@ -858,6 +858,18 @@ config VIDEO_S5K6A3
  	  This is a V4L2 sensor driver for Samsung S5K6A3 raw
  	  camera sensor.
  
 +config VIDEO_S5K2X5
 +	tristate "Samsung S5K2X5 sensor support"
++	select CRC32
 +	select V4L2_CCI_I2C
 +	help
 +	  This is a V4L2 sensor driver for Samsung S5K2X5 24MP raw
 +	  camera sensor. It supports one mode: 2880x2160, 10 bits, binned.
++	  It needs the firmware file s5k2x5.bin.
 +
 +	  To compile this driver as a module, choose M here: the
 +	  module will be called s5k2x5.
@@ -63,10 +76,10 @@ index 59e31af45..9e168c3dd 100644
  obj-$(CONFIG_VIDEO_SAA6588) += saa6588.o
 diff --git a/drivers/media/i2c/s5k2x5.c b/drivers/media/i2c/s5k2x5.c
 new file mode 100644
-index 000000000..a3b6ac588
+index 000000000..b4d79bbc0
 --- /dev/null
 +++ b/drivers/media/i2c/s5k2x5.c
-@@ -0,0 +1,643 @@
+@@ -0,0 +1,727 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Samsung S5K2X5 image sensor
@@ -79,15 +92,22 @@ index 000000000..a3b6ac588
 + * There is no public datasheet. The power sequence, the register settings and
 + * the ranges below were observed on a phone running its stock software; the
 + * registers at 0x0000 to 0x0fff look like those of MIPI CCS.
++ *
++ * The sensor only streams with the vendor's code for its own processor in its
++ * memory. That isn't part of the driver but of a firmware file, which is made
++ * from the phone's stock camera library.
 + */
 +
 +#include <linux/clk.h>
++#include <linux/crc32.h>
 +#include <linux/delay.h>
++#include <linux/firmware.h>
 +#include <linux/gpio/consumer.h>
 +#include <linux/i2c.h>
 +#include <linux/module.h>
 +#include <linux/pm_runtime.h>
 +#include <linux/regulator/consumer.h>
++#include <linux/unaligned.h>
 +#include <linux/units.h>
 +#include <media/v4l2-cci.h>
 +#include <media/v4l2-ctrls.h>
@@ -110,6 +130,23 @@ index 000000000..a3b6ac588
 + * at 30 fps. Agrees with the PLL settings and a measured frame rate.
 + */
 +#define S5K2X5_PIXEL_RATE		(960ULL * HZ_PER_MHZ)
++
++/* Where data for the sensor's memory goes, after its address is set */
++#define S5K2X5_REG_MEM_DATA		CCI_REG16(0x6f12)
++
++#define S5K2X5_FW_NAME			"s5k2x5.bin"
++#define S5K2X5_FW_MAGIC			"S5K2X5FW"
++
++/*
++ * The firmware file: this header, then the code, in the order in which the
++ * table in s5k2x5-regs.h asks for it and with the bytes as they go over the bus.
++ * The format is our own.
++ */
++struct s5k2x5_fw_header {
++	u8 magic[8];
++	__be32 size;		/* of the code */
++	__be32 crc;		/* of the code: CRC-32 as in zlib */
++};
 +
 +#define S5K2X5_REG_CHIP_ID		CCI_REG16(0x0000)
 +#define S5K2X5_CHIP_ID			0x2185
@@ -163,6 +200,9 @@ index 000000000..a3b6ac588
 +	struct gpio_desc *reset_gpio;
 +	struct regulator_bulk_data supplies[ARRAY_SIZE(s5k2x5_supply_names)];
 +
++	/* Kept from the first stream on */
++	const struct firmware *fw;
++
 +	struct v4l2_subdev sd;
 +	struct media_pad pad;
 +
@@ -170,13 +210,64 @@ index 000000000..a3b6ac588
 +	struct v4l2_ctrl *exposure;
 +};
 +
++/*
++ * At the first stream and not in probe: the file may not be there yet when the
++ * driver loads, and a sensor that doesn't probe would keep the other cameras on
++ * the same receiver from working. A file that is missing is looked for again at
++ * the next stream. The caller holds the state lock.
++ */
++static int s5k2x5_load_firmware(struct s5k2x5 *s5k2x5)
++{
++	const struct s5k2x5_fw_header *header;
++	const struct firmware *fw;
++	int ret;
++
++	if (s5k2x5->fw)
++		return 0;
++
++	ret = request_firmware(&fw, S5K2X5_FW_NAME, s5k2x5->dev);
++	if (ret) {
++		dev_err(s5k2x5->dev, "no %s, the sensor can't stream: %d\n",
++			S5K2X5_FW_NAME, ret);
++		return ret;
++	}
++
++	header = (const struct s5k2x5_fw_header *)fw->data;
++	if (fw->size != sizeof(*header) + S5K2X5_FW_CODE_SIZE ||
++	    memcmp(header->magic, S5K2X5_FW_MAGIC, sizeof(header->magic)) ||
++	    be32_to_cpu(header->size) != S5K2X5_FW_CODE_SIZE ||
++	    be32_to_cpu(header->crc) !=
++	    (crc32_le(~0, fw->data + sizeof(*header), S5K2X5_FW_CODE_SIZE) ^ ~0)) {
++		dev_err(s5k2x5->dev, "%s is not valid, the sensor can't stream\n",
++			S5K2X5_FW_NAME);
++		release_firmware(fw);
++		return -EINVAL;
++	}
++
++	s5k2x5->fw = fw;
++
++	return 0;
++}
++
 +static int s5k2x5_write_regs(struct s5k2x5 *s5k2x5,
 +			     const struct s5k2x5_reg *regs, unsigned int num)
 +{
-+	unsigned int i;
++	const u8 *code = s5k2x5->fw->data + sizeof(struct s5k2x5_fw_header);
++	unsigned int i, j;
 +	int ret;
 +
 +	for (i = 0; i < num; i++) {
++		if (regs[i].addr == S5K2X5_FW_CODE) {
++			for (j = 0; j < regs[i].val; j += 2, code += 2) {
++				ret = cci_write(s5k2x5->regmap,
++						S5K2X5_REG_MEM_DATA,
++						get_unaligned_be16(code), NULL);
++				if (ret)
++					return ret;
++			}
++			continue;
++		}
++
 +		if (regs[i].addr == S5K2X5_DELAY_MS) {
 +			fsleep(regs[i].val * USEC_PER_MSEC);
 +			continue;
@@ -313,6 +404,10 @@ index 000000000..a3b6ac588
 +{
 +	struct s5k2x5 *s5k2x5 = to_s5k2x5(sd);
 +	int ret;
++
++	ret = s5k2x5_load_firmware(s5k2x5);
++	if (ret)
++		return ret;
 +
 +	ret = pm_runtime_resume_and_get(s5k2x5->dev);
 +	if (ret)
@@ -677,6 +772,7 @@ index 000000000..a3b6ac588
 +	v4l2_subdev_cleanup(sd);
 +	media_entity_cleanup(&sd->entity);
 +	v4l2_ctrl_handler_free(sd->ctrl_handler);
++	release_firmware(s5k2x5->fw);
 +
 +	pm_runtime_dont_use_autosuspend(s5k2x5->dev);
 +	pm_runtime_disable(s5k2x5->dev);
@@ -708,6 +804,7 @@ index 000000000..a3b6ac588
 +module_i2c_driver(s5k2x5_i2c_driver);
 +
 +MODULE_AUTHOR("Christiaan <christiaan@baartse.nl>");
++MODULE_FIRMWARE(S5K2X5_FW_NAME);
 +MODULE_DESCRIPTION("Samsung S5K2X5 image sensor driver");
 +MODULE_LICENSE("GPL");
 -- 

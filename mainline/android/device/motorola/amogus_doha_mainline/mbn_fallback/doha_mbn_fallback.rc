@@ -1,0 +1,15 @@
+# doha_android#240: when the modem picks the generic EMEA_APAC_SUPER MBN
+# (IMS off) for a SIM in its table, select an MBN with IMS on. Android
+# sets gsm.sim.operator.numeric once it has read the SIM (after the PIN),
+# and again after a SIM swap or a modem restart, so the radio service is
+# attached to the modem by then. Does nothing when there's nothing to fix, and
+# switches at most once per boot (vendor.doha.mbn_fallback says to what).
+# Off: setprop persist.vendor.doha.mbn_fallback 0
+service vendor.mbn_fallback /vendor/bin/doha_mbn_fallback
+    user radio
+    group radio
+    oneshot
+    disabled
+
+on property:gsm.sim.operator.numeric=* && property:persist.vendor.doha.mbn_fallback=1
+    start vendor.mbn_fallback

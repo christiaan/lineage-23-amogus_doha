@@ -10,10 +10,12 @@ ticket #234 (private tracker).
 |---|---|---|
 | Driver probes, registers `aw8695-haptics` with force feedback, loads `aw8695_haptic_doha.bin` | Works | SM6125-STATUS.md "Haptics: AW8695 (#234)"; status table row "Haptics" |
 | Chip runs its RAM sequence for the requested time, no fault latched (protection off, play order as downstream; patches 0081-0082) | Registers checked: PWMPRC `20`, PRLVL `3f`, SYSINT `0x01` (DONE only), GLB_STATE `07` during the play | #234 comment 10294 (run 2), image `h234p-adbkey`, logs `~/doha/mainline/logs/h234-diag-run2/` |
-| Motor really moves | Yes, by microphone: 205 Hz component from 0.1 to 6.4 (about 35 dB) for exactly the 3 s played | #234 comment 10358, `~/doha/mainline/logs/m224-run5/vib-analysis.txt` |
+| Motor moves, felt by a person | **Yes, on a phone with a working motor** (borrowed Himax phone, test image from RAM, 2026-12-28): 1 s plays without boost and 0.3 s plays with boost were both felt, the short ones as stronger. That drives the kernel's force feedback device directly, without Android | #234 comments 23161, 23162, `~/doha/mainline/logs/himax-234a-1228-run2/` |
+| Test unit `<test-unit>` | **Its motor is broken or disconnected**: resistance 76 ohm or more, against 22 ohm on the Himax phone. Nothing can be felt on it, whatever the software does. See "Motor resistance" | #234 comments 23155, 23156 |
+| Clicks as the vendor plays them (boost), `setAmplitude(-1)` | Patch 0283 and qcom-open-daemons branch `vib-click-234`: the kernel half **ran on the Himax phone and is felt, but not as stronger** than 40 ms of the old loop (2026-12-28). The HAL half is only checked on the host | "Felt test of patch 0283" below |
 | AIDL vibrator HAL (`vibrator-hal-open`) | Runs; uses `/dev/input/event2`; synced effect finished (317 ms, rc 0); oneshot 300 ms ok on p1215a. It only logs its startup line | #227 comment 10184 (image `combo-1214b-adbkey`, run `combo-run4`), `SM6125-STATUS.md` Haptics row (oneshot, p1215a) |
 | Vibration while SELinux enforcing | Passed ("vibration") | ANDROID-USERSPACE.md "Phone runs of p1221a" |
-| Felt by a person | Not yet; #234 stays open until the owner feels it | `SM6125-STATUS.md` Haptics row, #234 comments 10303 and 10310 |
+| Vibration through Android on a phone with a working motor | Not tested. #234 stays open for this and for the strength of the clicks | #234 comment 23161 |
 | Other hardware variants | Untested (the haptics part is the same on all known ones, unverified) | SM6125-STATUS.md "Haptics: AW8695 (#234)" |
 
 ## Where to read more
@@ -24,8 +26,47 @@ ticket #234 (private tracker).
 
 ## Test scripts
 
-- `mainline/android/h234-diag.sh [serial] [ff|hal] [ms]` (adb root; probe check, register dumps and an `h234-ff` force-feedback play, at most 1000 ms; refuses the daily-use phone). Replaces the old `tools/h234-test.sh`.
-- By hand: `cmd vibrator_manager synced -f oneshot 1500` (suggested in #234 comment 10294).
+- `mainline/android/h234-diag.sh [serial] [ff|hal] [ms]` (adb root; motor
+  resistance, probe check, register dumps and an `h234-ff` force-feedback
+  play, at most 1000 ms). Exit code 4 means that it measured no working
+  motor. Drives the test unit only (since 2026-12-28; before that it
+  refused nothing). Replaces the old `tools/h234-test.sh`.
+- `h234-diag.sh [serial] resist`: only the motor resistance, no play.
+- `H234_WRITE_OK=aw8695-ram h234-diag.sh [serial] ramdump [bytes|all]`: reads
+  the waveform RAM back and compares it with the firmware file. Until
+  2026-12-28 it stopped with `mode too long` before writing anything:
+  toybox `i2cset` wants the mode (`b`) as its last argument. The fixed
+  version hasn't been run on a phone.
+- By hand: `cmd vibrator_manager synced -f oneshot -a 1000 255` (at most 1 s).
+
+## Motor resistance: check this first (2026-12-28)
+
+`h234-diag.sh [serial] resist`, also the first step of `ff` and `hal`. It
+follows the vendor driver's `lra_resistance` attribute: the chip measures
+the motor's resistance (RLDET 0x60, 298 mOhm per step) without playing. The
+four registers it changes (0x04, 0x36, 0x5e, 0x5f) are put back and read
+back.
+
+| Phone | RLDET | Resistance |
+|---|---|---|
+| Himax phone (motor works), before and after 18 plays | 73 to 76 | 21.8 to 22.6 ohm |
+| Test unit `<test-unit>`, five readings | 255 | 76 ohm or more (top of the scale) |
+
+The regular 4.14 build points the same way: it measures the motor's
+resonance at boot and gets `f0=0` in every log of the test unit that has
+the reading (since 2026-11-12), against 2009 to 2058 (0.1 Hz) on other
+phones.
+
+What this changes:
+- The failed felt tests of 2026-12-14, 12-22 and 12-28 were all on the test
+  unit, so they say nothing about the driver or about patch 0223.
+- "Motor really moves: yes, by microphone" (comment 10358) is
+  **withdrawn**. That recording was made on the test unit too, so its
+  205 Hz was most likely electrical pickup of the drive signal. A
+  recording only counts if it is far louder than that one (6.4; regular
+  builds gave 58 to 93, #234 comment 23154).
+- On the test unit, look at registers and logs only. Feeling a vibration
+  needs another phone, or a repair of this one's motor or its contacts.
 
 ## Play start order vs the vendor driver (desk review, backlog 227, 2026-12-22)
 
@@ -63,11 +104,12 @@ Differences, most likely first:
    gain 0x27).
 3. Short clicks: downstream plays waveform 1 (click with brake) once with
    the boost; we loop waveform 2 and cut it off. Weaker clicks, not
-   silence. Not in the patch (ff-memless gives no length to choose by).
+   silence. Not in 0223 (ff-memless gives no length to choose by); done in
+   0283, see "Key and long press vibration".
 4. GO held >= 2 ms before stop. Only matters for very short plays.
 
-Candidate patch `mainline/patches/0223-Input-aw8695-play-the-looped-waveform-as-the-vendor-.patch`
-(not built): 1, 2 and 4. Module parameter `aw8695.boost` (default 0,
+Patch `mainline/patches/0223-Input-aw8695-play-the-looped-waveform-as-the-vendor-.patch`
+(in the images since p1223d): 1, 2 and 4. Module parameter `aw8695.boost` (default 0,
 writable at `/sys/module/aw8695/parameters/boost`) switches back to the
 0082 start for an A/B test in one image; it is a test aid, drop it before
 upstreaming.
@@ -90,13 +132,12 @@ Risks of 0223:
 - Untested on other hardware variants (all known doha units carry the
   same AW8695, unverified).
 
-Phone test (owner holding the phone, every play <= 1 s): `h234-diag.sh ff 800`
-FF plays of 800 ms at magnitude 65535 with `boost` 0, then 1; read
-`dmesg` for the `vbat ... gain` debug line (needs dynamic debug on
-`aw8695.c`) or DATDBG 0x39 during the play (expect 0x80..0xb3 at full
-magnitude with `boost=0`) and SYSCTRL 0x04 (expect 0x40 with `boost=0`,
-0x42 with `boost=1`). Ask the owner which one he felt. If neither: read
-the RAM back (research note fix 4), then the f0 calibration (fix 5).
+Felt test (2026-12-28, Himax phone): both `boost=0` (1 s, gain about
+0x79) and `boost=1` (0.3 s, gain 0x80) are felt, the second as stronger.
+That is one person's impression and the lengths differed too. The f0
+calibration (`aw8695_haptic_f0_calibration`, trim register 0x5b) isn't
+needed to explain anything any more; it stays a possible improvement, as
+phones differ (2009 to 2058).
 
 ## Key and long press vibration against the regular build (2026-12-26, desk)
 
@@ -110,21 +151,74 @@ patterns, and its kernel (`aw8695_vibrate`) answers every request under
 `aw8695_haptic_doha.bin` is 646 samples, 27 ms at 24 kHz; waveform 2 (the
 looped one) is 234 samples with a lower peak (79 against 103).
 
-| Effect | Regular: pattern (motor) | Mainline, qcom-open-daemons `3cd3851` |
+Mainline does the same since patch 0283 and qcom-open-daemons branch
+`vib-click-234` (2026-12-28; the kernel half ran on the Himax phone, the HAL
+half is only checked on the host):
+
+| Effect | Regular: pattern (motor) | Mainline: request (motor) |
 |---|---|---|
-| Click: key, keyboard | 40 or 60 ms (27 ms click) | 27 ms |
-| Heavy click: long press | 40 ms (27 ms click) | 27 ms |
+| Click: key, keyboard | 40 or 60 ms (27 ms click) | 40 ms (27 ms click) |
+| Heavy click: long press | 40 ms (27 ms click) | 40 ms (27 ms click) |
 | Tick | 10 ms | unsupported: the same 10 ms pattern |
-| Double click | 30, pause 100, 30 ms (two clicks) | 27 ms twice, 130 ms apart |
+| Double click | 30, pause 100, 30 ms (two clicks) | 40 ms twice, 130 ms apart (two clicks) |
 | Release of a key | nothing (no fallback) | nothing |
 
-The mainline HAL plays click and heavy click at full scale whatever the
-strength, as the regular build has only one. Not matched: the click's boost
-and brake (FF_RUMBLE can't select waveform 1; ours loops waveform 2 from
-VBAT since patch 0223), so mainline is likely weaker. Not felt yet; by hand:
-`cmd vibrator_manager synced -f prebaked 0` (click), `5` (heavy click).
-If too weak, the next step is a kernel change that plays waveform 1 with
-boost for a short request.
+- **Kernel, patch 0283.** ff-memless passes the driver only a magnitude, so
+  the driver now does its own force feedback and sees the length. Below
+  100 ms: waveform 1 once, boost on after going active, 3 ms, GO, gain at
+  most 0x80. From 100 ms, or without a length: waveform 2 looped from the
+  battery, as before. A play keeps its kind when Android changes the
+  amplitude halfway (it re-sends the effect with the time left). A click
+  isn't started again for that, only its gain register is written;
+  whether the chip takes that in the middle of a play is unverified.
+- **HAL, click length.** 40 ms instead of 27: Android calls `off()` as soon
+  as the callback comes, so 27 ms would cut off the click's end, where the
+  brake is. **40 ms may still be too short**: the click was assumed to
+  start about 5 ms after the request, but on the Himax phone it hadn't
+  started after 10 ms (see the felt test below). Measure it through
+  Android before changing the value.
+- **HAL, `setAmplitude(-1)`.** Android sends -1 ("default amplitude") for the
+  10 ms tick pattern. The HAL refused it, so a tick played at whatever
+  amplitude was set last. It now sets full amplitude, but still answers
+  ILLEGAL_ARGUMENT: the VTS requires that for -1 and Android only logs it.
+- The HAL plays click and heavy click at full scale whatever the strength,
+  as the regular build has only one.
+
+The images get this once the HAL branch is merged and the
+`qcom-open-daemons` pin in `mainline/userspace/pins.txt` is raised. The two
+halves work apart as well: the new kernel with the old HAL plays the click
+but cuts its end, the new HAL on an older kernel plays 40 ms of the loop.
+
+Check on a phone:
+- Registers (the test unit will do): `h234-diag.sh ff 40`, expect during
+  the play SYSCTRL 0x04 = 0x42, WAVSEQ1 0x07 = 0x01, gain 0x39 = 0x80. The
+  first sample can come too late for GO: the click lasts 27 ms.
+- Feel, on a phone with a working motor, next to the regular build:
+  `cmd vibrator_manager synced -f prebaked 0` (click), `5` (heavy click).
+
+### Felt test of patch 0283 (2026-12-28, Himax phone)
+
+Image `himax-234b.img`, run from RAM, so the kernel's force feedback device
+without Android. Three rounds of A: 2 pulses of 40 ms of the old loop (no
+boost), B: 4 new clicks (40 ms requests), C: a 1 s play. The owner held the
+phone, **felt them, and judged all to be of the same intensity.** Log:
+`~/doha/mainline/logs/himax-234b-1228-1226/acm.txt`.
+
+- **Click:** WAVSEQ1 0x01, no loop, gain 0x80 in the click plays. SYSCTRL 0x42
+  (boost on) was caught in one of 12 clicks. The other samples came before
+  the boost was switched on, so they say nothing about it.
+- **Start:** GO was still 0 in all 12 samples, taken from 10 ms after the
+  request. The state machine was back at 0 after 59 to 90 ms. The test's own
+  register reads share the bus with the driver and slow it down, so the real
+  times may be shorter.
+- **Long play:** WAVSEQ1 0x02, looped, bypass, gain 0x79, as before the patch.
+  It stopped by itself after 1016 to 1032 ms of the 1000 ms asked,
+  with an amplitude change (a second upload) after 100 ms.
+- **Motor:** 22.4 to 22.6 ohm before, 22.4 to 23.5 ohm after.
+
+So the boost makes no difference a person noticed here. A real old click was
+shorter than A (the old HAL asked for 27 ms), and that comparison hasn't been
+made. Patch 0283 still matches what the regular build does.
 
 ## VTS check of the vibrator HAL (desk review, no phone, 2026-12-22)
 
@@ -144,15 +238,15 @@ effects) skip, or expect UNSUPPORTED_OPERATION. The test's `TearDown` calls
 | `OnThenOffBeforeTimeout`: `on(2000)`, `off()` both OK | `on` uploads and plays the FF effect, `off` stops it | pass |
 | `OnWithCallback` (cap set): `onComplete` within 250 ms + 1 s, elapsed >= 250 ms | timer thread started after the play, fires at t0 + 250 ms (host test `callback_fires_after_the_timeout`) | pass |
 | `OnCallbackNotSupported` | cap is set, test does nothing | pass (skipped) |
-| `ValidateEffect`: supported effects return OK and length > 0, others UNSUPPORTED, for LIGHT, MEDIUM, STRONG | CLICK 27, HEAVY_CLICK 27, DOUBLE_CLICK 157 ms; TICK and every other `Effect` value is UNSUPPORTED_OPERATION (since `3cd3851`) | pass |
-| `ValidateEffectWithCallback`: callback within length + 1 s, elapsed >= length | DOUBLE_CLICK callback at t0 + 157 ms, the others at their length | pass |
+| `ValidateEffect`: supported effects return OK and length > 0, others UNSUPPORTED, for LIGHT, MEDIUM, STRONG | CLICK 40, HEAVY_CLICK 40, DOUBLE_CLICK 170 ms (27, 27, 157 before `vib-click-234`); TICK and every other `Effect` value is UNSUPPORTED_OPERATION (since `3cd3851`) | pass |
+| `ValidateEffectWithCallback`: callback within length + 1 s, elapsed >= length | DOUBLE_CLICK callback at t0 + 170 ms, the others at their length | pass |
 | `ValidateEffectWithCallbackNotSupported` | cap set, skipped | pass (skipped) |
 | `InvalidEffectsUnsupported`, part 1: out-of-range effect value | `effect()` returns None, UNSUPPORTED_OPERATION | pass |
 | `InvalidEffectsUnsupported`, part 2: valid effect, out-of-range strength must be UNSUPPORTED_OPERATION (or unknown transaction) | answered ILLEGAL_ARGUMENT | **fail**, fixed |
 | `PerformVendorEffect*` (supported, stability, empty data, invalid scale) | no cap, skipped | pass (skipped) |
 | `PerformVendorEffectUnsupported`: UNSUPPORTED_OPERATION for each strength | `performVendorEffect` is unsupported | pass |
 | `ChangeVibrationAmplitude`: `setAmplitude(0.1, 0.5, 1.0)` while `on(2000)` OK | maps to FF magnitude, re-uploads with the time left | pass |
-| `AmplitudeOutsideRangeFails`: -1, 0, 1.1 must be ILLEGAL_ARGUMENT | `!(a > 0 && a <= 1)` gives InvalidArgument (also NaN) | pass |
+| `AmplitudeOutsideRangeFails`: -1, 0, 1.1 must be ILLEGAL_ARGUMENT | `!(a > 0 && a <= 1)` gives InvalidArgument (also NaN). -1 also sets full amplitude, but still returns the error | pass |
 | `AmplitudeReturnsUnsupportedMatchingCapabilities` | cap set, skipped | pass (skipped) |
 | `ChangeVibrationExternalControl`, `ExternalAmplitudeControl` | no cap, skipped (the `else` branch needs no EXTERNAL_AMPLITUDE_CONTROL: not reported) | pass |
 | `ExternalControlUnsupportedMatchingCapabilities`: `setExternalControl(true)` UNSUPPORTED | UNSUPPORTED_OPERATION | pass |
@@ -185,9 +279,8 @@ the `getInterfaceVersion` the build reports (the code says 4).
 3. After the owner merges `vib-vts-234`, bump the `qcom-open-daemons` pin in
    `mainline/userspace/pins.txt` (not done here: the pin carries other
    branches' work).
-4. Run the real `VtsHalVibratorTargetTest` on the phone once vibration is
-   felt (it plays real vibrations up to 2 s, so only with the owner at
-   the phone). Not run yet. The wrapper is below.
+4. Run the real `VtsHalVibratorTargetTest` on the phone (it plays
+   vibrations up to 2 s; its checks don't need a working motor). Not run yet. The wrapper is below.
 
 ### What the table proves, what it does not (2026-12-24)
 
@@ -210,7 +303,7 @@ walk-through, so it does not prove any of these:
 - `OnThenOffBeforeTimeout` does `on(2000)`, `sleep(1)`, `off()` (the table
   row omits the sleep): 1 s of vibration. `ChangeVibrationAmplitude`
   vibrates 2 s (`sleep(1)` twice). The effect tests play every
-  supported effect at three strengths (27, 27, 157 ms each), about 0.35 s
+  supported effect at three strengths (40, 40, 170 ms each), about 0.75 s
   per test, and `OnWithCallback` 250 ms.
 - The kernel and SELinux side: whether the HAL domain can reach the FF device at play time is not something this table tests (it only reads the HAL code).
 
@@ -231,10 +324,9 @@ failed test named) or INCONCLUSIVE ("Running 0 tests", see above).
 `run-host-tests.sh` as `vib-vts-check`). Test unit only (`doha_guard`).
 
 Owner rule: vibration is felt, so a run needs the owner's GO and each
-vibration must be 1 s or less. The wrapper enforces it twice: it refuses
-without the owner's one-shot token file (`~/doha/mainline/vib-go-token`,
-today's date, like `ssr-go-token`; never create it yourself), and its
-default filter is `-*ChangeVibrationAmplitude*:*OnThenOffBeforeTimeout*`,
+vibration must be 1 s or less. A go in the chat is enough (the token file
+was dropped 2026-12-27 at the owner's request). The wrapper enforces the
+length: its default filter is `-*ChangeVibrationAmplitude*:*OnThenOffBeforeTimeout*`,
 which leaves out the 2 s and the 1 s-plus tests. The full suite
 (`VIB_FILTER='*'`) goes over that cap and needs the owner's separate OK.
 These tests are NOT scheduled: the run waits for a session with the owner
@@ -243,6 +335,9 @@ at the phone (backlog item for #234).
 ## Register values that look odd but are normal (#234, p1223b read-only diag)
 
 From `aw8695.c` (branch p1223b) and #234 comment 14077:
+
+Since patch 0283 a play below 100 ms differs from the values below: during
+it SYSCTRL is 0x42, WAVSEQ1 0x01 and the gain at most 0x80, and SYSCTRL is 0x43 afterwards.
 
 - **SYSCTRL 0x04 = 0x43 at idle**: b6 (WAVDAT_MODE, not touched by the
   driver) and b1 (BST_MODE = boost) are chip reset defaults, b0 is

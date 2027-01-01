@@ -13,7 +13,7 @@ has 16-bit register addresses (0x4000, 0x8020, ...) and 32-bit big-endian
 values. So this is a standalone driver.
 
 It does what downstream sx933x_sar.c does at probe and nothing more:
-read the INFO register (0x42d8, expect 0x3113), soft reset (0xde to
+read the INFO register (0x42d8), soft reset (0xde to
 0x4240), CLKGEN = 8, write the board's register table, command PHEN then
 COMPEN. The table is 83 register/value pairs and is board specific
 (electrode tuning), so it stays in the device tree as semtech,reg-init,
@@ -21,6 +21,20 @@ copied unchanged from downstream trinket-doha-sensor-overlay.dtsi.
 Channels are the DIFF and USEFUL values of phases 0-4 as raw readings
 (value >> 10, as downstream). The IRQ handler only reads IRQSRC to
 release NIRQ. No events, no calibration controls yet.
+
+Two things downstream gets away with and this driver must not (#226,
+image p1231a, where probe failed with "error -ENXIO: can't read the
+chip id"): the part NACKs for a while after VDD comes up, and its INFO
+value isn't the one downstream checks for. Downstream's boot log on both
+of our units (logs smoke-v1.2.1, smb5-91) shows its first write, 0.2 ms
+after enabling cap_vdd, failing with a NACK on every boot; its reset
+loop retries after 10 ms and that succeeds. It then reads INFO = 0x3114,
+not its SX933X_WHOAMI_VALUE 0x3113, flags an ID error and carries on.
+So this driver waits 10 ms after the regulator enable and retries the
+INFO read while it NACKs (up to ten times), and accepts any 0x31xx INFO
+value (the low byte looks like a revision). After requesting the IRQ it
+reads IRQSRC once, because COMPEN already pulled NIRQ low and a
+falling-edge line would otherwise never fire.
 
 The compatible is semtech,sx9331: downstream says "sx933x", and the
 five phases it reads match the SX9331 (5 channels; the SX9330 has 4).
@@ -37,15 +51,16 @@ regmap, https://github.com/omnipha/linux-samsung-s10-exynos9820/pull/254
 https://www.mouser.com/pdfDocs/SX9330_Final_DS_Rev8_0810211.pdf.
 
 Not built (no flex/bison or arm64 cross compiler on the host); the doha
-DTB was compiled with cpp and dtc and the node is in it. Not tested on
-the phone.
+DTB was compiled with cpp and dtc and the node is in it. The first version
+ran on p1231a (bus, address and supply confirmed by the downstream log);
+this one is not tested on the phone.
 ---
  .../iio/proximity/semtech,sx9331.yaml         |  75 +++++
- .../boot/dts/qcom/sm6125-motorola-doha.dts    | 107 +++++++
+ .../boot/dts/qcom/sm6125-motorola-doha.dts    | 107 ++++++
  drivers/iio/proximity/Kconfig                 |  12 +
  drivers/iio/proximity/Makefile                |   1 +
- drivers/iio/proximity/sx933x.c                | 274 ++++++++++++++++++
- 5 files changed, 469 insertions(+)
+ drivers/iio/proximity/sx933x.c                | 314 ++++++++++++++++++
+ 5 files changed, 509 insertions(+)
  create mode 100644 Documentation/devicetree/bindings/iio/proximity/semtech,sx9331.yaml
  create mode 100644 drivers/iio/proximity/sx933x.c
 
@@ -292,10 +307,10 @@ index 4352833dd..e02d4573e 100644
  obj-$(CONFIG_VCNL3020)		+= vcnl3020.o
 diff --git a/drivers/iio/proximity/sx933x.c b/drivers/iio/proximity/sx933x.c
 new file mode 100644
-index 000000000..5c4702e86
+index 000000000..e2883d279
 --- /dev/null
 +++ b/drivers/iio/proximity/sx933x.c
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,314 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Semtech SX933x (SX9331) capacitive SAR proximity sensor, read-only.
@@ -335,7 +350,14 @@ index 000000000..5c4702e86
 +#define SX933X_REG_DIFFPH(n)		(0x818c + 4 * (n))
 +#define SX933X_REG_MAX			0x81a4
 +
-+#define SX933X_INFO_ID			0x00003113
++/*
++ * INFO register. Downstream expects 0x3113, but both doha units we have
++ * read 0x3114 on every boot (downstream logs "idcode = 0x3114, failcode =
++ * 0x1" and carries on). The low byte looks like a revision; accept any
++ * value in the 0x31xx family and log it.
++ */
++#define SX933X_INFO_FAMILY_MASK		0xffffff00
++#define SX933X_INFO_FAMILY		0x00003100
 +#define SX933X_RESET_VALUE		0x000000de
 +#define SX933X_CLKGEN_DEFAULT		0x00000008
 +#define SX933X_CMD_COMPEN		0x0000000e
@@ -347,6 +369,13 @@ index 000000000..5c4702e86
 +#define SX933X_DATA_SHIFT		10
 +
 +#define SX933X_RESET_DELAY_MS		100
++/*
++ * After VDD comes up the part NACKs for a while: downstream's first write,
++ * 0.2 ms after the regulator enable, fails with a NACK on every boot and
++ * its retry 10 ms later succeeds. Wait, then retry the first access.
++ */
++#define SX933X_POWERUP_DELAY_MS		10
++#define SX933X_POWERUP_RETRIES		10
 +
 +struct sx933x_data {
 +	struct regmap *regmap;
@@ -466,6 +495,22 @@ index 000000000..5c4702e86
 +	return ret;
 +}
 +
++/* The first access after power-up, retried while the part still NACKs. */
++static int sx933x_read_info(struct sx933x_data *data, unsigned int *id)
++{
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < SX933X_POWERUP_RETRIES; i++) {
++		msleep(SX933X_POWERUP_DELAY_MS);
++		ret = regmap_read(data->regmap, SX933X_REG_INFO, id);
++		if (ret != -ENXIO)
++			break;
++	}
++
++	return ret;
++}
++
 +static int sx933x_init(struct sx933x_data *data)
 +{
 +	int ret;
@@ -498,7 +543,7 @@ index 000000000..5c4702e86
 +	struct device *dev = &client->dev;
 +	struct sx933x_data *data;
 +	struct iio_dev *indio_dev;
-+	unsigned int id;
++	unsigned int id, src;
 +	int ret;
 +
 +	indio_dev = devm_iio_device_alloc(dev, sizeof(*data));
@@ -517,12 +562,13 @@ index 000000000..5c4702e86
 +	if (ret)
 +		return dev_err_probe(dev, ret, "can't enable vdd\n");
 +
-+	ret = regmap_read(data->regmap, SX933X_REG_INFO, &id);
++	ret = sx933x_read_info(data, &id);
 +	if (ret)
 +		return dev_err_probe(dev, ret, "can't read the chip id\n");
-+	if (id != SX933X_INFO_ID)
++	if ((id & SX933X_INFO_FAMILY_MASK) != SX933X_INFO_FAMILY)
 +		return dev_err_probe(dev, -ENODEV,
 +				     "unexpected chip id 0x%08x\n", id);
++	dev_dbg(dev, "chip id 0x%08x\n", id);
 +
 +	ret = sx933x_init(data);
 +	if (ret)
@@ -535,6 +581,15 @@ index 000000000..5c4702e86
 +						"sx933x", data);
 +		if (ret)
 +			return dev_err_probe(dev, ret, "can't get irq\n");
++
++		/*
++		 * COMPEN raised an interrupt before the handler existed, so
++		 * NIRQ may already be low and no falling edge would follow.
++		 * Read IRQSRC once to release it, as downstream does.
++		 */
++		ret = regmap_read(data->regmap, SX933X_REG_IRQSRC, &src);
++		if (ret)
++			return dev_err_probe(dev, ret, "can't read IRQSRC\n");
 +	}
 +
 +	indio_dev->name = "sx933x";
@@ -570,3 +625,6 @@ index 000000000..5c4702e86
 +
 +MODULE_DESCRIPTION("Semtech SX933x SAR proximity sensor");
 +MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

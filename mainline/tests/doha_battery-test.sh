@@ -10,12 +10,12 @@ export DOHA_BAT_FILE=$T/data/level DOHA_BAT_SYSFS=$T/cc_saved \
 pass=0; fail=0
 ok() { pass=$((pass + 1)); }
 bad() { fail=$((fail + 1)); echo "FAIL: $*"; }
-reset() { rm -rf "$T/data" "$T/cc_saved" "$T/rtc" "$T/boot_id"; }
+reset() { rm -rf "$T/data" "$T/cc_saved" "$T/cc_full" "$T/rtc" "$T/boot_id"; }
 # fake attribute with the driver's write-once rule: the first write wins
 # (a second one would be -EBUSY); we only record the first value.
 fake() { echo "$1" > "$T/cc_saved"; }
 run() { sh "$S" "$1" 2> /dev/null; }
-file() { cat "$DOHA_BAT_FILE" 2> /dev/null; }
+file() { sed 's/ none$//' "$DOHA_BAT_FILE" 2> /dev/null; } # without "no learned capacity"
 expect() { # name, got, want
     [ "$2" = "$3" ] && ok || bad "$1: got '$2', want '$3'"
 }
@@ -142,6 +142,49 @@ restore "3000000 1000 bootA" 999999999999 bootB; expect "restore RTC 12 digits r
 restore "3000000 2147483648 bootA" 2147483648 bootB; expect "restore sr=r=2147483648 refused" "$(got)" ""
 restore "3000000 99999999999 bootA" 999999999999 bootB; expect "restore sr 11 digits refused" "$(got)" ""
 restore "3000000 4294967296 bootA" 4294967297 bootB; expect "restore wrap-to-small pair refused" "$(got)" ""
+
+# --- the learned full capacity (cc_full, file "full")
+full() { cat "$T/data/full" 2> /dev/null; }
+sfull() { # cc_full old-file -> run save with a level too
+    reset; mkdir -p "$T/data"; fake 2000000; echo 1000 > "$T/rtc"; echo bootA > "$T/boot_id"
+    [ -n "$1" ] && echo "$1" > "$T/cc_full"; [ -n "$2" ] && echo "$2" > "$T/data/full"
+    run save
+}
+rfull() { # file level's-capacity -> run restore with a level too
+    reset; mkdir -p "$T/data"; echo "$1" > "$T/data/full"; : > "$T/cc_full"; : > "$T/cc_saved"
+    echo "2000000 1000 bootA${2:+ $2}" > "$DOHA_BAT_FILE"; echo 1060 > "$T/rtc"; echo bootB > "$T/boot_id"
+    run restore
+}
+sfull "2400000 SB18C52858" ""; expect "full: saved" "$(full)" "2400000 SB18C52858"
+expect "full: the level is saved with it" "$(file)" "2000000 1000 bootA 2400000"
+sfull "2400000 SB18C52858" "2600000 SB18C52858"; expect "full: replaced" "$(full)" "2400000 SB18C52858"
+sfull forgotten "2600000 SB18C52858"; expect "full: forgotten removes it" "$(full)" ""
+sfull none "2600000 SB18C52858"
+expect "full: none (never restored, refused, no id this boot) keeps it" "$(full)" "2600000 SB18C52858"
+expect "full: and the level is saved as one of the design capacity" \
+    "$(cat "$DOHA_BAT_FILE")" "2000000 1000 bootA none"
+sfull "" "2600000 none"; expect "full: unreadable keeps it" "$(full)" "2600000 none"
+sfull "junk x" "2600000 none"; expect "full: junk keeps it" "$(full)" "2600000 none"
+sfull "2400000 a b" "2600000 none"; expect "full: extra field keeps it" "$(full)" "2600000 none"
+ls "$T/data" | grep -q tmp && bad "full: tmp file left" || ok
+rfull "2400000 SB18C52858" 2400000; expect "full: given to the driver" "$(cat "$T/cc_full")" "2400000 SB18C52858"
+expect "full: the level too" "$(got)" "2000000 60"
+expect "full: the file stays" "$(full)" "2400000 SB18C52858"
+rfull "2400000" 2400000; expect "full: no id, not used" "$(cat "$T/cc_full")" ""
+expect "full: a level counted against it is not used either" "$(got)" ""
+rfull "2400000" none; expect "full: a level of the design capacity is" "$(got)" "2000000 60"
+rfull "2400000 SB18C52858" 2600000; expect "full: level of another capacity not used" "$(got)" ""
+rfull "2400000 SB18C52858"; expect "full: old level file, capacity learned: not used" "$(got)" ""
+# the driver refuses the capacity (another battery id): cc_full stays "none"
+reset; mkdir -p "$T/data"; echo "2400000 SB18C52857" > "$T/data/full"; echo none > "$T/cc_full"
+chmod 444 "$T/cc_full"; : > "$T/cc_saved"; echo 1060 > "$T/rtc"; echo bootB > "$T/boot_id"
+echo "2000000 1000 bootA 2400000" > "$DOHA_BAT_FILE"; run restore
+if [ "$(id -u)" != 0 ]; then
+    expect "full: refused, so the level is not used" "$(got)" ""
+    expect "full: refused, the file stays" "$(full)" "2400000 SB18C52857"
+fi
+rfull "-5 none"; expect "full: negative not used" "$(cat "$T/cc_full")" ""
+
 n=$(grep -oE '[0-9]{10,}' "$S" | awk '$1 > 2147483647' | wc -l)
 expect "no literal above 2147483647 in the script" "$n" 0
 

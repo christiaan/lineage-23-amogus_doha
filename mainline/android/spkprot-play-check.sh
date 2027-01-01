@@ -9,16 +9,9 @@
 # Owner rule (2026-12-15): no loud sounds from the phone, speaker tests only
 # at a few % volume, short. The script itself enforces that (stream volume 1,
 # one audible 1 s tone at -40 dBFS, nothing louder than -30 dBFS, volume restored on
-# exit); it does not need the owner to be present. The owner does not write
-# in the mainline tickets, so the go-ahead is the orchestrator's own decision
-# (skill "Stop and ask the owner"). `go` therefore refuses unless a one-shot
-# GO token exists: the orchestrator, once it has decided that a tone is
-# wanted (the protection state, the reason and the build under test are
-# written in a #366 comment first), runs
-#   date +%F > $HOME/doha/mainline/spkprot-go-token
-# (first line: today's date YYYY-MM-DD; fixed path, no env override; only
-# `selftest` sets its own token inside its subshells). `go` deletes it once the
-# preflight has passed (one token, one tone; a refused preflight keeps it), so every tone needs a fresh decision.
+# exit); it does not need the owner to be present. Decide on each tone
+# separately: write the protection state, the reason and the build under test
+# in a #366 comment first.
 #
 # Preflight: serial is the test unit <test-unit> (<himax-unit>, the borrowed
 # daily-use phone, is refused); adb root; vendor.doha.audio.spkprot_final=<spkprot_gen>:ready;
@@ -57,8 +50,7 @@
 set -u
 ADB=${ADB:-adb}
 TMO=20  # seconds per adb call (selftest sets a short one in its subshells)
-# fixed: no env override, so a real run always asks for the owner's token
-TOKEN=$HOME/doha/mainline/spkprot-go-token
+# fixed: no env override, so a real run is always on the test unit
 OKSERIAL=TESTUNIT01
 BADSERIAL=HIMAXUNIT1
 DBFS=${SPKPROT_DBFS:--40}
@@ -194,11 +186,6 @@ preflight() {
 	if [ -n "$(A "ls $TONE 2>/dev/null")" ]; then ok "$TONE present"; else bad "$TONE missing"; fi
 }
 
-token_ok() {
-	[ -f "$TOKEN" ] || { say "REFUSED  no token file $TOKEN (the orchestrator creates it with today's date after deciding to play one quiet tone: date +%F > file)"; return 1; }
-	[ "$(head -1 "$TOKEN" | tr -d ' \r')" = "$(date +%F)" ] || { say "REFUSED  token file $TOKEN does not contain today's date $(date +%F)"; return 1; }
-}
-
 # Microphone verdict from the pulled WAVs (48 kHz, 16 bit, 1-2 ch from
 # doha_audiotest record), a FREQUENCY test, not a loudness test (an rms bump from
 # a touch, a route click or electrical pickup is not the tone; that trap misled
@@ -330,13 +317,8 @@ restore() {
 
 go() {
 	local t0 out lg w f0
-	token_ok || return 2
 	preflight
-	[ "$fails" -eq 0 ] || { say "REFUSED  preflight failed ($fails); the token is kept (no tone was played)"; return 2; }
-	# one token, one tone: use it up once the preflight passed, so a second run
-	# needs a new GO (a refused preflight plays nothing, so it keeps the token)
-	rm -f -- "$TOKEN"
-	[ ! -e "$TOKEN" ] || { say "REFUSED  could not delete the token $TOKEN (one token, one tone)"; return 2; }
+	[ "$fails" -eq 0 ] || { say "REFUSED  preflight failed ($fails); no tone was played"; return 2; }
 	case $DBFS in -[3-9][0-9]|-[1-9][0-9][0-9]) ;; *) say "REFUSED  SPKPROT_DBFS=$DBFS is louder than -30 dBFS (or not an integer)"; return 2 ;; esac
 	PREV=$(getvol); RESTORED=0
 	WORK=$(mktemp -d) || { say "REFUSED  no private temp dir"; return 2; }
@@ -513,18 +495,17 @@ PY
 		cp "$fx/dmesg-ok.txt" "$d/dmesg"
 		echo "[   40.000000] q6asm: nothing to report" > "$d/dmesg.after"
 		echo "I audioserver: ok" > "$d/logcat.after"
-		date +%F > "$d/token"
 		for p in SPK RCV; do
 			echo 769 > "$d/ctl/$p Digital PCM Volume"; echo ASP > "$d/ctl/$p PCM Source"; echo On > "$d/ctl/$p DSP1 Preload Switch"
 			echo "00 00 00 00" > "$d/ctl/$p DSP1 Protection cd CSPL_ERRORNO"
 		done
 		echo 10 > "$d/ctl/SPK Analog PCM Volume"; echo 4 > "$d/ctl/RCV Analog PCM Volume"; echo DSP > "$d/ctl/SPK PCM Source"
 	}
-	# in-process runs: the token, serial, adb and timeout are set by the
+	# in-process runs: the serial, adb and timeout are set by the
 	# selftest inside a subshell, never read from the env (the real script has no override)
 	inproc() { # fixdir func
 		# no inner subshell: callers run this in $(...) or `&`, which is already one (a kill must reach the trapping shell)
-		export FX=$1; ADB="$T/adb"; TOKEN="$1/token"; TMO=${STMO:-5}; DBFS=${DBFS_T:--40}; "$2"
+		export FX=$1; ADB="$T/adb"; TMO=${STMO:-5}; DBFS=${DBFS_T:--40}; "$2"
 	}
 	run() { # name wantrc want-pattern setup-cmds...; MODE (default go_main)
 		local name=$1 want=$2 pat=$3 d="$T/fx.$1" rc out; shift 3
@@ -566,15 +547,12 @@ PY
 	MODE=check_main run live_errorno_info_before_stream 0 'INFO  live: SPK CSPL_ERRORNO not readable before a stream' ':'
 	MODE=check_main run live_prefix_form_ok 0 'PASS  live: SPK PCM Source = DSP' 'echo "SPK PCM Source: DSP " > "ctl/SPK PCM Source"'
 	MODE=check_main run live_pass_lines 0 'PASS  live: SPK PCM Source = DSP' ':'
-	run go_no_token 2 'REFUSED  no token file' 'rm token'
-	run go_wrong_date 2 'does not contain today' 'echo 2020-01-01 > token'
 	run go_pass 0 'PASS  no new avc denial' ':'
 	# two play commands: the silent route-off control at volume 0, then ONE audible tone at volume 1 and -40
 	chk go_one_audible_tone_min_volume "[ \$(wc -l < $T/fx.go_pass/plays) = 2 ] && [ \$(grep -c '^1 ' $T/fx.go_pass/plays) = 1 ] && [ \$(grep -c '^0 ' $T/fx.go_pass/plays) = 1 ] && ! grep -v -- '-a -40' $T/fx.go_pass/plays | grep -q . && [ \"\$(tr '\\n' ' ' < $T/fx.go_pass/volhist)\" = '1 0 1 9 ' ]"
 	# the volume goes back right after the tone, before the pulls
 	chk go_volume_restored_before_pull "[ \$(grep -n 'set-volume 3 9' $T/fx.go_pass/cmds | head -1 | cut -d: -f1) -lt \$(grep -n '^pull' $T/fx.go_pass/cmds | head -1 | cut -d: -f1) ]"
 	chk go_volume_restored "[ \"\$(cat $T/fx.go_pass/vol)\" = 9 ]"
-	chk go_token_used_up "[ ! -e $T/fx.go_pass/token ]"
 	chk go_cmds_read_live_before_tone "[ \$(grep -c \"tinymix -D 0 -v 'SPK DSP1 Preload Switch'\" $T/fx.go_pass/cmds) = 2 ]"
 	chk go_mic_records_control_then_real "[ \$(wc -l < $T/fx.go_pass/records) = 2 ] && head -1 $T/fx.go_pass/records | grep -q 'record 4 /data/local/tmp/spkprot-ctrl.wav' && tail -1 $T/fx.go_pass/records | grep -q 'record 4 /data/local/tmp/spkprot-cap.wav'"
 	run go_mic_pass 0 'PASS  microphone heard the 1 kHz tone .*loudest window [0-9]+ \(expected 10-30\)' ':'
@@ -625,7 +603,6 @@ PY
 	DBFS_T=-10 run go_too_loud 2 'louder than -30' ':'
 	chk loud_no_tone "[ ! -e $T/fx.go_too_loud/plays ]"
 	run go_himax 2 'REFUSED  preflight' 'echo HIMAXUNIT1 > serial'
-	chk himax_keeps_token "[ -e $T/fx.go_himax/token ]"
 	chk himax_no_tone_no_volume "[ ! -e $T/fx.go_himax/plays ] && [ ! -e $T/fx.go_himax/volhist ]"
 	# stale property + stale dmesg (both look fine) but the live control is wrong: refuse, no tone, no volume change
 	run go_stale_dmesg_live_wrong 2 'REFUSED  preflight failed' 'echo 0 > "ctl/SPK DSP1 Preload Switch"'
@@ -634,19 +611,19 @@ PY
 	run go_live_flips_before_tone 1 'REFUSED  protection not loaded/capped when read right before the tone' 'touch flip'
 	chk flip_no_tone "[ ! -e $T/fx.go_live_flips_before_tone/plays ]"
 	chk flip_volume_restored "[ \"\$(cat $T/fx.go_live_flips_before_tone/vol)\" = 9 ]"
-	# no env override of the token or serial in a real run: a today-dated token named by the env is ignored
-	d="$T/fx.envtok"; mkfix "$d"; mkdir -p "$T/fakehome"
-	out=$(FX=$d ADB="$T/adb" HOME="$T/fakehome" SPKPROT_GO_TOKEN="$d/token" SPKPROT_SERIAL=HIMAXUNIT1 "$SELF" go 2>&1); i=$?
-	total=$((total+1)); if [ "$i" = 2 ] && printf '%s\n' "$out" | grep -q "REFUSED  no token file $T/fakehome/doha/mainline/spkprot-go-token" && [ -e "$d/token" ] && [ ! -e "$d/plays" ]; then pass=$((pass+1)); say "ok   env_token_override_ignored"; else say "FAIL env_token_override_ignored (rc $i)"; printf '%s\n' "$out" | tail -3; fi
+	# no env override of the serial in a real run: any other phone stays refused
+	d="$T/fx.envserial"; mkfix "$d"; echo ZY00000000 > "$d/serial"
+	out=$(FX=$d ADB="$T/adb" SPKPROT_SERIAL=ZY00000000 OKSERIAL=ZY00000000 "$SELF" go 2>&1); i=$?
+	total=$((total+1)); if [ "$i" = 2 ] && printf '%s\n' "$out" | grep -q "REFUSED  preflight failed" && [ ! -e "$d/plays" ]; then pass=$((pass+1)); say "ok   env_serial_override_ignored"; else say "FAIL env_serial_override_ignored (rc $i)"; printf '%s\n' "$out" | tail -3; fi
 	local bare
 	bare=$(grep -nE '"\$ADB"' "$SELF" | grep -vE 'adbt\(\)|bare=|timeout -k 2 30 "\$ADB"|timeout -k 2 "\$ADB"')
-	chk no_env_override_in_source "! grep -qE '^(TOKEN|OKSERIAL)=.[{]' '$SELF'"
+	chk no_env_override_in_source "! grep -qE '^OKSERIAL=.[{]' '$SELF'"
 	# every adb call goes through timeout -k 2
 	chk every_adb_call_has_timeout "[ -z \"\$bare\" ]"
 	# adb hangs in restore (get-state): the timeout lets the script end, with the warning
 	d="$T/fx.hang"; mkfix "$d"; touch "$d/hangstate"
 	local t0s=$SECONDS out
-	out=$( ( export FX=$d; ADB="$T/adb"; TOKEN="$d/token"; TMO=1; PREV=9; RESTORED=0; restore ) 2>&1 )
+	out=$( ( export FX=$d; ADB="$T/adb"; TMO=1; PREV=9; RESTORED=0; restore ) 2>&1 )
 	chk adb_hang_times_out "[ \$((SECONDS - t0s)) -lt 8 ] && printf '%s' \"\$out\" | grep -q 'adb unreachable'"
 	# signals during the tone: TERM, INT, HUP each restore; a second signal during the restore does not cut it short
 	local sig

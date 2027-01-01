@@ -32,6 +32,8 @@ src=$1 out=$2
 for f in boot.img super_system.img super_vendor.img SHA256SUMS; do
 	[ -f "$src/$f" ] || die "$src/$f missing"
 done
+# Google apps (GAPPS=1, #1041): private use only, never a set
+[ ! -e "$src/DO-NOT-PUBLISH.txt" ] || die "$src may not be packaged: $(head -n 1 "$src/DO-NOT-PUBLISH.txt")"
 files=(boot.img super_system.img super_vendor.img)
 [ -f "$src/system-build.prop" ] && files+=(system-build.prop)
 for f in "${files[@]}"; do

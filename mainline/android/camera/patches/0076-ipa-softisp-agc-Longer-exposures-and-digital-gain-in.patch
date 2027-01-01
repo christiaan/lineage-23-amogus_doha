@@ -1,0 +1,277 @@
+From 4f00c9b34c51f034f32900d8def69042f07fe4b7 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 31 Dec 2026 14:53:46 +0000
+Subject: [PATCH] ipa: softisp: agc: Longer exposures and digital gain in the
+ dark
+
+With the frame duration that the HAL now allows, the AGC would first make the
+exposure as long as it can and only then raise the gain: 8 fps in a room with
+one lamp. Give both sensors an exposure mode with steps instead: gain 4 at
+30 fps, then up to 1/15 s, gain 8, 1/8 s, gain 16.
+
+The AGC also calculates what is still missing at the longest exposure and the
+highest gain, but nothing used that. Apply it to the colour gains, up to
+maxDigitalGain from the tuning file (off by default), and report it. The
+statistics come from the sensor's data, so it doesn't feed back.
+
+With a covered lens the filter of the AGC ran far beyond what can be had, and
+came back in small steps: with frames of 1/8 s the preview stayed white for 20
+seconds in a simulation (7 before, at 30 fps). With maxDigitalGain, stop at what
+can be had, and don't filter when the picture is much too bright: 4 seconds.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/ipa/libipa/agc_mean_luminance.cpp     | 24 +++++++++++++++++++++++
+ src/ipa/libipa/agc_mean_luminance.h       |  3 +++
+ src/ipa/softisp/algorithms/agc.cpp        | 22 ++++++++++++++++++++-
+ src/ipa/softisp/algorithms/agc.h          |  1 +
+ src/ipa/softisp/data/s5k2x5-nocolour.yaml |  9 +++++++++
+ src/ipa/softisp/data/s5k2x5.yaml          |  9 +++++++++
+ src/ipa/softisp/data/s5kgm1-nocolour.yaml |  9 +++++++++
+ src/ipa/softisp/data/s5kgm1.yaml          |  9 +++++++++
+ src/ipa/softisp/ipa_context.h             |  3 +++
+ 9 files changed, 88 insertions(+), 1 deletion(-)
+
+diff --git a/src/ipa/libipa/agc_mean_luminance.cpp b/src/ipa/libipa/agc_mean_luminance.cpp
+index 0c5ad46..9ea691c 100644
+--- a/src/ipa/libipa/agc_mean_luminance.cpp
++++ b/src/ipa/libipa/agc_mean_luminance.cpp
+@@ -452,6 +452,9 @@ AgcMeanLuminance::Configuration::parse(const ValueNode &tuningData)
+ 	if (parseExposureModes(config, tuningData[controls::AeExposureMode.name()]))
+ 		return {};
+ 
++	if (auto gain = tuningData["maxDigitalGain"].get<double>())
++		config.maxDigitalGain = std::max(*gain, 1.0);
++
+ 	return config;
+ }
+ 
+@@ -464,6 +467,7 @@ AgcMeanLuminance::Configuration::parse(const ValueNode &tuningData)
+  */
+ AgcMeanLuminance::AgcMeanLuminance(Configuration &&config)
+ 	: filteredExposure_(0s), luxWarningEnabled_(true), frameCount_(0),
++	  maxDigitalGain_(config.maxDigitalGain),
+ 	  relativeLuminanceTarget_(std::move(config.relativeLuminanceTarget)),
+ 	  constraintModes_(std::move(config.constraintModes)),
+ 	  exposureModeHelpers_(std::move(config.exposureModeHelpers))
+@@ -701,6 +705,21 @@ utils::Duration AgcMeanLuminance::filterExposure(utils::Duration exposureValue)
+ 	    filteredExposure_ > 0.8 * exposureValue)
+ 		speed = sqrt(speed);
+ 
++	/*
++	 * Much too bright, as after a covered lens: a white picture says no
++	 * more than "half or less", and with long frames small steps to the
++	 * right exposure take many seconds. Only with maxDigitalGain, to leave
++	 * other tunings as they are. One such picture, from something passing
++	 * or a flickering lamp, must not darken the next ones, so it takes two.
++	 * In between the pictures still show the old exposure for a while.
++	 */
++	if (maxDigitalGain_ && exposureValue < 0.6 * filteredExposure_)
++		tooBright_ = std::min(tooBright_ + 2, 4);
++	else if (tooBright_ > 0)
++		tooBright_--;
++	if (tooBright_ == 4)
++		speed = 1.0;
++
+ 	filteredExposure_ = speed * exposureValue +
+ 			    filteredExposure_ * (1.0 - speed);
+ 
+@@ -790,6 +809,17 @@ AgcMeanLuminance::calculateNewEv(const Params &params)
+ 
+ 	utils::Duration newExposureValue = params.effectiveExposureValue * gain;
+ 
++	/*
++	 * No more than can be had. With a covered lens the filter would
++	 * otherwise go on far beyond that, and take as long to come back when
++	 * there is light again.
++	 */
++	if (maxDigitalGain_) {
++		const auto most = exposureModeHelper.splitExposure(utils::Duration::max());
++		newExposureValue = std::min<utils::Duration>(newExposureValue,
++					    most.exposureTime * most.analogueGain * *maxDigitalGain_);
++	}
++
+ 	/*
+ 	 * We filter the exposure value to make sure changes are not too jarring
+ 	 * from frame to frame.
+diff --git a/src/ipa/libipa/agc_mean_luminance.h b/src/ipa/libipa/agc_mean_luminance.h
+index ffd1f1e..4f9a4e8 100644
+--- a/src/ipa/libipa/agc_mean_luminance.h
++++ b/src/ipa/libipa/agc_mean_luminance.h
+@@ -46,6 +46,8 @@ public:
+ 		Pwl relativeLuminanceTarget;
+ 		std::map<int32_t, std::vector<AgcConstraint>> constraintModes;
+ 		std::map<int32_t, ExposureModeHelper> exposureModeHelpers;
++		/* What the ISP can add to the sensor's gain, if known */
++		std::optional<double> maxDigitalGain;
+ 
+ 		[[nodiscard]]
+ 		static std::optional<Configuration> parse(const ValueNode &tuningData);
+@@ -94,6 +96,8 @@ private:
+ 	utils::Duration filteredExposure_;
+ 	mutable bool luxWarningEnabled_;
+ 	uint64_t frameCount_;
++	std::optional<double> maxDigitalGain_;
++	int tooBright_ = 0;
+ 
+ 	std::vector<AgcConstraint> additionalConstraints_;
+ 
+diff --git a/src/ipa/softisp/algorithms/agc.cpp b/src/ipa/softisp/algorithms/agc.cpp
+index a7c9570..a80eff4 100644
+--- a/src/ipa/softisp/algorithms/agc.cpp
++++ b/src/ipa/softisp/algorithms/agc.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include "agc.h"
+ 
++#include <algorithm>
++
+ #include <libcamera/base/log.h>
+ 
+ #include <libipa/histogram.h>
+@@ -54,6 +56,9 @@ private:
+ 
+ int Agc::init(IPAContext &context, const ValueNode &tuningData)
+ {
++	/* 1, the default, turns it off */
++	maxDigitalGain_ = std::max(tuningData["maxDigitalGain"].get<double>().value_or(1.0), 1.0);
++
+ 	return agc_.init(tuningData, context.camHelper.get(), {
+ 		.sensorInfo = context.sensorInfo,
+ 		.sensorControls = context.sensorControls,
+@@ -77,9 +82,22 @@ void Agc::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t fram
+ }
+ 
+ void Agc::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+-		  IPAFrameContext &frameContext, [[maybe_unused]] DebayerParams *params)
++		  IPAFrameContext &frameContext, DebayerParams *params)
+ {
+ 	agc_.prepare(context.activeState.agc, frameContext.agc);
++
++	/*
++	 * What the scene still lacks at the longest exposure and the highest
++	 * analogue gain. The statistics are those of the sensor's data, so
++	 * this doesn't feed back into the exposure. The colour gains are in
++	 * the parameters already: the tuning file lists Agc after Awb.
++	 */
++	frameContext.digitalGain = 1;
++	if (frameContext.agc.autoExposureEnabled && frameContext.agc.autoGainEnabled)
++		frameContext.digitalGain =
++			std::clamp(context.activeState.agc.automatic.digitalGain,
++				   1.0, maxDigitalGain_);
++	params->gains *= frameContext.digitalGain;
+ }
+ 
+ void Agc::process(IPAContext &context,
+@@ -108,6 +126,8 @@ void Agc::process(IPAContext &context,
+ 	} else {
+ 		agc_.process(context.configuration.agc, context.activeState.agc, frameContext.agc, {}, metadata);
+ 	}
++
++	metadata.set(controls::DigitalGain, static_cast<float>(frameContext.digitalGain));
+ }
+ 
+ REGISTER_IPA_ALGORITHM(Agc, "Agc")
+diff --git a/src/ipa/softisp/algorithms/agc.h b/src/ipa/softisp/algorithms/agc.h
+index 10484cb..aec34ac 100644
+--- a/src/ipa/softisp/algorithms/agc.h
++++ b/src/ipa/softisp/algorithms/agc.h
+@@ -35,6 +35,7 @@ public:
+ 
+ private:
+ 	AgcAlgorithm agc_;
++	double maxDigitalGain_ = 1;
+ };
+ 
+ } /* namespace ipa::softisp::algorithms */
+diff --git a/src/ipa/softisp/data/s5k2x5-nocolour.yaml b/src/ipa/softisp/data/s5k2x5-nocolour.yaml
+index c991c7f..4c0f4f0 100644
+--- a/src/ipa/softisp/data/s5k2x5-nocolour.yaml
++++ b/src/ipa/softisp/data/s5k2x5-nocolour.yaml
+@@ -12,5 +12,14 @@ algorithms:
+       blackLevel: 4096
+   - Awb:
+   - Adjust:
++  # In the dark: first gain 4 at 30 frames per second, then longer frames up to
++  # 1/15 s, gain 8, 1/8 s, gain 16. Only as far as the app allows longer frames,
++  # the HAL does for photos. Beyond that the picture itself is made brighter.
++  # 33200 us leaves the lines between exposure and frame that the sensors need.
+   - Agc:
++      AeExposureMode:
++        Normal:
++          exposureTime: [ 33200, 66600, 125000 ]
++          gain: [ 4.0, 8.0, 16.0 ]
++      maxDigitalGain: 4.0
+ ...
+diff --git a/src/ipa/softisp/data/s5k2x5.yaml b/src/ipa/softisp/data/s5k2x5.yaml
+index 0f425fb..c69142e 100644
+--- a/src/ipa/softisp/data/s5k2x5.yaml
++++ b/src/ipa/softisp/data/s5k2x5.yaml
+@@ -34,5 +34,14 @@ algorithms:
+                  -0.28309,  1.67098, -0.38788,
+                   0.01695, -0.57209,  1.55515 ]
+   - Adjust:
++  # In the dark: first gain 4 at 30 frames per second, then longer frames up to
++  # 1/15 s, gain 8, 1/8 s, gain 16. Only as far as the app allows longer frames,
++  # the HAL does for photos. Beyond that the picture itself is made brighter.
++  # 33200 us leaves the lines between exposure and frame that the sensors need.
+   - Agc:
++      AeExposureMode:
++        Normal:
++          exposureTime: [ 33200, 66600, 125000 ]
++          gain: [ 4.0, 8.0, 16.0 ]
++      maxDigitalGain: 4.0
+ ...
+diff --git a/src/ipa/softisp/data/s5kgm1-nocolour.yaml b/src/ipa/softisp/data/s5kgm1-nocolour.yaml
+index bf40d2c..c58047c 100644
+--- a/src/ipa/softisp/data/s5kgm1-nocolour.yaml
++++ b/src/ipa/softisp/data/s5kgm1-nocolour.yaml
+@@ -23,5 +23,14 @@ algorithms:
+   - Adjust:
+       gamma: 2.5
+       contrast: 1.2
++  # In the dark: first gain 4 at 30 frames per second, then longer frames up to
++  # 1/15 s, gain 8, 1/8 s, gain 16. Only as far as the app allows longer frames,
++  # the HAL does for photos. Beyond that the picture itself is made brighter.
++  # 33200 us leaves the lines between exposure and frame that the sensors need.
+   - Agc:
++      AeExposureMode:
++        Normal:
++          exposureTime: [ 33200, 66600, 125000 ]
++          gain: [ 4.0, 8.0, 16.0 ]
++      maxDigitalGain: 4.0
+ ...
+diff --git a/src/ipa/softisp/data/s5kgm1.yaml b/src/ipa/softisp/data/s5kgm1.yaml
+index 6ee0de6..f254760 100644
+--- a/src/ipa/softisp/data/s5kgm1.yaml
++++ b/src/ipa/softisp/data/s5kgm1.yaml
+@@ -46,5 +46,14 @@ algorithms:
+       gamma: 2.5
+       contrast: 1.2
+       saturation: 1.15
++  # In the dark: first gain 4 at 30 frames per second, then longer frames up to
++  # 1/15 s, gain 8, 1/8 s, gain 16. Only as far as the app allows longer frames,
++  # the HAL does for photos. Beyond that the picture itself is made brighter.
++  # 33200 us leaves the lines between exposure and frame that the sensors need.
+   - Agc:
++      AeExposureMode:
++        Normal:
++          exposureTime: [ 33200, 66600, 125000 ]
++          gain: [ 4.0, 8.0, 16.0 ]
++      maxDigitalGain: 4.0
+ ...
+diff --git a/src/ipa/softisp/ipa_context.h b/src/ipa/softisp/ipa_context.h
+index 0a73c9a..17b3267 100644
+--- a/src/ipa/softisp/ipa_context.h
++++ b/src/ipa/softisp/ipa_context.h
+@@ -70,6 +70,9 @@ struct IPAFrameContext : public FrameContext {
+ 		double gain;
+ 	} sensor;
+ 
++	/* On top of the colour gains, when the sensor can't do any more */
++	double digitalGain;
++
+ 	/* Where the lens stood still during the exposure, if it did */
+ 	std::optional<int32_t> lensPosition;
+ 

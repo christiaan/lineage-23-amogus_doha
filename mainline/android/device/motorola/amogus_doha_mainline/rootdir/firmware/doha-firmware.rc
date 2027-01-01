@@ -1,0 +1,26 @@
+# The drivers that ask for their firmware when they start (doha_android#1091):
+# IPA, the video codec and Bluetooth. Their files are on the phone's own modem
+# and bluetooth partitions, which init.doha.rc mounts in "on fs" and then starts
+# this. In the background: a driver that hangs must not hold up the boot.
+# The modem waits for the first one (doha-modem.rc), because IPA has to know the
+# modem before it starts. It must not wait for the other two drivers.
+service vendor.doha_firmware /vendor/bin/doha-firmware first
+    class hal
+    disabled
+    oneshot
+    user root
+    group root
+    capabilities SYS_MODULE
+    stdio_to_kmsg
+
+service vendor.doha_fw_late /vendor/bin/doha-firmware late
+    class hal
+    disabled
+    oneshot
+    user root
+    group root
+    capabilities SYS_MODULE
+    stdio_to_kmsg
+
+on property:init.svc.vendor.doha_firmware=stopped
+    start vendor.doha_fw_late

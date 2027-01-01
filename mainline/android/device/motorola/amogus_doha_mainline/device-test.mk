@@ -19,7 +19,9 @@ PRODUCT_COPY_FILES += \
     $(DOHA_TEST_PATH)/rootdir/test/doha-adbwifi.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha-adbwifi.sh \
     $(DOHA_TEST_PATH)/rootdir/test/doha-usb-dmesg.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha-usb-dmesg.sh \
     $(DOHA_TEST_PATH)/rootdir/test/doha_bootlog.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_bootlog.sh \
-    $(DOHA_TEST_PATH)/rootdir/test/doha-test.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/doha-test.rc
+    $(DOHA_TEST_PATH)/rootdir/test/doha_stayon.sh:$(TARGET_COPY_OUT_VENDOR)/bin/doha_stayon.sh \
+    $(DOHA_TEST_PATH)/rootdir/test/doha-test.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/doha-test.rc \
+    $(DOHA_TEST_PATH)/recovery/doha-recovery-test.rc:$(TARGET_COPY_OUT_RECOVERY)/root/system/etc/init/doha-recovery-test.rc
 
 # TEMPORARY (#302): no shutdown at 0 % for the first boots with a battery.
 # Here and not in device.mk, so a release image can't get it by accident.

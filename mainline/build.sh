@@ -33,6 +33,15 @@
 # bootimg also writes $NAME-fb.img: the same kernel with msm.modeset=0,
 # i.e. no DRM driver and the bootloader framebuffer as console.
 #
+# SESSION=1 builds the ramdisk of the borrowed Himax phone's session image
+# (#237, docs/mainline/HIMAX-TEST-PLAN.md, "Session image himax-6a"): /init is
+# initramfs/himax-session.c, which waits for commands from
+# mainline/android/himax-check.sh --session. It adds the camera sensor modules
+# and a quieter tone, leaves the CDSP out, and keeps the ADSP's firmware in
+# /lib/firmware-dsp, so that the DSP starts only for the sound step. It needs
+# EXTRA_FRAGMENTS=himax-session, FW_DSP=1 FW_SENSORS=0 FW_MODEM=0 FW_BT=0,
+# and its own KOUT. The -fb image makes no sense for it and is not made.
+#
 # ANDROID=1 also merges config-android.fragment (what Android's userspace
 # needs, M1 #170) for the kernel that mainline/android/build.sh packs; use
 # its own KOUT (~/android/doha-mainline-kernel-out-m1). Without it the
@@ -82,6 +91,15 @@ esac
 # wait for (or fail with) the GPU.
 CMDLINE_EXTRA=${CMDLINE_EXTRA-msm.separate_gpu_kms=1}
 RAMDISK=initramfs-doha.cpio.xz
+INIT_C=init.c
+if [ "${SESSION:-0}" = 1 ]; then
+	[ "${FW_DSP:-1}${FW_SENSORS:-1}${FW_MODEM:-1}${FW_BT:-1}${ANDROID:-0}" = 10000 ] ||
+		{ echo "SESSION=1 needs FW_DSP=1 FW_SENSORS=0 FW_MODEM=0 FW_BT=0 and no ANDROID=1"; exit 1; }
+	INIT_C=himax-session.c
+	# The eMMC driver stays off, so the phone's storage can't be reached at
+	# all; the restart after 25 minutes; room for the whole log in RAM.
+	CMDLINE_EXTRA="$CMDLINE_EXTRA initcall_blacklist=sdhci_msm_driver_init doha.himax6=1500 log_buf_len=4M himax_hx83112a.dyndbg=+p focaltech_ft8719.dyndbg=+p"
+fi
 CLANG=${CLANG:-$AOSP/prebuilts/clang/host/linux-x86/clang-r596125}
 BT=$AOSP/prebuilts/build-tools
 # Binder is Rust-only in 7.4 (config-android.fragment): rustc >= 1.85 with
@@ -307,9 +325,39 @@ do_kernel() {
 	if grep -qx 'CONFIG_CHARGER_QCOM_PMI632=m' "$KOUT/.config"; then
 		run module "${MAKE[@]}" drivers/power/supply/qcom_pmi632_charger.ko
 	fi
+	# The fingerprint pair (#130), which doha-fingerprint loads on phones with
+	# the FPC sensor.
+	local mods=()
+	! grep -qx 'CONFIG_FPC1020_TEE=m' "$KOUT/.config" || mods+=(drivers/misc/fpc1020-tee.ko)
+	! grep -qx 'CONFIG_QCOM_QSEECOM_APP=m' "$KOUT/.config" || mods+=(drivers/firmware/qcom/qcom_qseecom_app.ko)
+	[ ${#mods[@]} = 0 ] || image_modules fingerprint "${mods[@]}"
+	# The drivers that ask for firmware when they start (#1091), which
+	# doha-firmware loads once the phone's firmware partitions are mounted.
+	# Modules in the Android kernel only (config-android.fragment).
+	mods=()
+	! grep -qx 'CONFIG_QCOM_IPA=m' "$KOUT/.config" || mods+=(drivers/net/ipa/ipa.ko)
+	! grep -qx 'CONFIG_VIDEO_QCOM_VENUS=m' "$KOUT/.config" || mods+=(drivers/media/platform/qcom/venus/venus-{core,dec,enc}.ko)
+	! grep -qx 'CONFIG_BT_HCIUART=m' "$KOUT/.config" || mods+=(drivers/bluetooth/{btqca,hci_uart}.ko)
+	[ ${#mods[@]} = 0 ] || image_modules firmware "${mods[@]}"
 	if grep -qx 'CONFIG_QCOM_MOTOROLA_DOHA_CAMERA=m' "$KOUT/.config"; then
 		do_camera
 	fi
+}
+
+# Builds modules for the Android image into $KOUT/doha-NAME-modules: stripped,
+# with the kernel's build ID, for android/build.sh.
+image_modules() { # NAME MODULE...
+	local m name=$1 out=$KOUT/doha-$1-modules; shift
+	run "$name-modules" "${MAKE[@]}" "$@"
+	doha_warnings "$LOGDIR/$name-modules.log"
+	rm -rf "$out"
+	mkdir -p "$out"
+	for m in "$@"; do
+		"$CLANG/bin/llvm-strip" --strip-debug -o "$out/${m##*/}" "$KOUT/$m"
+	done
+	"$CLANG/bin/llvm-readelf" -n "$KOUT/vmlinux" | sed -n 's/.*Build ID: //p' > "$out/kernel-build-id"
+	[ -s "$out/kernel-build-id" ] || { echo "FAILED: no build ID in $KOUT/vmlinux"; exit 1; }
+	echo "$name modules in $out"
 }
 
 # The camera (#239) is modules only, pushed to the phone by hand and
@@ -350,12 +398,29 @@ do_panels() {
 	grep -n -i 'warning' "$LOGDIR/panels.log" || echo "no W=1 warnings"
 }
 
+# The session image's changes to the ramdisk's file list (see the top).
+session_ramdisk() { # initramfs dir, userspace dir
+	local m
+	grep -q 'adsp\.mdt' "$1/list" || { echo "FAILED: no ADSP firmware in the list"; exit 1; }
+	sed -i -e '/^file [^ ]*\/cdsp\./d' \
+		-e 's|^file /lib/firmware/qcom/sm6125/motorola/doha/\(adsp\.[^ ]*\)|file /lib/firmware-dsp/\1|' "$1/list"
+	# the new directory goes in before its first file
+	sed -i '0,/^file \/lib\/firmware-dsp/s||dir /lib/firmware-dsp 0755 0 0\n&|' "$1/list"
+	python3 "$HERE/userspace/tone.py" --quiet "$2/quiet.wav"
+	{
+		echo "file /usr/share/sounds/quiet.wav $2/quiet.wav 0644 0 0"
+		for m in v4l2-cci i2c-qcom-cci s5k2x5 s5kgm1 motorola-doha-camera; do
+			echo "file /lib/modules/$m.ko $KOUT/doha-camera-modules/$m.ko 0644 0 0"
+		done
+	} >> "$1/list"
+}
+
 do_initramfs() {
 	local d=$KOUT/doha-initramfs
 	rm -rf "$d"; mkdir -p "$d"
 	clang --target=aarch64-linux-gnu -static -nostdlib -fno-stack-protector \
 		-Os -Wall -include "$KSRC/tools/include/nolibc/nolibc.h" \
-		-I "$KOUT/usr/include" -fuse-ld=lld -o "$d/init" "$HERE/initramfs/init.c" \
+		-I "$KOUT/usr/include" -fuse-ld=lld -o "$d/init" "$HERE/initramfs/$INIT_C" \
 		> "$LOGDIR/init.log" 2>&1 || { cat "$LOGDIR/init.log"; exit 1; }
 	grep -i warning "$LOGDIR/init.log" || true
 	llvm-strip "$d/init"
@@ -399,6 +464,7 @@ do_initramfs() {
 			fi
 		} >> "$d/list"
 	fi
+	if [ "${SESSION:-0}" = 1 ]; then session_ramdisk "$d" "$u"; fi
 	cc -O2 -o "$d/gen_init_cpio" "$KSRC/scripts/gen_init_cpio.c"
 	mkdir -p "$OUTDIR/$NAME"
 	# xz (CONFIG_RD_XZ; the kernel's decoder wants crc32): the firmware
@@ -419,10 +485,14 @@ do_bootimg() {
 	local cmdline
 	cmdline="$(cat "$HERE/cmdline-doha.txt")${CMDLINE_EXTRA:+ $CMDLINE_EXTRA}"
 	mkimg "$d" "$cmdline" "$OUTDIR/$NAME.img"
-	mkimg "$d" "$cmdline msm.modeset=0" "$OUTDIR/$NAME-fb.img"
-	(cd "$OUTDIR" && sha256sum "$NAME.img" "$NAME-fb.img" | tee "$NAME.sha256")
+	local imgs=("$NAME.img")
+	if [ "${SESSION:-0}" != 1 ]; then
+		mkimg "$d" "$cmdline msm.modeset=0" "$OUTDIR/$NAME-fb.img"
+		imgs+=("$NAME-fb.img")
+	fi
+	(cd "$OUTDIR" && sha256sum "${imgs[@]}" | tee "$NAME.sha256")
 	# doha's boot_a/boot_b are 64 MiB (GPT, docs/mainline/BOOT5.md)
-	for f in "$NAME.img" "$NAME-fb.img"; do
+	for f in "${imgs[@]}"; do
 		local sz; sz=$(stat -c %s "$OUTDIR/$f")
 		echo "$f: $sz bytes ($((sz * 100 / (64 << 20)))% of the 64 MiB boot partition)"
 		[ "$sz" -le $((64 << 20)) ] || { echo "$f does not fit the boot partition"; exit 1; }

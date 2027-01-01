@@ -56,7 +56,7 @@ AOSP_DOMAINS = {
     "init", "shell", "vendor_init", "toolbox", "vendor_toolbox",
 }
 # Properties set by Android or the bootloader, not by product code.
-PLATFORM_PROP_PREFIXES = ("ro.", "sys.", "init.svc.", "debug.", "dev.", "persist.sys.")
+PLATFORM_PROP_PREFIXES = ("ro.", "sys.", "init.svc.", "debug.", "dev.", "persist.sys.", "gsm.")
 
 SECTION = re.compile(r"^(service|on|import)\b")
 

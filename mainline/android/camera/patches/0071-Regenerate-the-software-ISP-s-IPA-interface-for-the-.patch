@@ -1,0 +1,320 @@
+From a8e40cd87843392acf2369830b799b946cc3d080 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 13:57:00 +0000
+Subject: [PATCH] Regenerate the software ISP's IPA interface for the focus
+ lens
+
+The Android build has no mojom generator: these are the files that
+libcamera's own meson build makes from softisp.mojom. Only the lens controls
+differ from the ones before.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../libcamera/ipa/softisp_ipa_interface.h     | 14 +++++--
+ .../include/libcamera/ipa/softisp_ipa_proxy.h | 16 ++++---
+ .../libcamera/ipa/softisp_ipa_serializer.h    | 34 +++++++++++++++
+ .../src/libcamera/proxy/softisp_ipa_proxy.cpp | 42 +++++++++++++++----
+ 4 files changed, 88 insertions(+), 18 deletions(-)
+
+diff --git a/meson_generated/include/libcamera/ipa/softisp_ipa_interface.h b/meson_generated/include/libcamera/ipa/softisp_ipa_interface.h
+index 096f2ff5..f1a9c8e3 100644
+--- a/meson_generated/include/libcamera/ipa/softisp_ipa_interface.h
++++ b/meson_generated/include/libcamera/ipa/softisp_ipa_interface.h
+@@ -61,12 +61,15 @@ public:
+ 	template<
+ 		typename T1 = IPACameraSensorInfo,
+ 		typename T2 = ControlInfoMap,
++		typename T3 = ControlInfoMap,
+ 		std::enable_if_t<std::is_convertible_v<T1&&, IPACameraSensorInfo>> * = nullptr,
+-		std::enable_if_t<std::is_convertible_v<T2&&, ControlInfoMap>> * = nullptr
++		std::enable_if_t<std::is_convertible_v<T2&&, ControlInfoMap>> * = nullptr,
++		std::enable_if_t<std::is_convertible_v<T3&&, ControlInfoMap>> * = nullptr
+ 	>
+-	IPAConfigInfo(T1 &&_sensorInfo, T2 &&_sensorControls)
++	IPAConfigInfo(T1 &&_sensorInfo, T2 &&_sensorControls, T3 &&_lensControls)
+ 		: sensorInfo(std::forward<T1>(_sensorInfo))
+ 		, sensorControls(std::forward<T2>(_sensorControls))
++		, lensControls(std::forward<T3>(_lensControls))
+ 	{
+ 	}
+ #endif
+@@ -74,6 +77,7 @@ public:
+ 
+ 	IPACameraSensorInfo sensorInfo;
+ 	ControlInfoMap sensorControls;
++	ControlInfoMap lensControls;
+ };
+ 
+ class IPASoftIspInterface : public IPAInterface
+@@ -86,6 +90,7 @@ public:
+ 		const SharedFD &fdParams,
+ 		const IPACameraSensorInfo &sensorInfo,
+ 		const ControlInfoMap &sensorControls,
++		const ControlInfoMap &lensControls,
+ 		ControlInfoMap *ipaControls,
+ 		bool *ccmEnabled,
+ 		bool *lscEnabled) = 0;
+@@ -108,9 +113,10 @@ public:
+ 	virtual void processStats(
+ 		const uint32_t frame,
+ 		const uint32_t bufferId,
+-		const ControlList &sensorControls) = 0;
++		const ControlList &sensorControls,
++		const ControlList &lensControls) = 0;
+ 
+-	Signal<const ControlList &> setSensorControls;
++	Signal<const ControlList &, const ControlList &> setSensorControls;
+ 
+ 	Signal<uint32_t> paramsComputed;
+ 
+diff --git a/meson_generated/include/libcamera/ipa/softisp_ipa_proxy.h b/meson_generated/include/libcamera/ipa/softisp_ipa_proxy.h
+index 27c42a4b..850e5d52 100644
+--- a/meson_generated/include/libcamera/ipa/softisp_ipa_proxy.h
++++ b/meson_generated/include/libcamera/ipa/softisp_ipa_proxy.h
+@@ -56,6 +56,7 @@ public:
+         	const SharedFD &fdParams,
+         	const IPACameraSensorInfo &sensorInfo,
+         	const ControlInfoMap &sensorControls,
++        	const ControlInfoMap &lensControls,
+         	ControlInfoMap *ipaControls,
+         	bool *ccmEnabled,
+         	bool *lscEnabled) override;
+@@ -78,13 +79,15 @@ public:
+         void processStats(
+         	const uint32_t frame,
+         	const uint32_t bufferId,
+-        	const ControlList &sensorControls) override;
++        	const ControlList &sensorControls,
++        	const ControlList &lensControls) override;
+ 
+ 
+ private:
+ 
+         void setSensorControlsHandler(
+-        	const ControlList &sensorControls);
++        	const ControlList &sensorControls,
++        	const ControlList &lensControls);
+ 
+         void paramsComputedHandler(
+         	const uint32_t frame);
+@@ -131,9 +134,10 @@ private:
+ 		void processStats(
+                 	const uint32_t frame,
+                 	const uint32_t bufferId,
+-                	const ControlList &sensorControls)
++                	const ControlList &sensorControls,
++                	const ControlList &lensControls)
+ 		{
+-			ipa_->processStats(frame, bufferId, sensorControls);
++			ipa_->processStats(frame, bufferId, sensorControls, lensControls);
+ 		}
+ 
+ 	private:
+@@ -158,6 +162,7 @@ public:
+         	const SharedFD &fdParams,
+         	const IPACameraSensorInfo &sensorInfo,
+         	const ControlInfoMap &sensorControls,
++        	const ControlInfoMap &lensControls,
+         	ControlInfoMap *ipaControls,
+         	bool *ccmEnabled,
+         	bool *lscEnabled) override;
+@@ -180,7 +185,8 @@ public:
+         void processStats(
+         	const uint32_t frame,
+         	const uint32_t bufferId,
+-        	const ControlList &sensorControls) override;
++        	const ControlList &sensorControls,
++        	const ControlList &lensControls) override;
+ 
+ 
+ private:
+diff --git a/meson_generated/include/libcamera/ipa/softisp_ipa_serializer.h b/meson_generated/include/libcamera/ipa/softisp_ipa_serializer.h
+index 64fec1c2..782566e4 100644
+--- a/meson_generated/include/libcamera/ipa/softisp_ipa_serializer.h
++++ b/meson_generated/include/libcamera/ipa/softisp_ipa_serializer.h
+@@ -48,6 +48,16 @@ public:
+ 			appendPOD<uint32_t>(retData, 0);
+ 		}
+ 
++		if (data.lensControls.size() > 0) {
++			std::vector<uint8_t> lensControls;
++			std::tie(lensControls, std::ignore) =
++				IPADataSerializer<ControlInfoMap>::serialize(data.lensControls, cs);
++			appendPOD<uint32_t>(retData, lensControls.size());
++			retData.insert(retData.end(), lensControls.begin(), lensControls.end());
++		} else {
++			appendPOD<uint32_t>(retData, 0);
++		}
++
+ 		return {retData, {}};
+ 	}
+ 
+@@ -112,6 +122,30 @@ public:
+ 		if (sensorControlsSize > 0)
+ 			ret.sensorControls =
+ 				IPADataSerializer<ControlInfoMap>::deserialize(m, m + sensorControlsSize, cs);
++		m += sensorControlsSize;
++		dataSize -= sensorControlsSize;
++
++
++		if (dataSize < 4) {
++			LOG(IPADataSerializer, Error)
++				<< "Failed to deserialize " << "lensControlsSize"
++				<< ": not enough data, expected "
++				<< (4) << ", got " << (dataSize);
++			return ret;
++		}
++		const size_t lensControlsSize = readPOD<uint32_t>(m, 0, dataEnd);
++		m += 4;
++		dataSize -= 4;
++		if (dataSize < lensControlsSize) {
++			LOG(IPADataSerializer, Error)
++				<< "Failed to deserialize " << "lensControls"
++				<< ": not enough data, expected "
++				<< (lensControlsSize) << ", got " << (dataSize);
++			return ret;
++		}
++		if (lensControlsSize > 0)
++			ret.lensControls =
++				IPADataSerializer<ControlInfoMap>::deserialize(m, m + lensControlsSize, cs);
+ 
+ 		return ret;
+ 	}
+diff --git a/meson_generated/src/libcamera/proxy/softisp_ipa_proxy.cpp b/meson_generated/src/libcamera/proxy/softisp_ipa_proxy.cpp
+index 8286ef4e..e6a0643f 100644
+--- a/meson_generated/src/libcamera/proxy/softisp_ipa_proxy.cpp
++++ b/meson_generated/src/libcamera/proxy/softisp_ipa_proxy.cpp
+@@ -75,11 +75,12 @@ int32_t IPAProxySoftIspThreaded::init(
+ 	const SharedFD &fdParams,
+ 	const IPACameraSensorInfo &sensorInfo,
+ 	const ControlInfoMap &sensorControls,
++	const ControlInfoMap &lensControls,
+ 	ControlInfoMap *ipaControls,
+ 	bool *ccmEnabled,
+ 	bool *lscEnabled)
+ {
+-	int32_t _ret = ipa_->init(settings, fdStats, fdParams, sensorInfo, sensorControls, ipaControls, ccmEnabled, lscEnabled);
++	int32_t _ret = ipa_->init(settings, fdStats, fdParams, sensorInfo, sensorControls, lensControls, ipaControls, ccmEnabled, lscEnabled);
+ 
+ 	proxy_.moveToThread(&thread_);
+ 
+@@ -138,19 +139,21 @@ void IPAProxySoftIspThreaded::computeParams(
+ void IPAProxySoftIspThreaded::processStats(
+ 	const uint32_t frame,
+ 	const uint32_t bufferId,
+-	const ControlList &sensorControls)
++	const ControlList &sensorControls,
++	const ControlList &lensControls)
+ {
+ 	ASSERT(state_ == ProxyRunning);
+-	proxy_.invokeMethod(&ThreadProxy::processStats, ConnectionTypeQueued, frame, bufferId, sensorControls);
++	proxy_.invokeMethod(&ThreadProxy::processStats, ConnectionTypeQueued, frame, bufferId, sensorControls, lensControls);
+ }
+ 
+ 
+ 
+ void IPAProxySoftIspThreaded::setSensorControlsHandler(
+-	const ControlList &sensorControls)
++	const ControlList &sensorControls,
++	const ControlList &lensControls)
+ {
+ 	ASSERT(state_ != ProxyStopped);
+-	setSensorControls.emit(sensorControls);
++	setSensorControls.emit(sensorControls, lensControls);
+ }
+ 
+ void IPAProxySoftIspThreaded::paramsComputedHandler(
+@@ -215,6 +218,7 @@ int32_t IPAProxySoftIspIsolated::init(
+ 	const SharedFD &fdParams,
+ 	const IPACameraSensorInfo &sensorInfo,
+ 	const ControlInfoMap &sensorControls,
++	const ControlInfoMap &lensControls,
+ 	ControlInfoMap *ipaControls,
+ 	bool *ccmEnabled,
+ 	bool *lscEnabled)
+@@ -241,6 +245,9 @@ int32_t IPAProxySoftIspIsolated::init(
+ 	std::vector<uint8_t> sensorControlsBuf;
+ 	std::tie(sensorControlsBuf, std::ignore) =
+ 		IPADataSerializer<libcamera::ControlInfoMap>::serialize(sensorControls, &controlSerializer_);
++	std::vector<uint8_t> lensControlsBuf;
++	std::tie(lensControlsBuf, std::ignore) =
++		IPADataSerializer<libcamera::ControlInfoMap>::serialize(lensControls, &controlSerializer_);
+ 	appendPOD<uint32_t>(_ipcInputBuf.data(), settingsBuf.size());
+ 	appendPOD<uint32_t>(_ipcInputBuf.data(), fdStatsBuf.size());
+ 	appendPOD<uint32_t>(_ipcInputBuf.data(), fdStatsFds.size());
+@@ -248,11 +255,13 @@ int32_t IPAProxySoftIspIsolated::init(
+ 	appendPOD<uint32_t>(_ipcInputBuf.data(), fdParamsFds.size());
+ 	appendPOD<uint32_t>(_ipcInputBuf.data(), sensorInfoBuf.size());
+ 	appendPOD<uint32_t>(_ipcInputBuf.data(), sensorControlsBuf.size());
++	appendPOD<uint32_t>(_ipcInputBuf.data(), lensControlsBuf.size());
+ 	_ipcInputBuf.data().insert(_ipcInputBuf.data().end(), settingsBuf.begin(), settingsBuf.end());
+ 	_ipcInputBuf.data().insert(_ipcInputBuf.data().end(), fdStatsBuf.begin(), fdStatsBuf.end());
+ 	_ipcInputBuf.data().insert(_ipcInputBuf.data().end(), fdParamsBuf.begin(), fdParamsBuf.end());
+ 	_ipcInputBuf.data().insert(_ipcInputBuf.data().end(), sensorInfoBuf.begin(), sensorInfoBuf.end());
+ 	_ipcInputBuf.data().insert(_ipcInputBuf.data().end(), sensorControlsBuf.begin(), sensorControlsBuf.end());
++	_ipcInputBuf.data().insert(_ipcInputBuf.data().end(), lensControlsBuf.begin(), lensControlsBuf.end());
+ 	_ipcInputBuf.fds().insert(_ipcInputBuf.fds().end(), fdStatsFds.begin(), fdStatsFds.end());
+ 	_ipcInputBuf.fds().insert(_ipcInputBuf.fds().end(), fdParamsFds.begin(), fdParamsFds.end());
+ 
+@@ -441,7 +450,8 @@ void IPAProxySoftIspIsolated::computeParams(
+ void IPAProxySoftIspIsolated::processStats(
+ 	const uint32_t frame,
+ 	const uint32_t bufferId,
+-	const ControlList &sensorControls)
++	const ControlList &sensorControls,
++	const ControlList &lensControls)
+ {
+ 	IPCMessage::Header _header = { static_cast<uint32_t>(_SoftIspCmd::ProcessStats), seq_++ };
+ 	IPCMessage _ipcInputBuf(_header);
+@@ -456,12 +466,17 @@ void IPAProxySoftIspIsolated::processStats(
+ 	std::vector<uint8_t> sensorControlsBuf;
+ 	std::tie(sensorControlsBuf, std::ignore) =
+ 		IPADataSerializer<libcamera::ControlList>::serialize(sensorControls, &controlSerializer_);
++	std::vector<uint8_t> lensControlsBuf;
++	std::tie(lensControlsBuf, std::ignore) =
++		IPADataSerializer<libcamera::ControlList>::serialize(lensControls, &controlSerializer_);
+ 	appendPOD<uint32_t>(_ipcInputBuf.data(), frameBuf.size());
+ 	appendPOD<uint32_t>(_ipcInputBuf.data(), bufferIdBuf.size());
+ 	appendPOD<uint32_t>(_ipcInputBuf.data(), sensorControlsBuf.size());
++	appendPOD<uint32_t>(_ipcInputBuf.data(), lensControlsBuf.size());
+ 	_ipcInputBuf.data().insert(_ipcInputBuf.data().end(), frameBuf.begin(), frameBuf.end());
+ 	_ipcInputBuf.data().insert(_ipcInputBuf.data().end(), bufferIdBuf.begin(), bufferIdBuf.end());
+ 	_ipcInputBuf.data().insert(_ipcInputBuf.data().end(), sensorControlsBuf.begin(), sensorControlsBuf.end());
++	_ipcInputBuf.data().insert(_ipcInputBuf.data().end(), lensControlsBuf.begin(), lensControlsBuf.end());
+ 
+ 
+ 	int _ret = ipc_->sendAsync(_ipcInputBuf);
+@@ -503,17 +518,26 @@ void IPAProxySoftIspIsolated::setSensorControlsHandler(
+ 	[[maybe_unused]] const std::vector<SharedFD> &fds)
+ {
+ 
++	[[maybe_unused]] const size_t sensorControlsBufSize = readPOD<uint32_t>(data, 0, data + dataSize);
++	[[maybe_unused]] const size_t lensControlsBufSize = readPOD<uint32_t>(data, 4, data + dataSize);
+ 
+-	const size_t sensorControlsStart = 0;
++	const size_t sensorControlsStart = 8;
++	const size_t lensControlsStart = sensorControlsStart + sensorControlsBufSize;
+ 
+ 
+ 	ControlList sensorControls =
+         IPADataSerializer<libcamera::ControlList>::deserialize(
+         	data + sensorControlsStart,
+-        	data + dataSize,
++        	data + sensorControlsStart + sensorControlsBufSize,
++        	&controlSerializer_);
++
++	ControlList lensControls =
++        IPADataSerializer<libcamera::ControlList>::deserialize(
++        	data + lensControlsStart,
++        	data + lensControlsStart + lensControlsBufSize,
+         	&controlSerializer_);
+ 
+-	setSensorControls.emit(sensorControls);
++	setSensorControls.emit(sensorControls, lensControls);
+ }
+ 
+ void IPAProxySoftIspIsolated::paramsComputedHandler(
+-- 
+2.53.0
+

@@ -25,7 +25,8 @@
 #           series dropped them; /dev nodes and dmesg look the same, so this
 #           only changes the label). /proc/config.gz (read with zcat) must
 #           have the doha symbols (ATH10K_SNOC, QCOM_FASTRPC, QCOM_WDT,
-#           QCOM_IPA, CHARGER_QCOM_PMI632 =y, BT_QCOMSMD, QCOM_Q6V5_MSS =m);
+#           CHARGER_QCOM_PMI632 =y, BT_QCOMSMD, QCOM_Q6V5_MSS =m; QCOM_IPA
+#           =m since #1091, =y in older images);
 #           ACPI_WMI=m is new in v7.4 (info, never a FAIL). Module count:
 #           only the loaded count from /proc/modules is shown (info); the
 #           1029 of the v7.4 build is built modules, not loaded ones. The
@@ -66,7 +67,7 @@ m74_run() {
 	# config symbols
 	if ! echo "$cfg" | grep -q '^CONFIG_MODULES='; then doha_skip "config: /proc/config.gz unreadable"
 	else
-		for sym in ATH10K_SNOC=y QCOM_FASTRPC=y QCOM_WDT=y QCOM_IPA=y CHARGER_QCOM_PMI632=y BT_QCOMSMD=m QCOM_Q6V5_MSS=m; do
+		for sym in ATH10K_SNOC=y QCOM_FASTRPC=y QCOM_WDT=y QCOM_IPA=m CHARGER_QCOM_PMI632=y BT_QCOMSMD=m QCOM_Q6V5_MSS=m; do
 			if echo "$cfg" | grep -qx "CONFIG_$sym"; then doha_pass "config: CONFIG_$sym"
 			else doha_fail "config: CONFIG_$sym missing"; fi
 		done

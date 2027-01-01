@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 15:41:00 +0000
+Subject: [PATCH] android: Count the padding when making room for metadata
+
+addEntry() grows the container by the size of the data, but Android's metadata
+library pads data larger than 4 bytes to 8 bytes. When the padding didn't fit
+any more, the entry was refused and the whole container marked invalid.
+
+Seen on a Moto G8 Plus with autofocus: the preview template has room for 38
+bytes, holds 16, and gets a focus region of 20 bytes. That passes the check
+(36) and fails in the library (40). "Template ID 1 is invalid", and the camera
+app closed itself at once.
+
+Signed-off-by: Christiaan <christiaan@baartse.nl>
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/android/camera_metadata.cpp | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/android/camera_metadata.cpp b/src/android/camera_metadata.cpp
+--- a/src/android/camera_metadata.cpp
++++ b/src/android/camera_metadata.cpp
+@@ -148,7 +148,14 @@
+ 	if (!valid_)
+ 		return false;
+ 
+-	if (!resize(1, count * elementSize)) {
++	/*
++	 * Data of up to 4 bytes is kept in the entry itself. Anything larger
++	 * is padded to 8 bytes, which resize() has to make room for too.
++	 */
++	size_t size = count * elementSize;
++	size = size > 4 ? (size + 7) / 8 * 8 : 0;
++
++	if (!resize(1, size)) {
+ 		LOG(CameraMetadata, Error) << "Failed to resize";
+ 		valid_ = false;
+ 		return false;
+-- 
+2.51.0

@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Thu, 31 Dec 2026 19:00:00 +0100
+Subject: [PATCH] init: start recovery only when the bootloader asks for it
+
+With recovery in the boot image, first-stage init starts recovery unless
+androidboot.force_normal_boot=1 is on the command line. doha's bootloader
+(2019) never passes that. It passes "androidboot.mode=normal skip_initramfs"
+to start Android, "androidboot.mode=charger" with the phone off and a charger
+in, and "androidboot.mode=recovery" without skip_initramfs for recovery.
+The 4.14 kernel turns skip_initramfs into force_normal_boot; doing it here
+keeps the mainline kernel free of an Android-only patch.
+
+Turned around on purpose: only an explicit androidboot.mode=recovery starts
+recovery. Whatever else the bootloader passes, or doesn't, starts Android.
+
+doha_android#1080
+---
+diff --git a/init/first_stage_init.cpp b/init/first_stage_init.cpp
+--- a/init/first_stage_init.cpp
++++ b/init/first_stage_init.cpp
+@@ -114,8 +114,11 @@ void FreeRamdisk(DIR* dir, dev_t dev) {
+ }
+ 
+ bool ForceNormalBoot(const std::string& cmdline, const std::string& bootconfig) {
++    // doha: the bootloader names recovery and nothing else means it
++    // (doha_android#1080).
+     return bootconfig.find("androidboot.force_normal_boot = \"1\"") != std::string::npos ||
+-           cmdline.find("androidboot.force_normal_boot=1") != std::string::npos;
++           cmdline.find("androidboot.force_normal_boot=1") != std::string::npos ||
++           cmdline.find("androidboot.mode=recovery") == std::string::npos;
+ }
+ 
+ static void Copy(const char* src, const char* dst) {

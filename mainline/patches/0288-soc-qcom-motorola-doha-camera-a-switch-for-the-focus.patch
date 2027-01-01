@@ -1,0 +1,87 @@
+From 0688709e58119dac808e460096359b76e4ae65f7 Mon Sep 17 00:00:00 2001
+From: Christiaan <christiaan@baartse.nl>
+Date: Wed, 30 Dec 2026 13:08:57 +0000
+Subject: [PATCH] soc: qcom: motorola-doha-camera: a switch for the focus motor
+
+A sensor with a "lens-focus" property waits for that lens in its V4L2
+notifier, and CAMSS waits for the sensor. A lens that doesn't probe (no
+driver loaded, or its node disabled) would take both cameras away.
+
+Add a load-time parameter "lens" that enables the motor's node. Without
+it the property is removed from the sensor, so the cameras work as they did
+before the motor was in the device tree. Its driver has never run on this
+chip, so off is the default.
+
+Refs doha_android #347
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/soc/qcom/motorola-doha-camera.c | 38 +++++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/drivers/soc/qcom/motorola-doha-camera.c b/drivers/soc/qcom/motorola-doha-camera.c
+index 41731d801..a065cb1ae 100644
+--- a/drivers/soc/qcom/motorola-doha-camera.c
++++ b/drivers/soc/qcom/motorola-doha-camera.c
+@@ -14,6 +14,10 @@
+  * time: CAMSS waits for the sensors of all its enabled endpoints, so a rear
+  * sensor that doesn't probe would also keep the front camera from working.
+  *
++ * The same goes for the rear camera's focus motor: the sensor waits for the
++ * lens that its "lens-focus" property names. The "lens" parameter enables the
++ * motor. Without it the property is removed, and the lens stays unpowered.
++ *
+  * Once enabled, a node stays enabled until the next boot: unloading is not
+  * possible, as the drivers' remove paths are as untested as the rest.
+  *
+@@ -68,6 +72,38 @@ static int doha_camera_enable(const char *compatible, struct of_changeset *ocs)
+ 	return ret;
+ }
+ 
++static bool lens;
++module_param(lens, bool, 0444);
++MODULE_PARM_DESC(lens, "With rear: also enable its focus motor; at load time only");
++
++/* Enable the focus motor, or make the sensor forget it */
++static int doha_lens_prepare(struct of_changeset *ocs, struct device_node *np)
++{
++	struct device_node *lens_np;
++	struct property *prop;
++	int ret;
++
++	prop = of_find_property(np, "lens-focus", NULL);
++	if (!prop) {
++		if (lens)
++			pr_warn("%pOF has no lens\n", np);
++		return 0;
++	}
++
++	if (!lens)
++		return of_changeset_remove_property(ocs, np, prop);
++
++	lens_np = of_parse_phandle(np, "lens-focus", 0);
++	if (!lens_np)
++		return -ENODEV;
++
++	pr_notice("enabling %pOF\n", lens_np);
++	ret = of_changeset_update_prop_string(ocs, lens_np, "status", "okay");
++	of_node_put(lens_np);
++
++	return ret;
++}
++
+ /* The sensor and the CAMSS endpoint at the other end of its link */
+ static int doha_rear_enable(void)
+ {
+@@ -97,6 +133,8 @@ static int doha_rear_enable(void)
+ 	if (!ret)
+ 		ret = of_changeset_update_prop_string(&doha_rear_ocs, remote,
+ 						      "status", "okay");
++	if (!ret)
++		ret = doha_lens_prepare(&doha_rear_ocs, np);
+ 	if (!ret)
+ 		ret = of_changeset_apply(&doha_rear_ocs);
+ 	if (ret) {
+-- 
+2.53.0
+
